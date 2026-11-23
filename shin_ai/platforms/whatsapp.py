@@ -742,6 +742,18 @@ class WhatsAppPlatform(PlatformAdapter):
     ) -> None:
         raise NotImplementedError("WhatsApp adapter does not support per-user mute/unmute.")
 
+    @property
+    def supported_group_actions(self) -> frozenset[str]:
+        return frozenset({"rename_group"})
+
+    async def set_chat_title(self, chat_id: int | str, title: str) -> None:
+        chat_jid = self._chat_id_to_jid(chat_id)
+        if chat_jid.Server != "g.us":
+            raise ValueError("WhatsApp titles can only be set on groups.")
+        error = await self._run_sync(self.client.set_group_name, chat_jid, title)
+        if error:
+            raise RuntimeError(error)
+
     async def create_chat_invite_link(self, chat_id: int | str) -> str:
         chat_jid = self._chat_id_to_jid(chat_id)
         if chat_jid.Server != "g.us":

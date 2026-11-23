@@ -50,7 +50,9 @@ def test_image_tool_is_available_to_both_providers_before_media_is_loaded(monkey
     platform = SimpleNamespace(
         supported_moderation_actions=frozenset(), supports_stickers=False,
     )
-    msg = object()
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(7, "chat", "GROUP"), None)
     context = (platform, msg)
     ask = AsyncMock(return_value="an image")
     monkeypatch.setattr(tool_loop, "ask_gemini_about_image", ask)

@@ -12,6 +12,7 @@ import asyncio
 import random
 from dataclasses import dataclass
 
+from shin_ai.core.group_actions import execute_group_action
 from shin_ai.data.loader import (
     MEMBERS,
     TELEGRAM_STICKER_TO_DESCRIPTION,
@@ -159,13 +160,12 @@ async def execute_pending_actions(
 ) -> ActionExecutionResult:
     """Execute action dicts queued during the AI's tool-calling loop.
 
-    Each dict has a 'type' key: 'reaction', 'sticker', or 'moderation'.
-    Reports both failed moderation actions and actions that actually completed.
+    Each dict has a 'type' key. Group and moderation failures are available to the caller.
     """
     if not pending_actions:
         return ActionExecutionResult([], [])
 
-    mod_errors: list[str] = []
+    action_errors: list[str] = []
     completed_actions: list[dict] = []
 
     for action in pending_actions:
@@ -179,17 +179,18 @@ async def execute_pending_actions(
             if await _execute_sticker(platform, msg, action, default_reply_to_id):
                 completed_actions.append(action)
 
-        elif action_type == "moderation":
-            error = await _execute_mod_action(platform, msg, action)
+        elif action_type in {"moderation", "group"}:
+            execute = execute_group_action if action_type == "group" else _execute_mod_action
+            error = await execute(platform, msg, action)
             if error:
-                mod_errors.append(error)
+                action_errors.append(error)
             else:
                 completed_actions.append(action)
 
         else:
             logger.warning("Unknown pending action type: %r", action_type)
 
-    return ActionExecutionResult(mod_errors, completed_actions)
+    return ActionExecutionResult(action_errors, completed_actions)
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +509,7 @@ async def save_interaction_memory(
 
         for action in completed_actions:
             action_type = action.get("type")
-            if action_type in {"reaction", "sticker", "moderation"}:
+            if action_type in {"reaction", "sticker", "moderation", "group"}:
                 deliveries.add(action_type)
             if action_type == "reaction":
                 mem_parts.append(f"[Reacted: {action.get('emoji', '')}]")
@@ -519,6 +520,8 @@ async def save_interaction_memory(
                 else:
                     desc = TELEGRAM_STICKER_TO_DESCRIPTION.get(sid, "Unknown Sticker")
                 mem_parts.append(f"[Sent Sticker: {desc}]")
+            elif action_type == "group":
+                mem_parts.append(f"[Group action: {action['action']}]")
             elif action_type == "moderation":
                 target = action.get("target_username") or "the reply target"
                 mem_parts.append(f"[Action: {action.get('action', '')} on {target}]")

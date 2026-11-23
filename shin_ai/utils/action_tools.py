@@ -34,8 +34,8 @@ from shin_ai.utils.logger_config import logger
 # Injected into tool results for side-effect actions (reaction / sticker /
 # moderation) so the model never forgets it may answer with text OR [SKIP].
 POST_ACTION_TOOL_REMINDER = (
-    "\n\n[ACTION EXECUTED]: The requested side-effect has been performed. "
-    "Now decide the text channel:\n"
+    "\n\n[ACTION QUEUED]: The bot will attempt this action after generation. "
+    "Avoid claiming success before execution. Now decide the text channel:\n"
     "  • Output [SKIP] if the action itself (reaction / sticker / moderation) IS the complete response.\n"
     "  • Write your normal text reply if words are also needed.\n"
     "  • Output [SKIP] and then write text if you want both.\n"

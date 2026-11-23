@@ -231,6 +231,22 @@ class DiscordPlatform(PlatformAdapter):
                 else:
                     await member.timeout(None)
 
+    @property
+    def supported_group_actions(self) -> frozenset[str]:
+        return frozenset({"pin_group_message", "unpin_group_message", "rename_group"})
+
+    async def set_message_pinned(self, chat_id: int | str, message_id: int | str, *, pinned: bool) -> None:
+        channel = self.client.get_channel(int(chat_id)) or await self.client.fetch_channel(int(chat_id))
+        message = channel.get_partial_message(int(message_id))
+        if pinned:
+            await message.pin()
+        else:
+            await message.unpin()
+
+    async def set_chat_title(self, chat_id: int | str, title: str) -> None:
+        channel = self.client.get_channel(int(chat_id)) or await self.client.fetch_channel(int(chat_id))
+        await channel.edit(name=title)
+
     async def create_chat_invite_link(self, chat_id: int | str) -> str:
         channel = self.client.get_channel(int(chat_id))
         if channel and isinstance(channel, discord.abc.GuildChannel):

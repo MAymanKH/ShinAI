@@ -198,6 +198,22 @@ class TelegramPlatform(PlatformAdapter):
             permissions = ChatPermissions()
         await self.client.restrict_chat_member(int(chat_id), int(user_id), permissions)
 
+    @property
+    def supported_group_actions(self) -> frozenset[str]:
+        return frozenset({"pin_group_message", "unpin_group_message", "rename_group"})
+
+    async def set_message_pinned(self, chat_id: int | str, message_id: int | str, *, pinned: bool) -> None:
+        if pinned:
+            result = await self.client.pin_chat_message(int(chat_id), int(message_id), disable_notification=True)
+        else:
+            result = await self.client.unpin_chat_message(int(chat_id), int(message_id))
+        if not result:
+            raise RuntimeError("Telegram did not confirm the pin change.")
+
+    async def set_chat_title(self, chat_id: int | str, title: str) -> None:
+        if not await self.client.set_chat_title(int(chat_id), title):
+            raise RuntimeError("Telegram did not confirm the title change.")
+
     async def create_chat_invite_link(self, chat_id: int | str) -> str:
         link = await self.client.create_chat_invite_link(int(chat_id), member_limit=1)
         return link.invite_link

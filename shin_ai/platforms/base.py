@@ -36,6 +36,19 @@ class PlatformAdapter(ABC):
         return frozenset({"kick", "ban", "unban", "mute", "unmute", "add"})
 
     @property
+    def supported_group_actions(self) -> frozenset[str]:
+        """Names of group management tools supported by the adapter."""
+        return frozenset()
+
+    async def set_message_pinned(self, chat_id: int | str, message_id: int | str, *, pinned: bool) -> None:
+        """Pin or unpin a message in this chat. Raise on failure."""
+        raise NotImplementedError
+
+    async def set_chat_title(self, chat_id: int | str, title: str) -> None:
+        """Set the title of this group or channel. Raise on failure."""
+        raise NotImplementedError
+
+    @property
     def uses_integer_message_ids(self) -> bool:
         """Whether message ids are numeric and must be coerced to int.
 

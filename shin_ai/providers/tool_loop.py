@@ -5,6 +5,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
+from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queue_group_action
 from shin_ai.services.media import load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import (
     ACTION_TOOL_HANDLERS,
@@ -79,7 +80,12 @@ TOOLS = [
 def tools_for_context(tool_context) -> list[dict]:
     if tool_context is None:
         return [WEB_SEARCH_TOOL_SCHEMA, MEMORY_LOOKUP_TOOL_SCHEMA]
-    return tools_for_platform(TOOLS, tool_context[0])
+    platform, msg = tool_context
+    group_actions = group_tools_for(platform, msg)
+    return [
+        *tools_for_platform(TOOLS, platform),
+        *(schema for name, schema in GROUP_TOOL_SCHEMAS.items() if name in group_actions),
+    ]
 
 
 def tools_for_platform(tools: list[dict], platform: Any) -> list[dict]:
@@ -295,6 +301,9 @@ async def dispatch_tool(
             if not matches:
                 return "No matches in this chat's recent history.", None
             return json.dumps({"matches": matches}, ensure_ascii=False), None
+
+        if tool_name in GROUP_TOOL_SCHEMAS:
+            return queue_group_action(platform, msg, tool_name, args)
 
         handler = ACTION_TOOL_HANDLERS.get(tool_name)
         if handler:

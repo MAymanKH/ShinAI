@@ -481,18 +481,17 @@ async def _execute_frozen_message(
             error_context = "\n".join(f"- {err}" for err in action_result.errors)
             error_prompt = (
                 "[INTERNAL SYSTEM ERROR - NOT A USER MESSAGE]\n"
-                "The following moderation action(s) you attempted have FAILED:\n"
+                "The following actions failed:\n"
                 f"{error_context}\n\n"
                 "Respond naturally to the user about this failure. "
-                "Do NOT call any moderation tools in your response. "
-                "Just send a text message reacting to the failure in your usual style."
+                "Use text only when explaining the failure. "
+                "Describe the failure in your usual style."
             )
 
             error_answer, _ = await call_ai_provider(
                 msg=msg,
                 system_prompt=system_prompt,
                 prompt=error_prompt,
-                platform=platform,
             )
 
             if error_answer and error_answer.strip():

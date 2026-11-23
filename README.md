@@ -384,6 +384,8 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `send_reaction` | `emoji`, `message_id` | Reacts to a message with an emoji | Telegram ✅ WhatsApp ✅ Discord ✅ |
 | `send_sticker` | `sticker_id`, `reply_to_message_id` | Sends a sticker from the custom library | Telegram ✅ WhatsApp ✅ Discord ❌ |
 | `moderate_user` | `action`, `target_username`, `target_message_id` | Restricts or manages group members | kick (all ✅), ban/unban/mute/unmute (Telegram & Discord ✅), add (Telegram ✅) |
+| `pin_group_message`, `unpin_group_message` | `message_id` | Pins or unpins a message in the current group or channel | Telegram, Discord |
+| `rename_group` | `title` | Renames the current group or Discord channel | Telegram, Discord, WhatsApp |
 | `search_chat_history` | `query`, `sender`, `limit` | Finds recent messages by text and optional sender | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand via the configured Whisper model | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
@@ -440,6 +442,15 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 | **Long-term Memory** | Semantic database | Automatically retrieves past chat fragments related to the query. |
 | **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
 | **Interaction Type** | Per-message | Distinguishes between direct mentions, replies, or speculative interjections. |
+
+#### Group management
+
+To pin or unpin a message, mention the bot in the group and include the
+message ID, or mention it in a reply to the target. To rename the group,
+mention the bot and include the exact new title. These operations require
+the requester to be an owner or administrator and the bot to have the
+platform permission for the change. The bot checks the requester's role
+before applying the change.
 
 #### Chat history search
 
