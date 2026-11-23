@@ -267,3 +267,40 @@ def get_recent_audio_messages(
         max_count=max_count,
         coordination_scope=coordination_scope,
     )
+
+
+def search_chat_history(
+    msg: UnifiedMessage,
+    query: str,
+    *,
+    coordination_scope: str,
+    sender: str | None = None,
+    limit: int = 5,
+) -> list[dict]:
+    """Find recent literal matches within the triggering chat's context."""
+    messages = _get_buffer().snapshot(_get_chat_key(msg.platform, msg.chat.id, coordination_scope))
+    query = query.casefold()
+    sender_filter = sender.casefold() if sender else None
+    seen = {str(msg.id)}
+    results = []
+    for entry in reversed(messages):
+        message_id = str(entry["msg_id"])
+        if message_id in seen:
+            continue
+        seen.add(message_id)
+        text = entry["text"]
+        position = text.casefold().find(query)
+        if position == -1:
+            continue
+        if sender_filter and sender_filter not in entry["user_name"].casefold():
+            continue
+        snippet_start = max(0, min(position - 80, len(text) - 600))
+        results.append({
+            "message_id": message_id,
+            "sender": entry["user_name"],
+            "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
+            "text": text[snippet_start : snippet_start + 600],
+        })
+        if len(results) == limit:
+            break
+    return results

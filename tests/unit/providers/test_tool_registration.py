@@ -100,3 +100,40 @@ def test_schemas_are_well_formed(schema) -> None:
     assert parameters["type"] == "object"
     for required in parameters.get("required", []):
         assert required in parameters["properties"]
+
+
+def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
+    import json
+
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
+    from shin_ai.providers import gemini, tool_loop
+    from shin_ai.utils import context_manager
+
+    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    platform = SimpleNamespace(coordination_scope="telegram:primary")
+    user = UnifiedUser(10, "nora", "Nora", False)
+
+    def record(mid, chat, scope, text):
+        msg = UnifiedMessage("telegram", mid, UnifiedChat(chat, None, "GROUP"), user, text=text)
+        context_manager.add_message_to_context(msg, coordination_scope=scope)
+        return msg
+
+    record(1, 20, platform.coordination_scope, "Release notes are ready")
+    record(2, 20, "telegram:other", "Other account release notes")
+    record(3, 21, platform.coordination_scope, "Other chat release notes")
+    current = record(4, 20, platform.coordination_scope, "Find the release notes")
+    context = (platform, current)
+    args = {"query": "RELEASE NOTES", "sender": "@nora", "limit": 1}
+    openai = SimpleNamespace(
+        function=SimpleNamespace(name="search_chat_history", arguments=json.dumps(args))
+    )
+    gemini_call = SimpleNamespace(name="search_chat_history", args=args)
+
+    async def scenario():
+        openai_result, openai_action = await tool_loop._execute_tool_call("openai", openai, context)
+        gemini_result, gemini_action = await gemini._dispatch_gemini_tool(gemini_call, context)
+        assert openai_action is gemini_action is None
+        assert openai_result == gemini_result
+        assert [entry["message_id"] for entry in json.loads(openai_result)["matches"]] == ["1"]
+
+    asyncio.run(scenario())

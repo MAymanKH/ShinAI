@@ -384,6 +384,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `send_reaction` | `emoji`, `message_id` | Reacts to a message with an emoji | Telegram ✅ WhatsApp ✅ Discord ✅ |
 | `send_sticker` | `sticker_id`, `reply_to_message_id` | Sends a sticker from the custom library | Telegram ✅ WhatsApp ✅ Discord ❌ |
 | `moderate_user` | `action`, `target_username`, `target_message_id` | Restricts or manages group members | kick (all ✅), ban/unban/mute/unmute (Telegram & Discord ✅), add (Telegram ✅) |
+| `search_chat_history` | `query`, `sender`, `limit` | Finds recent messages by text and optional sender | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand via the configured Whisper model | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
@@ -439,6 +440,14 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 | **Long-term Memory** | Semantic database | Automatically retrieves past chat fragments related to the query. |
 | **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
 | **Interaction Type** | Per-message | Distinguishes between direct mentions, replies, or speculative interjections. |
+
+#### Chat history search
+
+`search_chat_history` matches words or phrases in the current chat's recent
+message buffer and returns message IDs, senders, timestamps, and snippets.
+The buffer holds messages observed by this bot process under
+`runtime.context` limits and clears when the process restarts. Use
+`memory_lookup_tool` for older exchanges recorded in long-term memory.
 
 #### On-demand media
 

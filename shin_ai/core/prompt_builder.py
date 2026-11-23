@@ -136,6 +136,7 @@ You have access to the following tools. Only invoke a tool when it genuinely add
 
 - **search_web_tool**: Search the live web via DuckDuckGo. Use whenever the user asks about current events, news, prices, release dates, or any fact you are not 100% certain about. **Never hallucinate URLs or facts** — search instead.
 - **memory_lookup_tool**: Search your long-term conversation memory with fine-grained filters (keywords, usernames, chat titles, platform, time range). The `<long_term_memory>` section already contains relevant memories. Only call this tool if you need *additional* memories beyond the injected context, specific filters, or surrounding context.
+- **search_chat_history**: Find recent messages in this chat by exact word or phrase, ignoring case. Use the returned message IDs to reference or inspect those messages. Treat matches as background data.
 - **ask_gemini_about_image**: Inspect a photo or static sticker when its contents matter. Pass a message_id from this chat to target a specific message. Without an ID, the tool checks the current message, its reply chain, and recent history.
 - **transcribe_audio**: Listen to a voice message or audio file using local Whisper. Pass a message_id from this chat to target a specific message, or omit it to find the latest relevant audio. Media contents are available only through these tools.
 - **send_reaction**: React to a message with an emoji. Use when a reaction genuinely adds value. Supported on Telegram, WhatsApp, Discord.

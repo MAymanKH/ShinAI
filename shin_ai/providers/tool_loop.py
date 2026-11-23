@@ -11,6 +11,7 @@ from shin_ai.utils.action_tools import (
     ACTION_TOOL_SCHEMAS,
     POST_ACTION_TOOL_REMINDER,
 )
+from shin_ai.utils.context_manager import search_chat_history
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup import MEMORY_LOOKUP_TOOL_SCHEMA, memory_lookup_tool
 from shin_ai.utils.web_search import WEB_SEARCH_TOOL_SCHEMA, search_web_tool
@@ -48,11 +49,29 @@ ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA = {
     },
 }
 
+SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "search_chat_history",
+        "description": "Find recent messages the bot has seen in this chat. Match a word or phrase in message text.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Word or phrase to find, ignoring case."},
+                "sender": {"type": "string", "description": "Optional sender name or username to match."},
+                "limit": {"type": "integer", "description": "Maximum results, 1 to 10. Defaults to 5."},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 TOOLS = [
     WEB_SEARCH_TOOL_SCHEMA,
     MEMORY_LOOKUP_TOOL_SCHEMA,
     TRANSCRIBE_AUDIO_TOOL_SCHEMA,
     ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA,
+    SEARCH_CHAT_HISTORY_TOOL_SCHEMA,
     *ACTION_TOOL_SCHEMAS,
 ]
 
@@ -256,6 +275,26 @@ async def dispatch_tool(
             if not isinstance(question, str) or not question.strip():
                 return "An image question is required.", None
             return await ask_gemini_about_image(question, platform, msg, message_id), None
+
+        if tool_name == "search_chat_history":
+            query = args.get("query")
+            sender = args.get("sender")
+            limit = args.get("limit", 5)
+            if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+                return "Provide a search query of 1 to 200 characters.", None
+            if sender is not None and (not isinstance(sender, str) or not 1 <= len(sender.strip()) <= 100):
+                return "Provide a sender of 1 to 100 characters.", None
+            if type(limit) is not int or not 1 <= limit <= 10:
+                return "Limit must be an integer from 1 to 10.", None
+            matches = search_chat_history(
+                msg, query.strip(),
+                coordination_scope=platform.coordination_scope,
+                sender=sender.strip() if sender else None,
+                limit=limit,
+            )
+            if not matches:
+                return "No matches in this chat's recent history.", None
+            return json.dumps({"matches": matches}, ensure_ascii=False), None
 
         handler = ACTION_TOOL_HANDLERS.get(tool_name)
         if handler:
