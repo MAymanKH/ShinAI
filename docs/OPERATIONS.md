@@ -166,11 +166,13 @@ jq -c 'select(.request_id == "7f4ab229d1")' shinai_bot.log
 ```
 
 The console remains text in either file format. Use a new log path when changing
-formats if a log reader expects every line to use the same format. Set `logging.file: null` when systemd,
-Docker, or another process manager already rotates stdout. Set
-`content_preview_chars: 0` to hide trigger, decision, and reply text previews. File writes
-and size-based rotation use an inter-process lock, so local instances may safely
-use the same configured log path and rotation settings.
+formats if a log reader expects every line to use the same format.
+
+Set `logging.file: null` when systemd, Docker, or another process manager
+already rotates stdout. Set `content_preview_chars: 0` to hide trigger,
+decision, and reply text previews. File rotation uses an inter-process lock.
+Local instances can share a log file when they use the same format and
+rotation settings.
 
 ## Safe rollout
 

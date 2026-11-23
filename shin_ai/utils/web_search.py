@@ -149,14 +149,18 @@ async def search_web_tool(query: str) -> str:
     web_search_count.set(current_count)
     if current_count > 3:
         web_search_exhausted.set(True)
-        logger.warning("Web search limit reached (count=%d)", current_count, extra={"event_name": "web_search.exhausted"})
+        logger.warning(
+            "Web search limit reached (count=%d)", current_count, extra={"event_name": "web_search.exhausted"}
+        )
         return _format_error_as_result(
             query,
             "STOP: Web search limit reached (max 3). Do NOT call search_web_tool again. Respond using search results already gathered.",
         )
 
     logger.info(
-        "Web search started (count=%d remaining=%.1fs)", current_count, remaining_time,
+        "Web search started (count=%d remaining=%.1fs)",
+        current_count,
+        remaining_time,
         extra={"event_name": "web_search.started"},
     )
 
@@ -191,7 +195,8 @@ async def search_web_tool(query: str) -> str:
         if rem_time > 0:
             try:
                 logger.info(
-                    "Trying Firecrawl (remaining=%.1fs)", rem_time,
+                    "Trying Firecrawl (remaining=%.1fs)",
+                    rem_time,
                     extra={"event_name": "web_search.attempt"},
                 )
                 output_json = await asyncio.wait_for(
@@ -202,11 +207,16 @@ async def search_web_tool(query: str) -> str:
                     if len(_search_cache) >= _MAX_CACHE_SIZE:
                         _search_cache.popitem(last=False)
                     _search_cache[clean_query] = (time.time(), output_json)
-                logger.info("Web search completed (backend=firecrawl)", extra={"event_name": "web_search.succeeded"})
+                logger.info(
+                    "Web search completed (backend=firecrawl)", extra={"event_name": "web_search.succeeded"}
+                )
                 return output_json
             except Exception as e:
-                logger.warning("Firecrawl search failed (error_type=%s)", type(e).__name__,
-                               extra={"event_name": "web_search.fallback"})
+                logger.warning(
+                    "Firecrawl search failed (error_type=%s)",
+                    type(e).__name__,
+                    extra={"event_name": "web_search.fallback"},
+                )
 
     async def _do_search(deadline: float):
         results_list = await asyncio.to_thread(lambda q: list(DDGS().text(q, max_results=3)), query)
@@ -275,7 +285,8 @@ async def search_web_tool(query: str) -> str:
 
     try:
         logger.info(
-            "Trying DuckDuckGo (remaining=%.1fs)", remaining_time,
+            "Trying DuckDuckGo (remaining=%.1fs)",
+            remaining_time,
             extra={"event_name": "web_search.attempt"},
         )
         res = await asyncio.wait_for(_do_search(search_deadline), timeout=remaining_time)

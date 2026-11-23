@@ -5,37 +5,47 @@ from unittest.mock import AsyncMock
 import pytest
 
 from shin_ai.core.action_executor import execute_pending_actions
+from shin_ai.core.chat_tools import dispatch_tool, tools_for_context
 from shin_ai.platforms.discord import DiscordPlatform
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
-from shin_ai.providers.tool_loop import dispatch_tool, tools_for_context
 
 
 def _message(*, chat_type="GROUP", mentioned=True):
     return UnifiedMessage(
-        "telegram", 2, UnifiedChat(10, "group", chat_type),
+        "telegram",
+        2,
+        UnifiedChat(10, "group", chat_type),
         UnifiedUser(40, "user", "User", False),
-        text="@shin rename the group to New Title", mentioned=mentioned, reply_to_message_id=1,
+        text="@shin rename the group to New Title",
+        mentioned=mentioned,
+        reply_to_message_id=1,
     )
 
 
 @pytest.mark.parametrize(
     ("platform", "tools"),
-    [(TelegramPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
-     (DiscordPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
-     (WhatsAppPlatform, {"rename_group"})],
+    [
+        (TelegramPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
+        (DiscordPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
+        (WhatsAppPlatform, {"rename_group"}),
+    ],
 )
 def test_group_tool_declarations_match_adapter_capabilities(platform, tools):
     adapter = platform.__new__(platform)
-    for msg, expected in [(_message(), tools), (_message(mentioned=False), set()),
-                          (_message(chat_type="PRIVATE"), set())]:
+    for msg, expected in [
+        (_message(), tools),
+        (_message(mentioned=False), set()),
+        (_message(chat_type="PRIVATE"), set()),
+    ]:
         names = {schema["function"]["name"] for schema in tools_for_context((adapter, msg))}
         assert names.intersection({"pin_group_message", "unpin_group_message", "rename_group"}) == expected
 
 
-@pytest.mark.parametrize(("role", "allowed"), [("OWNER", True), ("ADMINISTRATOR", True),
-                                               ("MEMBER", False), ("Unknown", False)])
+@pytest.mark.parametrize(
+    ("role", "allowed"), [("OWNER", True), ("ADMINISTRATOR", True), ("MEMBER", False), ("Unknown", False)]
+)
 def test_pin_runs_only_after_generation_and_requester_authorization(role, allowed):
     async def run():
         platform = SimpleNamespace(

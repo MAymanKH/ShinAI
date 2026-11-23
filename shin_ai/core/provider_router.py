@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
 
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
@@ -85,7 +84,10 @@ async def call_ai_provider(
                     "AI provider succeeded — provider=%s attempt=%s",
                     provider.name,
                     attempt,
-                    extra={"event_name": "provider.succeeded", "event_fields": {"provider": provider.name, "attempt": attempt}},
+                    extra={
+                        "event_name": "provider.succeeded",
+                        "event_fields": {"provider": provider.name, "attempt": attempt},
+                    },
                 )
                 return answer, pending_actions
             except TimeoutError as error:
@@ -107,7 +109,10 @@ async def call_ai_provider(
                 "Provider failed; falling back — provider=%s attempts=%s",
                 provider.name,
                 attempts,
-                extra={"event_name": "provider.fallback", "event_fields": {"provider": provider.name, "attempts": attempts}},
+                extra={
+                    "event_name": "provider.fallback",
+                    "event_fields": {"provider": provider.name, "attempts": attempts},
+                },
             )
 
     if last_error:
@@ -132,7 +137,7 @@ async def execute_provider_once(
 ) -> tuple[str, list[dict]]:
     if not provider.is_available_for(msg.platform, msg.chat.id):
         raise ValueError(f"Provider '{provider.name}' is not assigned to this chat.")
-    tool_context: Any = (platform, msg) if platform is not None else None
+    tool_context = (platform, msg) if platform is not None else None
 
     if provider.type == "gemini":
         from shin_ai.providers.gemini import gemini_api

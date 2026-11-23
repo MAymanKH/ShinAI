@@ -220,8 +220,13 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch)
     provider = AsyncMock(return_value=("[SKIP]", []))
     for fn in ("check_rate_limit_shared", "check_group_rate_limit_shared", "_passes_speculative_preflight"):
         monkeypatch.setattr(handler, fn, AsyncMock(return_value=True))
-    for fn in ("_get_reply_chain_text", "_get_style_examples", "get_social_context",
-               "_get_memory_section", "_build_runtime_context"):
+    for fn in (
+        "_get_reply_chain_text",
+        "_get_style_examples",
+        "get_social_context",
+        "_get_memory_section",
+        "_build_runtime_context",
+    ):
         monkeypatch.setattr(handler, fn, AsyncMock(return_value=""))
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     monkeypatch.setattr(handler, "start_typing", AsyncMock())

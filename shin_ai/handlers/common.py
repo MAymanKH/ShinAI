@@ -65,7 +65,9 @@ async def should_respond_to_message(
                 user_id=msg.from_user.id if msg.from_user else None,
             ):
                 logger.debug(
-                    "Trigger decision (reason=%s text=%r)", reason, content_preview(text),
+                    "Trigger decision (reason=%s text=%r)",
+                    reason,
+                    content_preview(text),
                     extra={"event_name": "ingress.decision", "event_fields": {"reason": reason}},
                 )
 

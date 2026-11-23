@@ -17,17 +17,29 @@ class _Platform:
 
 def _message(id):
     return UnifiedMessage(
-        "telegram", id, UnifiedChat(10, "Test", "GROUP"), UnifiedUser(20, "user", "User", False),
-        text="message content", mentioned=True,
+        "telegram",
+        id,
+        UnifiedChat(10, "Test", "GROUP"),
+        UnifiedUser(20, "user", "User", False),
+        text="message content",
+        mentioned=True,
     )
 
 
 def test_tracker_records_live_requests_and_scheduler_outcomes(tmp_path, monkeypatch, override_settings):
     database = tmp_path / "requests.sqlite3"
     override_settings(request_tracker, "request_tracker", database_path=database, max_records=20)
-    settings = override_settings(handler, "runtime", max_concurrent_interactions=1, per_chat_queue_size=1,
-                                 max_pending_interactions=1, shutdown_grace_seconds=0.01)
-    monkeypatch.setattr(handler, "get_settings", lambda: replace(settings, min_delay_seconds=0, max_delay_seconds=0))
+    settings = override_settings(
+        handler,
+        "runtime",
+        max_concurrent_interactions=1,
+        per_chat_queue_size=1,
+        max_pending_interactions=1,
+        shutdown_grace_seconds=0.01,
+    )
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: replace(settings, min_delay_seconds=0, max_delay_seconds=0)
+    )
     monkeypatch.setattr(handler, "_interaction_scheduler", None)
     monkeypatch.setattr(handler, "_shutting_down", False)
     monkeypatch.setattr(handler, "_claim_event", AsyncMock(return_value=(True, None)))
@@ -63,7 +75,15 @@ def test_tracker_records_live_requests_and_scheduler_outcomes(tmp_path, monkeypa
         return records["1"]["request_id"]
 
     rid = asyncio.run(scenario())
-    command = [sys.executable, "-m", "shin_ai.services.request_tracker", "--database", str(database), "--id", rid]
+    command = [
+        sys.executable,
+        "-m",
+        "shin_ai.services.request_tracker",
+        "--database",
+        str(database),
+        "--id",
+        rid,
+    ]
     output = subprocess.check_output(command, text=True)
     record = json.loads(output)
     assert record["status"] == "cancelled"

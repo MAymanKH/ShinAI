@@ -304,7 +304,10 @@ class DiscordPlatform(PlatformAdapter):
 
                 if "image" in content_type_str and not unified_msg.photo:
                     unified_msg.photo = UnifiedMedia(
-                        type="PHOTO", id=str(att.id), native_obj=att, mime_type=att.content_type,
+                        type="PHOTO",
+                        id=str(att.id),
+                        native_obj=att,
+                        mime_type=att.content_type,
                         size_bytes=getattr(att, "size", None),
                     )
                     continue

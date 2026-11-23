@@ -343,7 +343,9 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     tracker_database = _optional_string(tracker_raw.get("database_path", "data/requests.sqlite3"))
     request_tracker = RequestTrackerSettings(
         database_path=project_root / tracker_database if tracker_database is not None else None,
-        max_records=_positive_int(tracker_raw.get("max_records"), name="request_tracker.max_records", default=10_000),
+        max_records=_positive_int(
+            tracker_raw.get("max_records"), name="request_tracker.max_records", default=10_000
+        ),
     )
 
     runtime_raw = raw.get("runtime") or {}

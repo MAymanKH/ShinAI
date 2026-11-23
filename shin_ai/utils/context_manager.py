@@ -295,12 +295,14 @@ def search_chat_history(
         if sender_filter and sender_filter not in entry["user_name"].casefold():
             continue
         snippet_start = max(0, min(position - 80, len(text) - 600))
-        results.append({
-            "message_id": message_id,
-            "sender": entry["user_name"],
-            "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
-            "text": text[snippet_start : snippet_start + 600],
-        })
+        results.append(
+            {
+                "message_id": message_id,
+                "sender": entry["user_name"],
+                "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
+                "text": text[snippet_start : snippet_start + 600],
+            }
+        )
         if len(results) == limit:
             break
     return results

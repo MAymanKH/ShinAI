@@ -16,7 +16,9 @@ from typing import Literal
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
-RequestStatus = Literal["queued", "running", "delivered", "skipped", "failed", "rejected", "dropped", "cancelled"]
+RequestStatus = Literal[
+    "queued", "running", "delivered", "skipped", "failed", "rejected", "dropped", "cancelled"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +49,11 @@ CREATE TABLE IF NOT EXISTS requests (
 
 
 def _record(
-    database: Path, max_records: int, traces: Sequence[RequestTrace], status: RequestStatus, reason: str | None
+    database: Path,
+    max_records: int,
+    traces: Sequence[RequestTrace],
+    status: RequestStatus,
+    reason: str | None,
 ) -> None:
     database.parent.mkdir(parents=True, exist_ok=True)
     updated_at = time.time()
@@ -63,8 +69,21 @@ def _record(
             WHERE requests.status IN ('queued', 'running')
               AND (requests.status != 'running' OR excluded.status != 'queued')
             """,
-            ((trace.attempt_id, trace.request_id, trace.platform, trace.chat_id, trace.message_id,
-              os.getpid(), trace.started_at, updated_at, status, reason) for trace in traces),
+            (
+                (
+                    trace.attempt_id,
+                    trace.request_id,
+                    trace.platform,
+                    trace.chat_id,
+                    trace.message_id,
+                    os.getpid(),
+                    trace.started_at,
+                    updated_at,
+                    status,
+                    reason,
+                )
+                for trace in traces
+            ),
         )
         connection.execute(
             "DELETE FROM requests WHERE id <= (SELECT MAX(id) FROM requests) - ?", (max_records,)
@@ -84,7 +103,9 @@ async def track_requests(
     try:
         await asyncio.to_thread(_record, settings.database_path, settings.max_records, traces, status, reason)
     except (OSError, sqlite3.Error):
-        logger.warning("Could not update request tracker", exc_info=True, extra={"event_name": "tracker.failed"})
+        logger.warning(
+            "Could not update request tracker", exc_info=True, extra={"event_name": "tracker.failed"}
+        )
 
 
 def list_requests(database: Path, *, request_id: str | None = None, limit: int = 20) -> list[dict]:
@@ -111,7 +132,9 @@ def list_requests(database: Path, *, request_id: str | None = None, limit: int =
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, help="SQLite path. Defaults to request_tracker.database_path.")
+    parser.add_argument(
+        "--database", type=Path, help="SQLite path. Defaults to request_tracker.database_path."
+    )
     parser.add_argument("--id", help="Request ID shown as rid= in logs.")
     parser.add_argument("--limit", type=int, default=20, help="Number of records, newest first.")
     args = parser.parse_args()

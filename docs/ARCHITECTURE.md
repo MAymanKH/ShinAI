@@ -1,8 +1,9 @@
 # Architecture
 
-ShinAI is split around one rule: platform SDK objects stay at the edges, while
-the expensive and failure-prone work is owned by small services with explicit
-bounds and shutdown behavior.
+Platform adapters translate native events into `UnifiedMessage` objects.
+The core owns interaction policy, while services own media, model workers,
+and persistence. The adapters hold the native handles that services need to
+fetch messages, load attachments, and send responses.
 
 ## Startup
 
@@ -19,22 +20,24 @@ is why the application is built inside `asyncio.run`, not at module scope.
 1. A platform handler converts the native event into `UnifiedMessage`.
 2. The common trigger policy rejects unsupported, self, command, or unrelated
    events before model work.
-3. Credential-scoped SQLite state deduplicates the event across local instances.
+3. Credential-scoped coordination state deduplicates the event across local instances.
 4. `InteractionScheduler` admits the event into a globally bounded,
    per-chat-ordered queue. Only the first event in a chat burst receives the
-   human-like delay.
+   human-like delay. The request tracker records whether the scheduler queued
+   or rejected the attempt.
 5. Trivial messages (stickers, bare laughter, emoji) are rejected here, before
    any download, transcription or vector query runs.
 6. The core handler builds the prompt from text, attachment labels, context,
    memory, style examples, social details, and the reply chain.
-7. `provider_router` applies one total deadline across retries and fallbacks.
-   Gemini delegates key/model-pair selection to `GeminiScheduler`. A shared tool
-   dispatcher handles calls from both provider formats. Only the image and
-   transcription tools load attachments.
+7. `provider_router` checks the total time budget before retry and fallback attempts.
+   Gemini delegates key and model selection to `GeminiScheduler`. Both providers
+   use `core/chat_tools.py` to declare and dispatch tools. Only the image and
+   transcription tools load attachments. See [media tools](../README.md#on-demand-media).
 8. `response_policy` strips model control syntax and rejects action
    meta-commentary.
-9. `action_executor` sends text/actions and records only outcomes that actually
-   succeeded. Long-term memory is written once per interaction.
+9. `action_executor` applies pending actions and sends text. The bot writes
+   delivered output to memory once per interaction. The request tracker records
+   the outcome separately, including skips and delivery failures.
 10. `lifecycle` drains interactions, stops platform ingress, flushes caches, and
    closes model workers, HTTP clients, and SQLite handles.
 
@@ -43,8 +46,11 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Area | Owner | Important invariant |
 |---|---|---|
 | Admission and chat ordering | `core/interaction_scheduler.py` | Global and per-chat queue sizes never exceed config |
-| Provider deadlines/fallback | `core/provider_router.py` | One hard deadline covers the full provider chain |
+| Provider retries and fallback | `core/provider_router.py` | A shared time budget governs retry and fallback attempts |
 | Gemini rotation | `providers/gemini_scheduler.py` | Health is per credential/model pair; a model is available while any key works |
+| Platform integration | `platforms/base.py` and its adapters | SDK-specific objects and mutations stay inside adapters |
+| Tool declarations and dispatch | `core/chat_tools.py` | Gemini and OpenAI-compatible providers use the same tool policy |
+| Group permissions and mutations | `core/group_actions.py` | A direct request from an owner or administrator can change the active group |
 | Model response parsing | `core/response_policy.py` | Control tags never leak into user-visible text |
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded inference concurrency |
@@ -69,11 +75,30 @@ fingerprint of the bot credential. Gemini state is scoped by a fingerprint of
 the actual API key, so different key labels do not change coordination behavior.
 The key material itself is never written to SQLite.
 
+Request tracking uses a separate SQLite file. Each row contains the latest
+status for one attempt, and the file retains a fixed number of attempts.
+See [how to inspect local requests](OPERATIONS.md#inspect-local-requests).
+
 Chroma long-term memory is separate from the coordination database. Embedded
 mode uses a process-local `PersistentClient`; never point two processes at the
 same embedded directory. Server mode uses `HttpClient`, allowing any number of
 bot processes to share one memory corpus safely. SQLite continues to coordinate
 events, rate limits, replies, and Gemini health in either Chroma mode.
+
+## Design patterns
+
+- **Adapter.** Handlers call `PlatformAdapter` through the core. Adapters expose
+  capabilities so tool declarations match what the current platform implements.
+- **Provider and tool separation.** `gemini.py` and `tool_loop.py` translate tool
+  calls and results to their wire formats. `chat_tools.py` owns validation and
+  dispatch, giving the two providers the same behavior for the same call.
+- **Deferred actions.** A tool call can queue a mutation. The action executor
+  applies mutations after successful generation, so a failed provider attempt
+  cannot pin a message or rename a group. Group tools check the requester's
+  live role before issuing the mutation.
+- **Bounded state.** Queues, context, tracker rows, and retained media have
+  independent limits. Correlation IDs connect tracker records with operational
+  logs without storing prompt or response bodies in the tracker.
 
 ## Adding functionality
 
@@ -85,6 +110,9 @@ events, rate limits, replies, and Gemini health in either Chroma mode.
   formats in `providers/`.
 - Put reusable stateful work in `services/` with a bounded constructor and a
   close function registered by `core/lifecycle.py`.
+- Add chat tool schemas and dispatch to `core/chat_tools.py`. For an action that
+  changes platform state, queue it and route it through `action_executor`.
+  Validate authorization before calling an adapter.
 - Keep response decisions pure when possible and unit-test them without SDKs.
 - Any collection keyed by chats, users, messages, requests, or clients must have
   an explicit size limit or TTL.

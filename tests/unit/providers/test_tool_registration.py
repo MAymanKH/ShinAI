@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from shin_ai.providers.tool_loop import (
+from shin_ai.core import chat_tools
+from shin_ai.core.chat_tools import (
     ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA,
     TOOLS,
 )
@@ -48,16 +49,17 @@ def test_image_tool_is_available_to_both_providers_before_media_is_loaded(monkey
     from shin_ai.providers import gemini, tool_loop
 
     platform = SimpleNamespace(
-        supported_moderation_actions=frozenset(), supports_stickers=False,
+        supported_moderation_actions=frozenset(),
+        supports_stickers=False,
     )
     from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
 
     msg = UnifiedMessage("telegram", 1, UnifiedChat(7, "chat", "GROUP"), None)
     context = (platform, msg)
     ask = AsyncMock(return_value="an image")
-    monkeypatch.setattr(tool_loop, "ask_gemini_about_image", ask)
+    monkeypatch.setattr(chat_tools, "ask_gemini_about_image", ask)
 
-    assert "ask_gemini_about_image" in _tool_names(tool_loop.tools_for_context(context))
+    assert "ask_gemini_about_image" in _tool_names(chat_tools.tools_for_context(context))
     config = gemini._build_gemini_config("system", "model", context)
     assert "ask_gemini_about_image" in {tool.function_declarations[0].name for tool in config.tools}
     openai_call = SimpleNamespace(
@@ -78,16 +80,16 @@ def test_image_tool_is_available_to_both_providers_before_media_is_loaded(monkey
 
 def test_image_tool_does_not_expose_tools_on_vision_request(monkeypatch):
     from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
-    from shin_ai.providers import gemini, registry, tool_loop
+    from shin_ai.providers import gemini, registry
 
     msg = UnifiedMessage("telegram", 1, UnifiedChat(7, "chat", "GROUP"), None)
     provider = object()
     monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: provider)
-    monkeypatch.setattr(tool_loop, "load_chat_images", AsyncMock(return_value=[{"bytes": b"x"}]))
+    monkeypatch.setattr(chat_tools, "load_chat_images", AsyncMock(return_value=[{"bytes": b"x"}]))
     vision = AsyncMock(return_value=("a cat", []))
     monkeypatch.setattr(gemini, "gemini_api", vision)
 
-    assert asyncio.run(tool_loop.ask_gemini_about_image("what is this?", object(), msg, None)) == "a cat"
+    assert asyncio.run(chat_tools.ask_gemini_about_image("what is this?", object(), msg, None)) == "a cat"
     assert vision.await_args.kwargs["allow_tools"] is False
     assert vision.await_args.kwargs["provider"] is provider
     assert gemini._build_gemini_config("system", "model", allow_tools=False).tools is None
@@ -126,9 +128,7 @@ def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
     current = record(4, 20, platform.coordination_scope, "Find the release notes")
     context = (platform, current)
     args = {"query": "RELEASE NOTES", "sender": "@nora", "limit": 1}
-    openai = SimpleNamespace(
-        function=SimpleNamespace(name="search_chat_history", arguments=json.dumps(args))
-    )
+    openai = SimpleNamespace(function=SimpleNamespace(name="search_chat_history", arguments=json.dumps(args)))
     gemini_call = SimpleNamespace(name="search_chat_history", args=args)
 
     async def scenario():

@@ -204,7 +204,9 @@ class TelegramPlatform(PlatformAdapter):
 
     async def set_message_pinned(self, chat_id: int | str, message_id: int | str, *, pinned: bool) -> None:
         if pinned:
-            result = await self.client.pin_chat_message(int(chat_id), int(message_id), disable_notification=True)
+            result = await self.client.pin_chat_message(
+                int(chat_id), int(message_id), disable_notification=True
+            )
         else:
             result = await self.client.unpin_chat_message(int(chat_id), int(message_id))
         if not result:
@@ -253,7 +255,9 @@ class TelegramPlatform(PlatformAdapter):
 
         # Handle media
         if msg.photo:
-            unified_msg.photo = UnifiedMedia(type="PHOTO", id=msg.photo.file_id, native_obj=msg.photo, size_bytes=msg.photo.file_size)
+            unified_msg.photo = UnifiedMedia(
+                type="PHOTO", id=msg.photo.file_id, native_obj=msg.photo, size_bytes=msg.photo.file_size
+            )
         if msg.sticker:
             unified_msg.sticker = UnifiedMedia(
                 type="STICKER",
@@ -271,9 +275,13 @@ class TelegramPlatform(PlatformAdapter):
                 type="ANIMATION", id=msg.animation.file_id, native_obj=msg.animation
             )
         if msg.voice:
-            unified_msg.voice = UnifiedMedia(type="VOICE", id=msg.voice.file_id, native_obj=msg.voice, size_bytes=msg.voice.file_size)
+            unified_msg.voice = UnifiedMedia(
+                type="VOICE", id=msg.voice.file_id, native_obj=msg.voice, size_bytes=msg.voice.file_size
+            )
         if msg.audio:
-            unified_msg.audio = UnifiedMedia(type="AUDIO", id=msg.audio.file_id, native_obj=msg.audio, size_bytes=msg.audio.file_size)
+            unified_msg.audio = UnifiedMedia(
+                type="AUDIO", id=msg.audio.file_id, native_obj=msg.audio, size_bytes=msg.audio.file_size
+            )
         if msg.document:
             unified_msg.document = UnifiedMedia(
                 type="DOCUMENT", id=msg.document.file_id, native_obj=msg.document

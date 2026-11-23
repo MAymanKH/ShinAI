@@ -112,7 +112,10 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
                 "Interaction rejected — reason=%s pending=%d",
                 result.reason,
                 pending_count,
-                extra={"event_name": "interaction.rejected", "event_fields": {"reason": result.reason, "pending": pending_count}},
+                extra={
+                    "event_name": "interaction.rejected",
+                    "event_fields": {"reason": result.reason, "pending": pending_count},
+                },
             )
             return
         await track_request(trace, "queued")
@@ -200,9 +203,12 @@ def _log_interaction_error(payload: _AdmittedInteraction, error: BaseException) 
 
 async def _record_interaction_drops(payloads: Sequence[_AdmittedInteraction], reason: str) -> None:
     for payload in payloads:
-        with bind_log_context(**_message_log_context(payload.platform, payload.message, payload.trace.request_id)):
+        with bind_log_context(
+            **_message_log_context(payload.platform, payload.message, payload.trace.request_id)
+        ):
             logger.warning(
-                "Interaction dropped (reason=%s)", reason,
+                "Interaction dropped (reason=%s)",
+                reason,
                 extra={"event_name": "interaction.dropped", "event_fields": {"reason": reason}},
             )
     await track_requests([payload.trace for payload in payloads], "dropped", reason)
@@ -224,7 +230,7 @@ def _log_interaction_trigger(msg: UnifiedMessage) -> None:
     elif msg.document:
         media_hint = " [document]"
     logger.info(
-        'Triggered — chat_name=%s user_name=%s type=%s%s text=%r',
+        "Triggered — chat_name=%s user_name=%s type=%s%s text=%r",
         msg.chat.title or msg.chat.type,
         user_name,
         _get_interaction_type(msg).split("(")[0].strip(),
@@ -246,7 +252,9 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
             duration_ms = round((time.monotonic() - started) * 1_000)
             logger.info(
                 "Interaction finished (status=%s reason=%s duration_ms=%d)",
-                status, reason or "-", duration_ms,
+                status,
+                reason or "-",
+                duration_ms,
                 extra={
                     "event_name": "interaction.finished",
                     "event_fields": {"status": status, "reason": reason, "duration_ms": duration_ms},
@@ -254,7 +262,9 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
             )
             await track_request(payload.trace, status, reason)
         except asyncio.CancelledError:
-            logger.info("Interaction cancelled during shutdown", extra={"event_name": "interaction.cancelled"})
+            logger.info(
+                "Interaction cancelled during shutdown", extra={"event_name": "interaction.cancelled"}
+            )
             await track_request(payload.trace, "cancelled", "scheduler_shutdown")
             raise
         except Exception as error:
@@ -354,7 +364,9 @@ async def _passes_speculative_preflight(
             global_timeout_seconds=get_settings().ai.preflight_timeout_seconds,
         )
         if not eval_ans or "YES" not in eval_ans.strip().upper():
-            logger.debug("Pre-flight rejected speculative message", extra={"event_name": "preflight.rejected"})
+            logger.debug(
+                "Pre-flight rejected speculative message", extra={"event_name": "preflight.rejected"}
+            )
             return False
         logger.debug("Pre-flight passed", extra={"event_name": "preflight.passed"})
         return True
@@ -502,10 +514,9 @@ async def _execute_frozen_message(
             )
             sent_messages.extend(delivered)
 
-        delivery_failed = (
-            len(sent_messages) < len(response.messages)
-            or len(action_result.completed_actions) < len(pending_actions)
-        )
+        delivery_failed = len(sent_messages) < len(response.messages) or len(
+            action_result.completed_actions
+        ) < len(pending_actions)
         if action_result.errors:
             error_context = "\n".join(f"- {err}" for err in action_result.errors)
             error_prompt = (
@@ -549,7 +560,8 @@ async def _execute_frozen_message(
             completed_actions=action_result.completed_actions,
             original_prompt=prompt,
             reply_text=reply_text,
-            trigger=_direct_trigger(msg) or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
+            trigger=_direct_trigger(msg)
+            or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
         )
         if sent_messages or action_result.completed_actions:
             return "delivered", "partial_delivery" if delivery_failed else None

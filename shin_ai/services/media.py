@@ -116,19 +116,23 @@ async def load_chat_images(
         size = len(content)
         if size > max_bytes:
             logger.warning(
-                "Image exceeds media limits (bytes=%d retained=%d)", size, retained_bytes,
+                "Image exceeds media limits (bytes=%d retained=%d)",
+                size,
+                retained_bytes,
                 extra={"event_name": "media.rejected"},
             )
             continue
 
         sender = target.from_user
-        images.append({
-            "bytes": content,
-            "mime_type": handle.mime_type or ("image/jpeg" if target.photo else "image/webp"),
-            "sender": (sender.username or sender.first_name) if sender else "Unknown",
-            "position": f"Message ID {target.id}",
-            "media_type": "photo" if target.photo else "sticker",
-        })
+        images.append(
+            {
+                "bytes": content,
+                "mime_type": handle.mime_type or ("image/jpeg" if target.photo else "image/webp"),
+                "sender": (sender.username or sender.first_name) if sender else "Unknown",
+                "position": f"Message ID {target.id}",
+                "media_type": "photo" if target.photo else "sticker",
+            }
+        )
         retained_bytes += size
         if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
             break
@@ -155,7 +159,9 @@ async def transcribe_chat_audio(
         if not text:
             return f"Transcription for message {target.id} produced no text."
         logger.info(
-            "Audio transcribed (target=%s chars=%d)", target.id, len(text),
+            "Audio transcribed (target=%s chars=%d)",
+            target.id,
+            len(text),
             extra={"event_name": "media.transcribed"},
         )
         return f"Whisper transcription for message {target.id} (may contain errors):\n{text}"

@@ -36,6 +36,8 @@ python -m pytest -q tests/unit/providers/test_gemini_scheduler.py
 python -m pytest -q tests/unit/core/test_interaction_scheduler.py
 python -m pytest -q tests/unit/services/test_audio_transcriber.py
 python -m pytest -q tests/unit/coordination/test_store.py
+python -m pytest -q tests/integration/test_request_tracker.py tests/integration/test_handler_flow.py
+python -m pytest -q tests/unit/providers/test_tool_registration.py tests/unit/core/test_group_actions.py
 ```
 
 Before committing:
@@ -62,9 +64,12 @@ dependency that resolves in CI resolves in the image.
 - Context LRU/TTL bounds under 10,000 unique chats.
 - Embedding singleton loading and inference concurrency.
 - Whisper temporary-file cleanup, audio-size limits, and download concurrency.
-- Provider retry/fallback/deadline decisions, response control parsing, media
-  preparation, correlated logging, rate limits, lifecycle order, and delivered
-  outcome persistence.
+- Provider retries and fallbacks, response parsing, rate limits, and
+  delivery outcomes.
+- Media downloads through tools, chat and credential isolation in history
+  search, and authorization checks before group actions.
+- Request tracker lifecycle records, history retention, CLI lookup, and
+  correlation fields in text and JSON logs.
 - The full trigger matrix in `handlers/common.py`: private chats, mentions, the
   `يالبوت` keyword, reply chains, speculative replies, media without text, and
   WhatsApp status broadcasts.

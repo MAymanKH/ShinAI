@@ -35,7 +35,11 @@ _log_context: contextvars.ContextVar[dict[str, str] | None] = contextvars.Contex
 
 
 _CONTEXT_FIELDS = {
-    "interaction_id": "rid", "platform": "platform", "chat_id": "chat", "message_id": "msg", "user_id": "user",
+    "interaction_id": "rid",
+    "platform": "platform",
+    "chat_id": "chat",
+    "message_id": "msg",
+    "user_id": "user",
 }
 
 

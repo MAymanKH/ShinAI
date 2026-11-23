@@ -10,10 +10,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from openai import AsyncOpenAI
 
+from shin_ai.core.chat_tools import ChatToolContext
 from shin_ai.providers.tool_loop import run_tool_calling_chat
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
@@ -81,7 +82,7 @@ async def openai_provider(
     cfg: ProviderConfig,
     system_prompt: str,
     prompt: str,
-    tool_context: Any = None,
+    tool_context: ChatToolContext | None = None,
     *,
     attempt_timeout_seconds: float | None = None,
 ) -> tuple[str, list[dict]]:

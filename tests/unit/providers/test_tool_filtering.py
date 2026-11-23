@@ -1,13 +1,8 @@
-"""A tool the adapter would drop must never be offered.
-
-The tool result tells the model the side-effect "has been performed" and the
-system prompt then invites it to reply with [SKIP]. Offering a tool the adapter
-silently drops therefore produces total silence, not a degraded reply.
-"""
+"""Tool schemas match the actions each adapter supports."""
 
 import pytest
 
-from shin_ai.providers.tool_loop import TOOLS, tools_for_platform
+from shin_ai.core.chat_tools import TOOLS, tools_for_platform
 from shin_ai.utils.action_tools import MODERATE_USER_TOOL_SCHEMA
 
 
@@ -70,7 +65,7 @@ class TestModerationNarrowing:
 
 class TestNoPlatform:
     def test_every_tool_is_offered_when_there_is_no_platform(self) -> None:
-        """Media-description and pre-flight calls run without a bound chat."""
+        """Capability filtering can inspect a catalog without a bound platform."""
         assert _names(tools_for_platform(TOOLS, None)) == _names(TOOLS)
 
 

@@ -29,7 +29,10 @@ class _Platform:
 def test_extract_prompt_uses_text_then_media_placeholder() -> None:
     assert extract_prompt(_message(1, text="hello")) == "hello"
     assert extract_prompt(_message(2, photo=UnifiedMedia(type="PHOTO", id="photo"))) == "[User sent a photo]"
-    assert extract_prompt(_message(3, voice=UnifiedMedia(type="VOICE", id="voice"))) == "[User sent a voice message]"
+    assert (
+        extract_prompt(_message(3, voice=UnifiedMedia(type="VOICE", id="voice")))
+        == "[User sent a voice message]"
+    )
 
 
 def test_image_loader_uses_explicit_id_in_current_chat() -> None:
@@ -84,6 +87,8 @@ def test_image_loader_enforces_item_and_total_byte_limits(override_settings) -> 
 
     platform.download_media.reset_mock(side_effect=True)
     platform.download_media.side_effect = [b"x" * 6, b"y" * 4]
-    override_settings(media_module, "runtime", media_max_file_bytes=5, media_max_total_bytes=6, media_max_items=1)
+    override_settings(
+        media_module, "runtime", media_max_file_bytes=5, media_max_total_bytes=6, media_max_items=1
+    )
     assert len(asyncio.run(load_chat_images(platform, current))) == 1
     assert platform.download_media.await_count == 2

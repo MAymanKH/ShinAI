@@ -185,9 +185,7 @@ def test_router_uses_only_the_selected_gemini_keys_and_models(scoped_gemini, stu
 
     async def scenario():
         for msg in (_message(), _message(chat_id=99), _message(platform="discord")):
-            response, _ = await call_ai_provider(
-                msg=msg, system_prompt="system", prompt="hello"
-            )
+            response, _ = await call_ai_provider(msg=msg, system_prompt="system", prompt="hello")
             assert response == "answered"
 
     asyncio.run(scenario())
@@ -199,7 +197,7 @@ def test_router_uses_only_the_selected_gemini_keys_and_models(scoped_gemini, stu
 
 
 def test_image_tool_uses_only_chat_eligible_gemini_providers(scoped_gemini, stub_gemini, monkeypatch):
-    from shin_ai.providers import tool_loop
+    from shin_ai.core import chat_tools
 
     async def answer(_model):
         return SimpleNamespace(text="an image", usage_metadata=None), []
@@ -219,8 +217,8 @@ def test_image_tool_uses_only_chat_eligible_gemini_providers(scoped_gemini, stub
             ]
             from unittest.mock import AsyncMock
 
-            monkeypatch.setattr(tool_loop, "load_chat_images", AsyncMock(return_value=media))
-            assert await tool_loop.ask_gemini_about_image("question", None, msg, None) == "an image"
+            monkeypatch.setattr(chat_tools, "load_chat_images", AsyncMock(return_value=media))
+            assert await chat_tools.ask_gemini_about_image("question", None, msg, None) == "an image"
 
     asyncio.run(scenario())
     assert attempts == [("dedicated-model", "dedicated-secret"), ("shared-model", "shared-secret")]
@@ -291,10 +289,10 @@ def test_detailed_gemini_health_keeps_key_issues_in_their_provider_block(scoped_
 def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini, stub_gemini, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from shin_ai.providers import tool_loop
+    from shin_ai.core import chat_tools
 
     load = AsyncMock()
-    monkeypatch.setattr(tool_loop, "load_chat_images", load)
+    monkeypatch.setattr(chat_tools, "load_chat_images", load)
 
     scoped_gemini.pop("shared")
 
@@ -305,7 +303,7 @@ def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini
 
     async def scenario():
         msg = _message(chat_id=99)
-        result = await tool_loop.ask_gemini_about_image("question", None, msg, None)
+        result = await chat_tools.ask_gemini_about_image("question", None, msg, None)
         assert "No eligible Gemini provider" in result
         load.assert_not_awaited()
 

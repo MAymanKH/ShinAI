@@ -26,7 +26,6 @@ def register():
         logger.error("Failed to initialize WhatsApp handler: %s", e)
         return None
 
-
     async def _handle_whatsapp_message(event_msg: MessageEventType) -> None:
         unified_msg = await whatsapp_platform.ingest_event_message(event_msg)
 

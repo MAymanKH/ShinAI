@@ -11,6 +11,7 @@ import time
 from google import genai
 
 from shin_ai.coordination.runtime import get_coordination_store
+from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.gemini_errors import (
     GeminiFailure,
@@ -23,7 +24,6 @@ from shin_ai.providers.gemini_keys import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
-from shin_ai.providers.tool_loop import dispatch_tool, tools_for_context
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
@@ -101,7 +101,7 @@ async def gemini_api(
     system_prompt,
     prompt,
     media_list=None,
-    tool_context=None,
+    tool_context: ChatToolContext | None = None,
     *,
     provider: ProviderSettings | None = None,
     msg: UnifiedMessage | None = None,
@@ -291,10 +291,13 @@ def _build_gemini_contents(prompt: str, media_list=None) -> list:
     return contents
 
 
-def _build_gemini_config(system_prompt: str, model: str, tool_context=None, *, allow_tools: bool = True):
+def _build_gemini_config(
+    system_prompt: str, model: str, tool_context: ChatToolContext | None = None, *, allow_tools: bool = True
+):
     gemini_tools = (
         [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
-        if allow_tools else None
+        if allow_tools
+        else None
     )
     thinking_config = genai.types.ThinkingConfig(thinking_level="high") if "gemini-3" in model else None
     return genai.types.GenerateContentConfig(
@@ -349,7 +352,13 @@ def _param_to_gemini_schema(param: dict):
 
 
 async def _run_gemini_generation_loop(
-    genai_client, model: str, contents: list, config, tool_context=None, *, allow_tools: bool = True
+    genai_client,
+    model: str,
+    contents: list,
+    config,
+    tool_context: ChatToolContext | None = None,
+    *,
+    allow_tools: bool = True,
 ) -> tuple[object, list[dict]]:
     max_turns = 3
     current_turn = 0
@@ -383,5 +392,7 @@ async def _run_gemini_generation_loop(
     return response, pending_actions
 
 
-async def _dispatch_gemini_tool(fn_call, tool_context=None) -> tuple[str, dict | None]:
+async def _dispatch_gemini_tool(
+    fn_call, tool_context: ChatToolContext | None = None
+) -> tuple[str, dict | None]:
     return await dispatch_tool("Gemini", fn_call.name, dict(fn_call.args or {}), tool_context)

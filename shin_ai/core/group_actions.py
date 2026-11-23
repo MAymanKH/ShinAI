@@ -19,12 +19,24 @@ GROUP_TOOL_SCHEMAS = {
         },
     }
     for name, description, properties, required in (
-        ("pin_group_message", "Pin a message in this group or channel. Requires a direct admin request.",
-         {"message_id": _MESSAGE_ID}, []),
-        ("unpin_group_message", "Unpin a message in this group or channel. Requires a direct admin request.",
-         {"message_id": _MESSAGE_ID}, []),
-        ("rename_group", "Rename this group or channel. Requires a direct admin request with the new title.",
-         {"title": {"type": "string", "description": "Exact new title specified by the requester."}}, ["title"]),
+        (
+            "pin_group_message",
+            "Pin a message in this group or channel. Requires a direct admin request.",
+            {"message_id": _MESSAGE_ID},
+            [],
+        ),
+        (
+            "unpin_group_message",
+            "Unpin a message in this group or channel. Requires a direct admin request.",
+            {"message_id": _MESSAGE_ID},
+            [],
+        ),
+        (
+            "rename_group",
+            "Rename this group or channel. Requires a direct admin request with the new title.",
+            {"title": {"type": "string", "description": "Exact new title specified by the requester."}},
+            ["title"],
+        ),
     )
 }
 
@@ -53,17 +65,19 @@ def queue_group_action(
         if not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
             return "The new title must have 1 to 100 characters.", None
         title = title.strip()
-        if title not in (msg.text or msg.caption or "") or not title.isprintable():
+        if title not in (msg.text or msg.caption or "") or "\x00" in title:
             return "Use the exact title supplied in the triggering message.", None
         action = {"title": title}
     else:
         message_id = args.get("message_id")
         if message_id is None:
-            message_id = msg.reply_to_message_id or (msg.reply_to_message.id if msg.reply_to_message else None)
+            message_id = msg.reply_to_message_id or (
+                msg.reply_to_message.id if msg.reply_to_message else None
+            )
         if not isinstance(message_id, (int, str)) or isinstance(message_id, bool):
             return "A message ID or a reply target is required.", None
         message_id = str(message_id).strip()
-        if not 1 <= len(message_id) <= 128 or not message_id.isalnum():
+        if not 1 <= len(message_id) <= 128 or any(char.isspace() or char == "\x00" for char in message_id):
             return "Invalid message ID.", None
         if platform.uses_integer_message_ids:
             if not message_id.isascii() or not message_id.isdecimal() or len(message_id) > 20:
