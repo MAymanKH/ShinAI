@@ -416,7 +416,9 @@ def register(client) -> None:
             arguments = [arg.casefold() for arg in msg.command[1:]]
             try:
                 if arguments and arguments != ["short"]:
-                    await msg.reply("Use /shinai_analytics for the HTML report or /shinai_analytics short for the summary.")
+                    await msg.reply(
+                        "Use /shinai_analytics for the HTML report or /shinai_analytics short for the summary."
+                    )
                 elif arguments:
                     analytics = await load_analytics_data()
                     report, keyboard = _render_view(analytics, "main", 0)
@@ -433,7 +435,9 @@ def register(client) -> None:
                             try:
                                 await client.send_document(msg.from_user.id, document, force_document=True)
                             except PeerIdInvalid:
-                                await msg.reply("Open a private chat with me and run /shinai_analytics there.")
+                                await msg.reply(
+                                    "Open a private chat with me and run /shinai_analytics there."
+                                )
                             else:
                                 await msg.reply("I sent the analytics report to your private chat.")
             except Exception as e:

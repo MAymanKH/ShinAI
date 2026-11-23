@@ -164,4 +164,3 @@ async def test_analytics_command_modes(registered, monkeypatch, command, chat_ty
             msg.reply_document.assert_not_called()
         return
     assert not files
-
