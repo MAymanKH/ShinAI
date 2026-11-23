@@ -43,7 +43,7 @@ from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.stylers.style_retriever import get_style_examples
 from shin_ai.utils.context_manager import get_recent_context_string
-from shin_ai.utils.logger_config import bind_log_context, logger
+from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 from shin_ai.utils.memory import retrieve_memories
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
@@ -86,7 +86,7 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
             )
             return
 
-        _log_interaction_trigger(platform, msg)
+        _log_interaction_trigger(msg)
         trace = RequestTrace(interaction_id, platform.platform_name, str(msg.chat.id), str(msg.id))
         if _shutting_down:
             result = SubmissionResult(False, "scheduler_shutdown")
@@ -112,7 +112,7 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
                 "Interaction rejected — reason=%s pending=%d",
                 result.reason,
                 pending_count,
-                extra={"event_name": "interaction.rejected"},
+                extra={"event_name": "interaction.rejected", "event_fields": {"reason": result.reason, "pending": pending_count}},
             )
             return
         await track_request(trace, "queued")
@@ -194,7 +194,7 @@ def _log_interaction_error(payload: _AdmittedInteraction, error: BaseException) 
             "Interaction failed: %s",
             error,
             exc_info=(type(error), error, error.__traceback__),
-            extra={"event_name": "interaction.failed"},
+            extra={"event_name": "interaction.failed", "event_fields": {"error_type": type(error).__name__}},
         )
 
 
@@ -202,15 +202,14 @@ async def _record_interaction_drops(payloads: Sequence[_AdmittedInteraction], re
     for payload in payloads:
         with bind_log_context(**_message_log_context(payload.platform, payload.message, payload.trace.request_id)):
             logger.warning(
-                "Interaction dropped (reason=%s)", reason, extra={"event_name": "interaction.dropped"},
+                "Interaction dropped (reason=%s)", reason,
+                extra={"event_name": "interaction.dropped", "event_fields": {"reason": reason}},
             )
     await track_requests([payload.trace for payload in payloads], "dropped", reason)
 
 
-def _log_interaction_trigger(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
+def _log_interaction_trigger(msg: UnifiedMessage) -> None:
     user_name = (msg.from_user.username or msg.from_user.first_name) if msg.from_user else "unknown"
-    full_text = msg.text or msg.caption or ""
-    text_preview = full_text.replace("\n", " ")[: get_settings().logging.content_preview_chars]
     media_hint = ""
     if msg.photo:
         media_hint = " [photo]"
@@ -225,16 +224,12 @@ def _log_interaction_trigger(platform: PlatformAdapter, msg: UnifiedMessage) -> 
     elif msg.document:
         media_hint = " [document]"
     logger.info(
-        'Triggered — chat_name=%s user_name=%s type=%s%s text="%s%s"',
+        'Triggered — chat_name=%s user_name=%s type=%s%s text=%r',
         msg.chat.title or msg.chat.type,
         user_name,
         _get_interaction_type(msg).split("(")[0].strip(),
         media_hint,
-        text_preview if get_settings().logging.content_preview_chars else "<hidden>",
-        "..."
-        if get_settings().logging.content_preview_chars
-        and len(full_text) > get_settings().logging.content_preview_chars
-        else "",
+        content_preview(msg.text or msg.caption or ""),
         extra={"event_name": "interaction.triggered"},
     )
 
@@ -244,11 +239,22 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
     msg = payload.message
     with bind_log_context(**_message_log_context(platform, msg, payload.trace.request_id)):
         reset_request_context()
+        started = time.monotonic()
         try:
             await track_request(payload.trace, "running")
             status, reason = await _run_interaction(platform, msg)
+            duration_ms = round((time.monotonic() - started) * 1_000)
+            logger.info(
+                "Interaction finished (status=%s reason=%s duration_ms=%d)",
+                status, reason or "-", duration_ms,
+                extra={
+                    "event_name": "interaction.finished",
+                    "event_fields": {"status": status, "reason": reason, "duration_ms": duration_ms},
+                },
+            )
             await track_request(payload.trace, status, reason)
         except asyncio.CancelledError:
+            logger.info("Interaction cancelled during shutdown", extra={"event_name": "interaction.cancelled"})
             await track_request(payload.trace, "cancelled", "scheduler_shutdown")
             raise
         except Exception as error:
@@ -348,9 +354,9 @@ async def _passes_speculative_preflight(
             global_timeout_seconds=get_settings().ai.preflight_timeout_seconds,
         )
         if not eval_ans or "YES" not in eval_ans.strip().upper():
-            logger.debug("Pre-flight eval rejected speculative message. Eval: %r", eval_ans)
+            logger.debug("Pre-flight rejected speculative message", extra={"event_name": "preflight.rejected"})
             return False
-        logger.debug("Pre-flight evaluation passed.")
+        logger.debug("Pre-flight passed", extra={"event_name": "preflight.passed"})
         return True
     except Exception as e:
         logger.error("Pre-flight evaluation failed: %s", e, exc_info=True)
@@ -478,14 +484,7 @@ async def _execute_frozen_message(
         sent_messages: list[str] = []
 
         response = parse_model_response(answer or "", has_actions=bool(pending_actions))
-        if response.skips_all_text:
-            logger.info(
-                'AI chose to skip text%s — trigger="%s"',
-                " after tool action(s)" if pending_actions else "",
-                (prompt or "").replace("\n", " ")[:80],
-                extra={"event_name": "response.skipped"},
-            )
-        elif response.skip_token_found:
+        if response.skip_token_found and not response.skips_all_text:
             logger.debug("Stripped [SKIP] control token from combined text response")
 
         if response.filtered_meta_messages:

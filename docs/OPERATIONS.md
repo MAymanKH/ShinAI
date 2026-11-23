@@ -128,10 +128,10 @@ responses are excluded.
 
 With `logging.debug: false`, logs retain the main operational trail: lifecycle,
 trigger, queue, provider success/fallback, tool use, sent response/action, rate
-limit, and errors. With debug enabled, filter decisions, timing/context details,
-tool arguments, and useful SDK activity are added.
+limit, and errors. With debug enabled, the log includes filter decisions,
+delivery details, and selected SDK activity.
 
-Every admitted interaction carries fields such as:
+Each admitted interaction carries a request ID. A text file log includes the following fields.
 
 ```text
 rid=7f4ab229d1 platform=telegram chat=-100123 msg=456 user=789
@@ -151,10 +151,24 @@ rg 'ERROR|WARNING' shinai_bot.log*
 rg 'tool.requested|provider.fallback|response.sent' shinai_bot.log*
 ```
 
-The rotating file format always includes `module:function:line`. Console warnings
-and errors include a source location too. Set `logging.file: null` when systemd,
+The rotating file includes the source as `module:function:line`. Console warnings
+and errors include a source location too.
+
+Set `logging.file_format: json` for one JSON object per file line. Each record
+includes a UTC timestamp, level, event name, process ID, source, and message.
+Request records add `request_id`, platform, and available chat, message, and
+user IDs. Tool events include `fields.tool`, provider events include
+`fields.provider`, and `interaction.finished` includes status, reason, and
+duration. Filter JSON logs by request ID with this command.
+
+```bash
+jq -c 'select(.request_id == "7f4ab229d1")' shinai_bot.log
+```
+
+The console remains text in either file format. Use a new log path when changing
+formats if a log reader expects every line to use the same format. Set `logging.file: null` when systemd,
 Docker, or another process manager already rotates stdout. Set
-`content_preview_chars: 0` to hide message contents from normal logs. File writes
+`content_preview_chars: 0` to hide trigger, decision, and reply text previews. File writes
 and size-based rotation use an inter-process lock, so local instances may safely
 use the same configured log path and rotation settings.
 

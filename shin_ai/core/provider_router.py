@@ -85,7 +85,7 @@ async def call_ai_provider(
                     "AI provider succeeded — provider=%s attempt=%s",
                     provider.name,
                     attempt,
-                    extra={"event_name": "provider.succeeded"},
+                    extra={"event_name": "provider.succeeded", "event_fields": {"provider": provider.name, "attempt": attempt}},
                 )
                 return answer, pending_actions
             except TimeoutError as error:
@@ -107,7 +107,7 @@ async def call_ai_provider(
                 "Provider failed; falling back — provider=%s attempts=%s",
                 provider.name,
                 attempts,
-                extra={"event_name": "provider.fallback"},
+                extra={"event_name": "provider.fallback", "event_fields": {"provider": provider.name, "attempts": attempts}},
             )
 
     if last_error:

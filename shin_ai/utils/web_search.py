@@ -120,7 +120,7 @@ async def search_web_tool(query: str) -> str:
     # If the search limit was already hit, immediately return the exhaustion
     # error without doing any work.  This prevents the LLM from looping.
     if web_search_exhausted.get():
-        logger.warning("Web search already exhausted, rejecting query: '%s'", query)
+        logger.warning("Web search budget already exhausted", extra={"event_name": "web_search.exhausted"})
         return _format_error_as_result(
             query,
             "STOP: You have already exhausted all available web searches for this request. "
@@ -138,7 +138,7 @@ async def search_web_tool(query: str) -> str:
     remaining_time = get_settings().web_search_timeout_seconds - (now - start_time)
     if remaining_time <= 0:
         web_search_exhausted.set(True)
-        logger.warning("Web search time limit exceeded before executing query: '%s'", query)
+        logger.warning("Web search deadline reached", extra={"event_name": "web_search.deadline"})
         return _format_error_as_result(
             query,
             "STOP: Web search time limit exceeded. Do NOT call search_web_tool again. Respond using search results already gathered.",
@@ -149,14 +149,15 @@ async def search_web_tool(query: str) -> str:
     web_search_count.set(current_count)
     if current_count > 3:
         web_search_exhausted.set(True)
-        logger.warning("Web search limit reached (count: %s) for query: '%s'", current_count, query)
+        logger.warning("Web search limit reached (count=%d)", current_count, extra={"event_name": "web_search.exhausted"})
         return _format_error_as_result(
             query,
             "STOP: Web search limit reached (max 3). Do NOT call search_web_tool again. Respond using search results already gathered.",
         )
 
     logger.info(
-        f"Executing web search tool for query: '{query}' (Request count: {current_count}, remaining time: {remaining_time:.1f}s)"
+        "Web search started (count=%d remaining=%.1fs)", current_count, remaining_time,
+        extra={"event_name": "web_search.started"},
     )
 
     clean_query = query.strip().lower()
@@ -165,7 +166,7 @@ async def search_web_tool(query: str) -> str:
     if clean_query in _search_cache:
         cached_time, cached_res = _search_cache[clean_query]
         if now - cached_time < _CACHE_TTL:
-            logger.info("Returning cached web search results for query: '%s'", query)
+            logger.debug("Web search cache hit", extra={"event_name": "web_search.cached"})
             # Refresh recency so eviction is genuinely least-recently-used.
             _search_cache.move_to_end(clean_query)
             return cached_res
@@ -190,7 +191,8 @@ async def search_web_tool(query: str) -> str:
         if rem_time > 0:
             try:
                 logger.info(
-                    f"Attempting Firecrawl search for query: '{query}' (remaining time: {rem_time:.1f}s)"
+                    "Trying Firecrawl (remaining=%.1fs)", rem_time,
+                    extra={"event_name": "web_search.attempt"},
                 )
                 output_json = await asyncio.wait_for(
                     _do_firecrawl_search(query, firecrawl_key, rem_time), timeout=rem_time
@@ -200,10 +202,11 @@ async def search_web_tool(query: str) -> str:
                     if len(_search_cache) >= _MAX_CACHE_SIZE:
                         _search_cache.popitem(last=False)
                     _search_cache[clean_query] = (time.time(), output_json)
-                logger.info("Web search for query '%s' completed successfully using Firecrawl.", query)
+                logger.info("Web search completed (backend=firecrawl)", extra={"event_name": "web_search.succeeded"})
                 return output_json
             except Exception as e:
-                logger.warning("Firecrawl search failed, falling back to DuckDuckGo: %s", e)
+                logger.warning("Firecrawl search failed (error_type=%s)", type(e).__name__,
+                               extra={"event_name": "web_search.fallback"})
 
     async def _do_search(deadline: float):
         results_list = await asyncio.to_thread(lambda q: list(DDGS().text(q, max_results=3)), query)
@@ -262,7 +265,7 @@ async def search_web_tool(query: str) -> str:
     remaining_time = get_settings().web_search_timeout_seconds - (now - start_time)
     if remaining_time <= 0:
         web_search_exhausted.set(True)
-        logger.warning("Web search time limit exceeded before executing DuckDuckGo query: '%s'", query)
+        logger.warning("Web search deadline reached", extra={"event_name": "web_search.deadline"})
         return _format_error_as_result(
             query,
             "STOP: Web search time limit exceeded. Do NOT call search_web_tool again. Respond using search results already gathered.",
@@ -272,13 +275,14 @@ async def search_web_tool(query: str) -> str:
 
     try:
         logger.info(
-            f"Executing web search query '{query}' using DuckDuckGo (remaining time: {remaining_time:.1f}s)."
+            "Trying DuckDuckGo (remaining=%.1fs)", remaining_time,
+            extra={"event_name": "web_search.attempt"},
         )
         res = await asyncio.wait_for(_do_search(search_deadline), timeout=remaining_time)
-        logger.info("Web search for query '%s' completed successfully using DuckDuckGo.", query)
+        logger.info("Web search completed (backend=duckduckgo)", extra={"event_name": "web_search.succeeded"})
         return res
     except TimeoutError:
-        logger.warning("Web search timed out (overall limit: 30s) for query: '%s'", query)
+        logger.warning("Web search deadline reached", extra={"event_name": "web_search.deadline"})
         return _format_error_as_result(
             query,
             f"Web search overall time limit of {get_settings().web_search_timeout_seconds:.0f} seconds exceeded for this request. Please construct your final response using the search results already provided.",

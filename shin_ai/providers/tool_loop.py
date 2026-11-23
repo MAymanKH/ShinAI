@@ -257,7 +257,7 @@ async def dispatch_tool(
     logger.info(
         "Tool requested (provider=%s tool=%s)",
         provider_name, tool_name,
-        extra={"event_name": "tool.requested"},
+        extra={"event_name": "tool.requested", "event_fields": {"provider": provider_name, "tool": tool_name}},
     )
     try:
         if tool_name == "search_web_tool":
@@ -311,7 +311,7 @@ async def dispatch_tool(
     except Exception:
         logger.exception(
             "Tool failed (provider=%s tool=%s)", provider_name, tool_name,
-            extra={"event_name": "tool.failed"},
+            extra={"event_name": "tool.failed", "event_fields": {"provider": provider_name, "tool": tool_name}},
         )
         return f"Tool {tool_name} failed. The requested result is unavailable.", None
 

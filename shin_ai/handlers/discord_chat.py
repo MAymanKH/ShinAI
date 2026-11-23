@@ -22,7 +22,6 @@ def register() -> DiscordPlatform | None:
         return None
 
     discord_platform = DiscordPlatform(platform_settings.discord_bot_token)
-    debug = get_settings().debug
 
     @discord_platform.client.event
     async def on_message(message: discord.Message):
@@ -34,22 +33,10 @@ def register() -> DiscordPlatform | None:
         if should_record_context(unified_msg):
             add_message_to_context(unified_msg, coordination_scope=discord_platform.coordination_scope)
 
-        def _discord_debug(reason: str, text: str) -> None:
-            if not debug:
-                return
-            logger.debug(
-                "[DiscordFilter] chat=%s user=%s reason=%s text='%s'",
-                unified_msg.chat.id,
-                unified_msg.from_user.id if unified_msg.from_user else "unknown",
-                reason,
-                (text or "<no text>").replace(chr(10), " ")[:80],
-            )
-
         try:
             should_respond = await should_respond_to_message(
                 unified_msg,
                 coordination_scope=discord_platform.coordination_scope,
-                debug_hook=_discord_debug,
             )
         except Exception as e:
             logger.error("Discord filter evaluation failed: %s", e, exc_info=True)

@@ -167,3 +167,50 @@ def test_errors_capture_active_exception_traceback(tmp_path) -> None:
         for handler in test_logger.handlers:
             handler.close()
         test_logger.handlers.clear()
+
+
+def test_json_file_logs_context_fields_and_exception_on_one_line(tmp_path, capsys) -> None:
+    import json
+
+    log_path = tmp_path / "structured.jsonl"
+    test_logger = setup_logger("test.json_log", log_file=log_path, file_format="json")
+    try:
+        with bind_log_context(interaction_id="rid", platform="telegram", chat_id=2):
+            try:
+                raise ValueError("example")
+            except ValueError:
+                test_logger.exception(
+                    "Failed\nwith context",
+                    extra={"event_name": "tool.failed", "event_fields": {"tool": "search_chat_history"}},
+                )
+        test_logger.info("No active request")
+
+        first, second = [json.loads(line) for line in log_path.read_text().splitlines()]
+        assert first["event"] == "tool.failed"
+        assert first["request_id"] == "rid"
+        assert first["chat_id"] == "2"
+        assert first["fields"] == {"tool": "search_chat_history"}
+        assert first["message"] == "Failed\nwith context"
+        assert "ValueError: example" in first["exception"]
+        assert first["pid"] > 0
+        assert "request_id" not in second
+        assert "rid=rid platform=telegram" in capsys.readouterr().out
+    finally:
+        for handler in test_logger.handlers:
+            handler.close()
+        test_logger.handlers.clear()
+
+
+def test_content_preview_honors_disabled_and_multiline_limits(monkeypatch) -> None:
+    from dataclasses import replace
+
+    from shin_ai import settings
+    from shin_ai.utils.logger_config import content_preview
+
+    base = settings.get_settings()
+    config = replace(base, logging=replace(base.logging, content_preview_chars=0))
+    monkeypatch.setattr(settings, "get_settings", lambda: config)
+
+    assert content_preview("private") == "<hidden>"
+    config = replace(base, logging=replace(base.logging, content_preview_chars=8))
+    assert content_preview("a\nmessage continued") == "a messag..."

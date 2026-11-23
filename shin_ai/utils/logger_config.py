@@ -1,15 +1,17 @@
-"""Human-readable, correlated application logging."""
+"""Correlated console and rotating file logging."""
 
 from __future__ import annotations
 
 import contextvars
+import json
 import logging
 import multiprocessing
 import sys
 import warnings
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from concurrent_log_handler import ConcurrentRotatingFileHandler
 
@@ -30,6 +32,21 @@ _log_context: contextvars.ContextVar[dict[str, str] | None] = contextvars.Contex
     "shinai_log_context",
     default=None,
 )
+
+
+_CONTEXT_FIELDS = {
+    "interaction_id": "rid", "platform": "platform", "chat_id": "chat", "message_id": "msg", "user_id": "user",
+}
+
+
+def content_preview(text: str) -> str:
+    from shin_ai.settings import get_settings
+
+    limit = get_settings().logging.content_preview_chars
+    if limit == 0:
+        return "<hidden>"
+    line = " ".join(text.split())
+    return line[:limit] + ("..." if len(line) > limit else "")
 
 
 @contextmanager
@@ -60,20 +77,10 @@ class ApplicationLogFilter(logging.Filter):
         record.event_name = getattr(record, "event_name", None) or (
             f"{record.module}.{record.levelname.lower()}"
         )
-        if self.compact_context:
-            ordered = (
-                ("rid", context.get("interaction_id")),
-                ("platform", context.get("platform")),
-            )
-        else:
-            ordered = (
-                ("rid", context.get("interaction_id")),
-                ("platform", context.get("platform")),
-                ("chat", context.get("chat_id")),
-                ("msg", context.get("message_id")),
-                ("user", context.get("user_id")),
-            )
-        record.log_context = " ".join(f"{key}={value}" for key, value in ordered if value not in (None, ""))
+        context_fields = ("interaction_id", "platform") if self.compact_context else _CONTEXT_FIELDS
+        record.log_context = " ".join(
+            f"{_CONTEXT_FIELDS[key]}={context[key]}" for key in context_fields if context.get(key)
+        )
         if record.log_context:
             record.log_context += " | "
         return True
@@ -104,6 +111,32 @@ class ConsoleFormatter(logging.Formatter):
         return rendered
 
 
+class JsonLogFormatter(logging.Formatter):
+    """Write one JSON object per physical file line, including tracebacks."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        context = _log_context.get() or {}
+        fields = {
+            "timestamp": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "event": record.event_name,
+            "message": record.getMessage(),
+            "pid": record.process,
+            "source": f"{record.module}:{record.funcName}:{record.lineno}",
+        }
+        for key in _CONTEXT_FIELDS:
+            if context.get(key):
+                fields["request_id" if key == "interaction_id" else key] = context[key]
+        event_fields = getattr(record, "event_fields", None)
+        if event_fields:
+            fields["fields"] = event_fields
+        if record.exc_info:
+            fields["exception"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            fields["stack"] = self.formatStack(record.stack_info)
+        return json.dumps(fields, ensure_ascii=False, default=str)
+
+
 _CONSOLE_FORMATTER = ConsoleFormatter(
     "%(asctime)s | %(levelname)-7s | %(event_name)-22s | %(log_context)s%(message)s",
     datefmt="%H:%M:%S",
@@ -122,6 +155,7 @@ def setup_logger(
     debug: bool = False,
     max_bytes: int = 25_000_000,
     backup_count: int = 5,
+    file_format: Literal["text", "json"] = "text",
 ) -> logging.Logger:
     """Create one console handler and an optional rotating file handler."""
     previous_logger_class = logging.getLoggerClass()
@@ -131,7 +165,9 @@ def setup_logger(
     finally:
         logging.setLoggerClass(previous_logger_class)
     application_logger.propagate = False
-    application_logger.handlers.clear()
+    for handler in application_logger.handlers[:]:
+        application_logger.removeHandler(handler)
+        handler.close()
     level = logging.DEBUG if debug else logging.INFO
     application_logger.setLevel(level)
 
@@ -154,7 +190,7 @@ def setup_logger(
             encoding="utf-8",
         )
         file_handler.setLevel(level)
-        file_handler.setFormatter(_FILE_FORMATTER)
+        file_handler.setFormatter(JsonLogFormatter() if file_format == "json" else _FILE_FORMATTER)
         file_handler.addFilter(ApplicationLogFilter())
         application_logger.addHandler(file_handler)
 
@@ -193,7 +229,7 @@ def _configure_third_party_loggers(debug: bool) -> None:
     level = logging.INFO if debug else logging.WARNING
     for name in _THIRD_PARTY_LOGGERS:
         sdk_logger = logging.getLogger(name)
-        sdk_logger.setLevel(level)
+        sdk_logger.setLevel(logging.WARNING if name in {"httpx", "httpcore"} else level)
         if _sdk_noise_filter not in sdk_logger.filters:
             sdk_logger.addFilter(_sdk_noise_filter)
 
@@ -210,6 +246,7 @@ def configure_logging(settings: LoggingSettings) -> logging.Logger:
         debug=settings.debug,
         max_bytes=settings.max_bytes,
         backup_count=settings.backup_count,
+        file_format=settings.file_format,
     )
     _configure_third_party_loggers(settings.debug)
     if settings.debug:

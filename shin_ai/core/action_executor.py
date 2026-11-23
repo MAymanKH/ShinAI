@@ -21,9 +21,8 @@ from shin_ai.data.loader import (
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import save_reply
-from shin_ai.settings import get_settings
 from shin_ai.utils.context_manager import add_bot_message_to_context
-from shin_ai.utils.logger_config import logger
+from shin_ai.utils.logger_config import content_preview, logger
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -108,17 +107,15 @@ async def execute_text_messages(
                 sent_id = await platform.send_message(msg.chat.id, text, reply_to_id)
             if sent_id:
                 sent_messages.append(text)
-                preview = text.replace("\n", " ")[: get_settings().logging.content_preview_chars]
                 logger.info(
-                    'Responded — part=%d/%d text="%s%s"',
+                    "Response sent (part=%d/%d text=%r)",
                     idx + 1,
                     len(pairs),
-                    preview if get_settings().logging.content_preview_chars else "<hidden>",
-                    "..."
-                    if get_settings().logging.content_preview_chars
-                    and len(text) > get_settings().logging.content_preview_chars
-                    else "",
-                    extra={"event_name": "response.sent"},
+                    content_preview(text),
+                    extra={
+                        "event_name": "response.sent",
+                        "event_fields": {"part": idx + 1, "parts": len(pairs), "sent_id": sent_id},
+                    },
                 )
                 logger.debug(
                     "Delivery details — sent_id=%s reply_to=%s",

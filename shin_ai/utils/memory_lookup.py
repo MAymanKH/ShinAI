@@ -271,15 +271,8 @@ async def memory_lookup_tool(
     Returns a JSON string with the matching memories or an error object.
     """
     logger.debug(
-        "Memory lookup — keywords=%r, usernames=%r, chat_titles=%r, platform=%r, "
-        "time_start=%r, time_end=%r, limit=%d",
-        keywords,
-        usernames,
-        chat_titles,
-        platform,
-        time_start,
-        time_end,
-        limit,
+        "Memory lookup requested",
+        extra={"event_name": "memory.lookup"},
     )
 
     # Validation

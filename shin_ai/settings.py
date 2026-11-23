@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -157,6 +157,7 @@ class LoggingSettings:
     max_bytes: int
     backup_count: int
     content_preview_chars: int
+    file_format: Literal["text", "json"] = "text"
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,12 +327,16 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     log_file = None if log_file_value in (None, "", False) else Path(str(log_file_value))
     if log_file is not None and not log_file.is_absolute():
         log_file = project_root / log_file
+    file_format = logging_raw.get("file_format", "text")
+    if file_format not in ("text", "json"):
+        raise ValueError("logging.file_format must be text or json.")
     logging_settings = LoggingSettings(
         debug=bool(logging_raw.get("debug", raw.get("debug", False))),
         file=log_file,
         max_bytes=_positive_int(logging_raw.get("max_bytes"), name="logging.max_bytes", default=25_000_000),
         backup_count=_positive_int(logging_raw.get("backup_count"), name="logging.backup_count", default=5),
         content_preview_chars=max(0, int(logging_raw.get("content_preview_chars", 120))),
+        file_format=file_format,
     )
 
     tracker_raw = raw.get("request_tracker") or {}

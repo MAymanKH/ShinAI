@@ -28,7 +28,6 @@ def register(client) -> TelegramPlatform | None:
         return None
 
     telegram_platform = TelegramPlatform(client)
-    debug = get_settings().debug
 
     @client.on_message(filters.incoming, group=-1)
     async def context_recorder(_client: Client, msg: Message):
@@ -43,17 +42,6 @@ def register(client) -> TelegramPlatform | None:
         except Exception as e:
             logger.error("Context recorder failed: %s", e)
 
-    def _telegram_debug(reason: str, text: str, msg: Message) -> None:
-        if not debug:
-            return
-        logger.debug(
-            "[TelegramFilter] chat=%s user=%s reason=%s text='%s'",
-            getattr(msg.chat, "id", "unknown"),
-            getattr(msg.from_user, "id", "unknown") if msg.from_user else "unknown",
-            reason,
-            (text or "<no text>").replace("\n", " ")[:80],
-        )
-
     @client.on_message(filters.incoming)
     async def yalbot(_client: Client, msg: Message):
         """Main message handler translating Pyrogram out to the unified layer."""
@@ -63,18 +51,9 @@ def register(client) -> TelegramPlatform | None:
             if not is_supported_chat(unified_msg):
                 return
 
-            if debug:
-                logger.debug(
-                    "[TelegramRecv] chat=%s type=%s user=%s",
-                    getattr(msg.chat, "id", "unknown"),
-                    str(unified_msg.chat.type).lower(),
-                    getattr(msg.from_user, "id", "unknown") if msg.from_user else "unknown",
-                )
-
             should_respond = await should_respond_to_message(
                 unified_msg,
                 coordination_scope=telegram_platform.coordination_scope,
-                debug_hook=lambda reason, text: _telegram_debug(reason, text, msg),
             )
         except Exception as e:
             logger.error("Telegram filter evaluation failed: %s", e, exc_info=True)

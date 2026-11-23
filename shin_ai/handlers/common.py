@@ -1,9 +1,11 @@
+import logging
 import random
 from collections.abc import Callable
 
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import check_and_clear_next_message_watch, check_reply_chain
 from shin_ai.settings import get_settings
+from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 
 SUPPORTED_CHAT_TYPES = {"PRIVATE", "GROUP", "SUPERGROUP"}
 
@@ -52,8 +54,20 @@ async def should_respond_to_message(
     debug_hook: Callable[[str, str], None] | None = None,
 ) -> bool:
     def _debug(reason: str) -> None:
+        text = _message_text(msg)
         if debug_hook:
-            debug_hook(reason, _message_text(msg))
+            debug_hook(reason, text)
+        if logger.isEnabledFor(logging.DEBUG):
+            with bind_log_context(
+                platform=msg.platform,
+                chat_id=msg.chat.id if msg.chat else None,
+                message_id=msg.id,
+                user_id=msg.from_user.id if msg.from_user else None,
+            ):
+                logger.debug(
+                    "Trigger decision (reason=%s text=%r)", reason, content_preview(text),
+                    extra={"event_name": "ingress.decision", "event_fields": {"reason": reason}},
+                )
 
     if not msg.from_user or msg.from_user.is_self:
         _debug("skip:self_or_missing_sender")

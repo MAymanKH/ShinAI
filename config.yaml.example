@@ -32,6 +32,7 @@ logging:
   debug: false
   # Set to null to log only to stdout (recommended when a process manager captures logs).
   file: shinai_bot.log
+  file_format: text  # Use json for one structured record per line.
   max_bytes: 25000000
   backup_count: 5
   # Number of user/response characters shown in normal interaction log lines. Use 0 to hide content.

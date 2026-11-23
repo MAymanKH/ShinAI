@@ -26,7 +26,6 @@ def register():
         logger.error("Failed to initialize WhatsApp handler: %s", e)
         return None
 
-    debug = get_settings().debug
 
     async def _handle_whatsapp_message(event_msg: MessageEventType) -> None:
         unified_msg = await whatsapp_platform.ingest_event_message(event_msg)
@@ -34,21 +33,9 @@ def register():
         if should_record_context(unified_msg):
             add_message_to_context(unified_msg, coordination_scope=whatsapp_platform.coordination_scope)
 
-        def _whatsapp_debug(reason: str, text: str) -> None:
-            if not debug:
-                return
-            logger.debug(
-                "[WhatsAppFilter] chat=%s user=%s reason=%s text='%s'",
-                unified_msg.chat.id,
-                unified_msg.from_user.id if unified_msg.from_user else "unknown",
-                reason,
-                (text or "<no text>").replace("\n", " ")[:80],
-            )
-
         should_respond = await should_respond_to_message(
             unified_msg,
             coordination_scope=whatsapp_platform.coordination_scope,
-            debug_hook=_whatsapp_debug,
         )
 
         if should_respond:
