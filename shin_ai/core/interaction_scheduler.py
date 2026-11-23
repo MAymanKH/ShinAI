@@ -7,14 +7,14 @@ import heapq
 import itertools
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import Awaitable, Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from typing import TypeVar
 
 Payload = TypeVar("Payload")
 Handler = Callable[[Payload], Awaitable[None]]
 ErrorHandler = Callable[[Payload, BaseException], None]
-DropHandler = Callable[[Payload, str], None]
+DropHandler = Callable[[Sequence[Payload], str], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +112,8 @@ class InteractionScheduler[Payload]:
         *,
         delay_seconds: float = 0.0,
     ) -> SubmissionResult[Payload]:
+        if not self._accepting:
+            return SubmissionResult(False, "scheduler_closed")
         if not self._running:
             await self.start()
         async with self._condition:
@@ -126,8 +128,6 @@ class InteractionScheduler[Payload]:
                 dropped = queue.jobs.popleft()
                 dropped_payload = dropped.payload
                 self._pending -= 1
-                if self._on_drop:
-                    self._on_drop(dropped.payload, "per_chat_queue_full")
 
             now = self._clock()
             apply_delay = not queue.active and not queue.jobs
@@ -153,11 +153,15 @@ class InteractionScheduler[Payload]:
                 # The previous heap entry is now stale; add the new front.
                 self._schedule_front(queue)
             self._condition.notify_all()
-            return SubmissionResult(
+            result = SubmissionResult(
                 True,
                 dropped=dropped_payload,
                 delay_applied=max(0.0, delay_seconds) if apply_delay else 0.0,
             )
+
+        if dropped_payload is not None and self._on_drop:
+            await self._on_drop((dropped_payload,), "per_chat_queue_full")
+        return result
 
     def _pop_due_job(self, now: float) -> _Job[Payload] | None:
         while self._ready_heap:
@@ -214,7 +218,7 @@ class InteractionScheduler[Payload]:
         try:
             if self._clock() > job.expires_at:
                 if self._on_drop:
-                    self._on_drop(job.payload, "interaction_expired")
+                    await self._on_drop((job.payload,), "interaction_expired")
                 return
             await self._handler(job.payload)
         except asyncio.CancelledError:
@@ -244,17 +248,21 @@ class InteractionScheduler[Payload]:
         try:
             await asyncio.wait_for(self.wait_idle(), timeout=grace_seconds)
         except TimeoutError:
-            for task in tuple(self._active_tasks):
+            pass
+        finally:
+            self._running = False
+            if self._dispatcher is not None:
+                self._dispatcher.cancel()
+                await asyncio.gather(self._dispatcher, return_exceptions=True)
+            active = tuple(self._active_tasks)
+            for task in active:
                 task.cancel()
-            if self._active_tasks:
-                await asyncio.gather(*self._active_tasks, return_exceptions=True)
-        self._running = False
-        async with self._condition:
-            self._condition.notify_all()
-        if self._dispatcher is not None:
-            self._dispatcher.cancel()
-            await asyncio.gather(self._dispatcher, return_exceptions=True)
-        self._queues.clear()
-        self._ready_heap.clear()
-        self._pending = 0
-        self._idle.set()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+            pending = [job.payload for queue in self._queues.values() for job in queue.jobs]
+            self._queues.clear()
+            self._ready_heap.clear()
+            self._pending = 0
+            self._idle.set()
+            if pending and self._on_drop:
+                await self._on_drop(pending, "scheduler_shutdown")

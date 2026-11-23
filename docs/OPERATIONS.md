@@ -101,6 +101,29 @@ If memory still grows continuously after traffic stops, check these first:
 5. Compare each process separately; SQLite coordination does not combine their
    RSS values or model allocations.
 
+## Inspect local requests
+
+Run the tracker from the repository with the same configuration as the bot.
+
+```bash
+python -m shin_ai.services.request_tracker --limit 20
+python -m shin_ai.services.request_tracker --id 7f4ab229d1
+```
+
+The tracker prints one JSON record per attempt. Each row contains the request ID,
+platform, chat and message IDs, process ID, start and last update times in Unix
+seconds, and the latest status. Use the request ID from `rid=` in the logs to
+look up a specific interaction. Failed, skipped, rejected, and dropped requests
+include a reason. A process killed before cleanup can leave a request in
+`queued` or `running`.
+
+The default database is `data/requests.sqlite3` and retains the latest 10,000
+attempts. Configure `request_tracker.max_records` to change the cap or set
+`request_tracker.database_path: null` to disable tracking. Pass `--database`
+to inspect a copy or a database from a different instance. The tracker stores
+request metadata and outcomes. Message text, attachments, prompts, and provider
+responses are excluded.
+
 ## Logs
 
 With `logging.debug: false`, logs retain the main operational trail: lifecycle,

@@ -145,6 +145,12 @@ class CoordinationSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class RequestTrackerSettings:
+    database_path: Path | None
+    max_records: int
+
+
+@dataclass(frozen=True, slots=True)
 class LoggingSettings:
     debug: bool
     file: Path | None
@@ -175,6 +181,7 @@ class ShinAISettings:
     chroma: ChromaSettings
     runtime: RuntimeSettings
     coordination: CoordinationSettings
+    request_tracker: RequestTrackerSettings
     style_group_id: str | None
     ai: AISettings
     firecrawl: FirecrawlSettings
@@ -325,6 +332,13 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         max_bytes=_positive_int(logging_raw.get("max_bytes"), name="logging.max_bytes", default=25_000_000),
         backup_count=_positive_int(logging_raw.get("backup_count"), name="logging.backup_count", default=5),
         content_preview_chars=max(0, int(logging_raw.get("content_preview_chars", 120))),
+    )
+
+    tracker_raw = raw.get("request_tracker") or {}
+    tracker_database = _optional_string(tracker_raw.get("database_path", "data/requests.sqlite3"))
+    request_tracker = RequestTrackerSettings(
+        database_path=project_root / tracker_database if tracker_database is not None else None,
+        max_records=_positive_int(tracker_raw.get("max_records"), name="request_tracker.max_records", default=10_000),
     )
 
     runtime_raw = raw.get("runtime") or {}
@@ -606,6 +620,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         chroma=chroma,
         runtime=runtime,
         coordination=coordination,
+        request_tracker=request_tracker,
         style_group_id=_optional_string(raw.get("style_group_id")),
         ai=ai,
         firecrawl=FirecrawlSettings(api_key=_optional_string(firecrawl_raw.get("api_key"))),

@@ -103,6 +103,10 @@ def test_scheduler_drops_oldest_pending_job_for_busy_chat() -> None:
     async def scenario() -> None:
         handled: list[int] = []
         dropped: list[tuple[int, str]] = []
+
+        async def on_drop(payloads, reason):
+            dropped.extend((payload, reason) for payload in payloads)
+
         first_started = asyncio.Event()
         release_first = asyncio.Event()
 
@@ -118,7 +122,7 @@ def test_scheduler_drops_oldest_pending_job_for_busy_chat() -> None:
             max_pending=10,
             per_chat_limit=2,
             job_ttl_seconds=60,
-            on_drop=lambda payload, reason: dropped.append((payload, reason)),
+            on_drop=on_drop,
         )
         await scheduler.submit("chat", 0)
         await first_started.wait()
@@ -161,13 +165,17 @@ def test_scheduler_ttl_starts_after_intentional_delay() -> None:
         clock = FakeClock()
         handled: list[str] = []
         dropped: list[tuple[str, str]] = []
+
+        async def on_drop(payloads, reason):
+            dropped.extend((payload, reason) for payload in payloads)
+
         scheduler = InteractionScheduler(
             lambda payload: asyncio.sleep(0, result=handled.append(payload)),
             max_concurrent=1,
             max_pending=10,
             per_chat_limit=10,
             job_ttl_seconds=300,
-            on_drop=lambda payload, reason: dropped.append((payload, reason)),
+            on_drop=on_drop,
             clock=clock,
         )
 
@@ -188,13 +196,17 @@ def test_scheduler_drops_job_after_delay_plus_queue_ttl() -> None:
         clock = FakeClock()
         handled: list[str] = []
         dropped: list[tuple[str, str]] = []
+
+        async def on_drop(payloads, reason):
+            dropped.extend((payload, reason) for payload in payloads)
+
         scheduler = InteractionScheduler(
             lambda payload: asyncio.sleep(0, result=handled.append(payload)),
             max_concurrent=1,
             max_pending=10,
             per_chat_limit=10,
             job_ttl_seconds=300,
-            on_drop=lambda payload, reason: dropped.append((payload, reason)),
+            on_drop=on_drop,
             clock=clock,
         )
 

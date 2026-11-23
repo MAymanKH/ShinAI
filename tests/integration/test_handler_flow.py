@@ -227,7 +227,9 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch)
     monkeypatch.setattr(handler, "start_typing", AsyncMock())
     monkeypatch.setattr(handler, "stop_typing", AsyncMock())
 
-    asyncio.run(handler._process_admitted_interaction(handler._AdmittedInteraction(platform, msg, "rid")))
+    monkeypatch.setattr(handler, "track_request", AsyncMock())
+    trace = handler.RequestTrace("rid", platform.platform_name, str(msg.chat.id), str(msg.id))
+    asyncio.run(handler._process_admitted_interaction(handler._AdmittedInteraction(platform, msg, trace)))
 
     assert "[User sent a photo]" in provider.await_args.kwargs["prompt"]
     platform.download_media.assert_not_awaited()

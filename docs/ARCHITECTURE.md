@@ -51,6 +51,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Audio | `services/audio_transcriber.py` | Downloads are bounded; Whisper can run in a reclaimable child process |
 | Short context | `utils/context_manager.py` | Credential-scoped context with LRU, per-chat size, and idle TTL limits |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
+| Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
 | Composition | `app.py`, `main.py` | The only place that wires clients, handlers and services together |
 | Configuration | `settings.py` | Parsed once, validated eagerly, read at point of use |

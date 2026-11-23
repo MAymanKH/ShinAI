@@ -37,6 +37,12 @@ logging:
   # Number of user/response characters shown in normal interaction log lines. Use 0 to hide content.
   content_preview_chars: 120
 
+# --- Local request tracker ---
+request_tracker:
+  # Set to null to disable tracking.
+  database_path: data/requests.sqlite3
+  max_records: 10000
+
 # --- Response Timing ---
 response:
   # Randomized delay before the bot responds

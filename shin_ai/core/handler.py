@@ -4,11 +4,13 @@ Core Handler Module
 Universal message handler logic for ShinAI, agnostic of platform.
 """
 
+import asyncio
 import hashlib
 import os
 import random
 import re as _re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from shin_ai.coordination.runtime import get_coordination_store
@@ -17,7 +19,7 @@ from shin_ai.core.action_executor import (
     execute_text_messages,
     save_interaction_memory,
 )
-from shin_ai.core.interaction_scheduler import InteractionScheduler
+from shin_ai.core.interaction_scheduler import InteractionScheduler, SubmissionResult
 from shin_ai.core.prompt_builder import (
     build_runtime_context,
     build_target_instructions,
@@ -35,6 +37,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import get_reply_chain
+from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
 from shin_ai.services.social import get_social_context
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
@@ -49,7 +52,10 @@ from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_l
 class _AdmittedInteraction:
     platform: PlatformAdapter
     message: UnifiedMessage
-    interaction_id: str
+    trace: RequestTrace
+
+
+RequestOutcome = tuple[RequestStatus, str | None]
 
 
 _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
@@ -81,13 +87,21 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
             return
 
         _log_interaction_trigger(platform, msg)
-        delay = random.uniform(get_settings().min_delay_seconds, get_settings().max_delay_seconds)
-        result = await _get_interaction_scheduler().submit(
-            (platform.coordination_scope, str(msg.chat.id)),
-            _AdmittedInteraction(platform, msg, interaction_id),
-            delay_seconds=delay,
-        )
+        trace = RequestTrace(interaction_id, platform.platform_name, str(msg.chat.id), str(msg.id))
+        if _shutting_down:
+            result = SubmissionResult(False, "scheduler_shutdown")
+            pending_count = 0
+        else:
+            delay = random.uniform(get_settings().min_delay_seconds, get_settings().max_delay_seconds)
+            scheduler = _get_interaction_scheduler()
+            result = await scheduler.submit(
+                (platform.coordination_scope, str(msg.chat.id)),
+                _AdmittedInteraction(platform, msg, trace),
+                delay_seconds=delay,
+            )
+            pending_count = scheduler.pending_count
         if not result.accepted:
+            await track_request(trace, "rejected", result.reason)
             if claim is not None:
                 key, owner = claim
                 try:
@@ -97,10 +111,12 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
             logger.warning(
                 "Interaction rejected — reason=%s pending=%d",
                 result.reason,
-                _get_interaction_scheduler().pending_count,
+                pending_count,
                 extra={"event_name": "interaction.rejected"},
             )
-        elif result.delay_applied > 0.1:
+            return
+        await track_request(trace, "queued")
+        if result.delay_applied > 0.1:
             logger.info(
                 "Reply queued — delay=%.2fs",
                 result.delay_applied,
@@ -157,7 +173,7 @@ def _get_interaction_scheduler() -> InteractionScheduler[_AdmittedInteraction]:
             per_chat_limit=get_settings().runtime.per_chat_queue_size,
             job_ttl_seconds=get_settings().runtime.interaction_ttl_seconds,
             on_error=_log_interaction_error,
-            on_drop=_log_interaction_drop,
+            on_drop=_record_interaction_drops,
         )
     return _interaction_scheduler
 
@@ -173,7 +189,7 @@ async def shutdown_interaction_scheduler() -> None:
 
 def _log_interaction_error(payload: _AdmittedInteraction, error: BaseException) -> None:
     msg = payload.message
-    with bind_log_context(**_message_log_context(payload.platform, msg, payload.interaction_id)):
+    with bind_log_context(**_message_log_context(payload.platform, msg, payload.trace.request_id)):
         logger.error(
             "Interaction failed: %s",
             error,
@@ -182,14 +198,13 @@ def _log_interaction_error(payload: _AdmittedInteraction, error: BaseException) 
         )
 
 
-def _log_interaction_drop(payload: _AdmittedInteraction, reason: str) -> None:
-    msg = payload.message
-    with bind_log_context(**_message_log_context(payload.platform, msg, payload.interaction_id)):
-        logger.warning(
-            "Interaction dropped — reason=%s",
-            reason,
-            extra={"event_name": "interaction.dropped"},
-        )
+async def _record_interaction_drops(payloads: Sequence[_AdmittedInteraction], reason: str) -> None:
+    for payload in payloads:
+        with bind_log_context(**_message_log_context(payload.platform, payload.message, payload.trace.request_id)):
+            logger.warning(
+                "Interaction dropped (reason=%s)", reason, extra={"event_name": "interaction.dropped"},
+            )
+    await track_requests([payload.trace for payload in payloads], "dropped", reason)
 
 
 def _log_interaction_trigger(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
@@ -227,60 +242,71 @@ def _log_interaction_trigger(platform: PlatformAdapter, msg: UnifiedMessage) -> 
 async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
     platform = payload.platform
     msg = payload.message
-    with bind_log_context(**_message_log_context(platform, msg, payload.interaction_id)):
+    with bind_log_context(**_message_log_context(platform, msg, payload.trace.request_id)):
         reset_request_context()
         try:
-            if msg.from_user and not await check_rate_limit_shared(
-                platform.platform_name,
-                msg.from_user.id,
-                coordination_scope=platform.coordination_scope,
-            ):
-                logger.debug(
-                    "User rate limit hit",
-                    extra={"event_name": "interaction.rate_limited"},
-                )
-                return
-            if msg.chat.type != "PRIVATE" and not await check_group_rate_limit_shared(
-                platform.platform_name,
-                msg.chat.id,
-                coordination_scope=platform.coordination_scope,
-            ):
-                logger.debug(
-                    "Group rate limit hit — allowed=%d window=%.0fs",
-                    get_settings().group_rate_limit_max_responses,
-                    get_settings().group_rate_limit_window_seconds,
-                    extra={"event_name": "interaction.rate_limited"},
-                )
-                return
-
-            if is_trivial_message(msg):
-                logger.info(
-                    "Skipped reply — trivial message (laugh/sticker/emoji-only)",
-                    extra={"event_name": "interaction.trivial"},
-                )
-                return
-
-            recent_context_section = _get_recent_context(platform, msg)
-
-            if not await _passes_speculative_preflight(msg, extract_prompt(msg), recent_context_section):
-                return
-
-            prompt = extract_prompt(msg)
-            reply_text = await _get_reply_chain_text(platform, msg)
-            await _execute_frozen_message(
-                platform=platform,
-                msg=msg,
-                prompt=prompt,
-                reply_text=reply_text,
-                recent_context_section=recent_context_section,
-                style_examples=await _get_style_examples(prompt),
-                social_context_section=await get_social_context(msg, reply_text),
-                memory_section=await _get_memory_section(prompt, msg),
-                runtime_context=await _build_runtime_context(platform, msg),
-                target_instructions=_build_target_instructions(msg),
-            )
+            await track_request(payload.trace, "running")
+            status, reason = await _run_interaction(platform, msg)
+            await track_request(payload.trace, status, reason)
+        except asyncio.CancelledError:
+            await track_request(payload.trace, "cancelled", "scheduler_shutdown")
+            raise
+        except Exception as error:
+            await track_request(payload.trace, "failed", type(error).__name__)
+            raise
         finally:
             reset_request_context()
+
+
+async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> RequestOutcome:
+    if msg.from_user and not await check_rate_limit_shared(
+        platform.platform_name,
+        msg.from_user.id,
+        coordination_scope=platform.coordination_scope,
+    ):
+        logger.debug(
+            "User rate limit hit",
+            extra={"event_name": "interaction.rate_limited"},
+        )
+        return "skipped", "user_rate_limit"
+    if msg.chat.type != "PRIVATE" and not await check_group_rate_limit_shared(
+        platform.platform_name,
+        msg.chat.id,
+        coordination_scope=platform.coordination_scope,
+    ):
+        logger.debug(
+            "Group rate limit hit — allowed=%d window=%.0fs",
+            get_settings().group_rate_limit_max_responses,
+            get_settings().group_rate_limit_window_seconds,
+            extra={"event_name": "interaction.rate_limited"},
+        )
+        return "skipped", "group_rate_limit"
+
+    if is_trivial_message(msg):
+        logger.info(
+            "Skipped reply — trivial message (laugh/sticker/emoji-only)",
+            extra={"event_name": "interaction.trivial"},
+        )
+        return "skipped", "trivial_message"
+
+    recent_context_section = _get_recent_context(platform, msg)
+
+    prompt = extract_prompt(msg)
+    if not await _passes_speculative_preflight(msg, prompt, recent_context_section):
+        return "skipped", "speculative_preflight"
+    reply_text = await _get_reply_chain_text(platform, msg)
+    return await _execute_frozen_message(
+        platform=platform,
+        msg=msg,
+        prompt=prompt,
+        reply_text=reply_text,
+        recent_context_section=recent_context_section,
+        style_examples=await _get_style_examples(prompt),
+        social_context_section=await get_social_context(msg, reply_text),
+        memory_section=await _get_memory_section(prompt, msg),
+        runtime_context=await _build_runtime_context(platform, msg),
+        target_instructions=_build_target_instructions(msg),
+    )
 
 
 async def _passes_speculative_preflight(
@@ -387,7 +413,7 @@ async def _execute_frozen_message(
     memory_section: str,
     runtime_context: str,
     target_instructions: str,
-):
+) -> RequestOutcome:
     typing_session: TypingSession | None = None
 
     # Static system prompt — 100% cacheable, never changes
@@ -438,7 +464,7 @@ async def _execute_frozen_message(
                     messages=[_CAPACITY_MESSAGE],
                     default_reply_to_id=msg.id,
                 )
-            return
+            return "failed", "providers_exhausted"
 
         # Execute tool-called actions (reactions, stickers, moderation)
         # FIRST — before any text/skip logic so they always run even if
@@ -477,6 +503,10 @@ async def _execute_frozen_message(
             )
             sent_messages.extend(delivered)
 
+        delivery_failed = (
+            len(sent_messages) < len(response.messages)
+            or len(action_result.completed_actions) < len(pending_actions)
+        )
         if action_result.errors:
             error_context = "\n".join(f"- {err}" for err in action_result.errors)
             error_prompt = (
@@ -522,6 +552,11 @@ async def _execute_frozen_message(
             reply_text=reply_text,
             trigger=_direct_trigger(msg) or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
         )
+        if sent_messages or action_result.completed_actions:
+            return "delivered", "partial_delivery" if delivery_failed else None
+        if delivery_failed:
+            return "failed", "delivery_failed"
+        return "skipped", "model_skipped"
     finally:
         if typing_session is not None:
             await stop_typing(typing_session)
