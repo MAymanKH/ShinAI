@@ -100,11 +100,11 @@ def reset_context_buffer() -> None:
     _context_buffer = None
 
 
-def _get_chat_key(platform: str, chat_id: int | str) -> str:
-    return chat_scope_key(platform, platform, chat_id)
+def _get_chat_key(platform: str, chat_id: int | str, coordination_scope: str | None) -> str:
+    return chat_scope_key(coordination_scope or platform, platform, chat_id)
 
 
-def add_message_to_context(msg: UnifiedMessage) -> None:
+def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | None = None) -> None:
     if not msg.chat or not msg.from_user:
         return
 
@@ -137,7 +137,7 @@ def add_message_to_context(msg: UnifiedMessage) -> None:
         text_content = msg.text or msg.caption or "[Other Media]"
 
     _get_buffer().append(
-        _get_chat_key(msg.platform, msg.chat.id),
+        _get_chat_key(msg.platform, msg.chat.id, coordination_scope),
         {
             "platform": msg.platform,
             "msg_id": msg.id,
@@ -163,6 +163,7 @@ def add_bot_message_to_context(
     reply_to_user: str | None = None,
     media_type: str | None = None,
     timestamp: float | None = None,
+    coordination_scope: str | None = None,
 ) -> None:
     if not bot_user:
         return
@@ -180,7 +181,7 @@ def add_bot_message_to_context(
         text_content = text or ""
 
     _get_buffer().append(
-        _get_chat_key(platform, chat_id),
+        _get_chat_key(platform, chat_id, coordination_scope),
         {
             "platform": platform,
             "msg_id": msg_id,
@@ -199,8 +200,10 @@ def get_recent_context_string(
     platform: str,
     chat_id: int | str,
     current_msg_id: int | str | None = None,
+    *,
+    coordination_scope: str | None = None,
 ) -> str:
-    messages = _get_buffer().snapshot(_get_chat_key(platform, chat_id))
+    messages = _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))
     lines = []
     for message in messages:
         if current_msg_id is not None and str(message["msg_id"]) == str(current_msg_id):
@@ -222,9 +225,10 @@ def _recent_media(
     *,
     allowed: Callable[[str | None], bool],
     max_count: int,
+    coordination_scope: str | None,
 ) -> list[dict]:
     result = []
-    for message in reversed(_get_buffer().snapshot(_get_chat_key(platform, chat_id))):
+    for message in reversed(_get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))):
         if allowed(message.get("media_type")):
             result.append(
                 {
@@ -239,7 +243,9 @@ def _recent_media(
     return result
 
 
-def get_recent_media_messages(platform: str, chat_id: int | str, max_count: int = 10) -> list[dict]:
+def get_recent_media_messages(
+    platform: str, chat_id: int | str, max_count: int = 10, *, coordination_scope: str | None = None
+) -> list[dict]:
     return _recent_media(
         platform,
         chat_id,
@@ -247,13 +253,17 @@ def get_recent_media_messages(platform: str, chat_id: int | str, max_count: int 
             media_type == "photo" or bool(media_type and media_type.startswith("sticker"))
         ),
         max_count=max_count,
+        coordination_scope=coordination_scope,
     )
 
 
-def get_recent_audio_messages(platform: str, chat_id: int | str, max_count: int = 10) -> list[dict]:
+def get_recent_audio_messages(
+    platform: str, chat_id: int | str, max_count: int = 10, *, coordination_scope: str | None = None
+) -> list[dict]:
     return _recent_media(
         platform,
         chat_id,
         allowed=lambda media_type: media_type in {"voice", "audio"},
         max_count=max_count,
+        coordination_scope=coordination_scope,
     )

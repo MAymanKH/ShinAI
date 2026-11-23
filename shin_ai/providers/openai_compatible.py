@@ -81,7 +81,6 @@ async def openai_provider(
     cfg: ProviderConfig,
     system_prompt: str,
     prompt: str,
-    media_list: list[dict] | None = None,
     tool_context: Any = None,
     *,
     attempt_timeout_seconds: float | None = None,
@@ -93,7 +92,6 @@ async def openai_provider(
         cfg:           The ProviderConfig for this provider.
         system_prompt: The static system prompt.
         prompt:        The user prompt (may include dynamic context).
-        media_list:    Optional list of media dicts for vision-capable providers.
         tool_context:  Optional (platform, triggering_msg) tuple that gives
                        context-bound tools (e.g. transcribe_audio) access to
                        the current chat.
@@ -131,7 +129,6 @@ async def openai_provider(
             system_prompt=system_prompt,
             prompt=prompt,
             model=cfg.model,
-            media_list=media_list,
             tool_context=tool_context,
         )
 

@@ -39,7 +39,7 @@ def register(client) -> TelegramPlatform | None:
         try:
             unified_msg = telegram_platform.to_unified_message(msg)
             if should_record_context(unified_msg):
-                add_message_to_context(unified_msg)
+                add_message_to_context(unified_msg, coordination_scope=telegram_platform.coordination_scope)
         except Exception as e:
             logger.error("Context recorder failed: %s", e)
 

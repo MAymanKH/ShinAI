@@ -1,58 +1,15 @@
-"""Media discovery, download, and audio-to-prompt preparation."""
+"""Attachment metadata and on-demand media loading for chat tools."""
 
-from __future__ import annotations
-
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator
+from functools import partial
 
 from shin_ai.platforms.base import PlatformAdapter
-from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage
 from shin_ai.services.audio_transcriber import transcribe_audio_source
 from shin_ai.settings import get_settings
-from shin_ai.utils.context_manager import get_recent_media_messages
+from shin_ai.utils.chat_identity import normalize_chat_id
+from shin_ai.utils.context_manager import get_recent_audio_messages, get_recent_media_messages
 from shin_ai.utils.logger_config import logger
-
-Transcriber = Callable[[Callable[[], Awaitable[bytes]], str], Awaitable[str]]
-
-
-def _media_fits_limits(content: bytes, retained_bytes: int) -> bool:
-    size = len(content)
-    if size > get_settings().runtime.media_max_file_bytes:
-        logger.warning(
-            "Media rejected — bytes=%d per_file_limit=%d",
-            size,
-            get_settings().runtime.media_max_file_bytes,
-            extra={"event_name": "media.rejected"},
-        )
-        return False
-    if retained_bytes + size > get_settings().runtime.media_max_total_bytes:
-        logger.warning(
-            "Media rejected — bytes=%d retained=%d total_limit=%d",
-            size,
-            retained_bytes,
-            get_settings().runtime.media_max_total_bytes,
-            extra={"event_name": "media.rejected"},
-        )
-        return False
-    return True
-
-
-async def prepare_prompt_and_media(
-    platform: PlatformAdapter,
-    msg: UnifiedMessage,
-    *,
-    transcriber: Transcriber = transcribe_audio_source,
-) -> tuple[str, list[dict]]:
-    prompt = extract_prompt(msg)
-    media = await download_message_media(platform, msg)
-    prompt = await attach_audio_transcription(
-        platform,
-        msg,
-        prompt,
-        transcriber=transcriber,
-    )
-    if not media:
-        media.extend(await download_mentioned_recent_media(platform, msg, prompt))
-    return prompt, media
 
 
 def extract_prompt(msg: UnifiedMessage) -> str:
@@ -61,200 +18,145 @@ def extract_prompt(msg: UnifiedMessage) -> str:
         return prompt
     if msg.sticker:
         return f"[User sent a sticker {msg.sticker.emoji or ''}]"
-    if msg.photo:
-        return "[User sent a photo]"
-    if msg.animation:
-        return "[User sent a GIF/Animation]"
-    if msg.video:
-        return "[User sent a Video]"
-    if msg.voice:
-        return "[User sent a Voice Message]"
-    if msg.audio:
-        return "[User sent an Audio file]"
-    if msg.document:
-        return "[User sent a Document]"
+    for attribute, label in (
+        ("photo", "a photo"),
+        ("animation", "a GIF/Animation"),
+        ("video", "a video"),
+        ("voice", "a voice message"),
+        ("audio", "an audio file"),
+        ("document", "a document"),
+    ):
+        if getattr(msg, attribute):
+            return f"[User sent {label}]"
     return " "
 
 
-async def attach_audio_transcription(
+async def _candidate_messages(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
-    prompt: str,
+    message_id: str | None,
     *,
-    transcriber: Transcriber = transcribe_audio_source,
-) -> str:
-    audio_msg = msg if msg.voice or msg.audio else find_audio_in_reply_chain(msg)
-    if audio_msg is None:
-        return prompt
+    audio: bool = False,
+) -> AsyncIterator[tuple[UnifiedMessage, bool]]:
+    chat_id = normalize_chat_id(msg.platform, msg.chat.id)
+    if message_id:
+        if platform.uses_integer_message_ids:
+            if not message_id.isascii() or not message_id.isdecimal() or len(message_id) > 20:
+                return
+            target_id = int(message_id)
+        else:
+            target_id = message_id
+        target = msg if str(target_id) == str(msg.id) else await platform.get_message(msg.chat.id, target_id)
+        if target and normalize_chat_id(msg.platform, target.chat.id) == chat_id:
+            yield target, False
+        return
 
-    transcription = await transcribe_audio_message(
-        platform,
-        audio_msg,
-        transcriber=transcriber,
-    )
-    if not transcription:
-        return prompt
-
-    sender_name = audio_msg.from_user.first_name if audio_msg.from_user else "Unknown"
-    media_type = "Voice message" if audio_msg.voice else "Audio file"
-    source = "from user" if audio_msg is msg else f"from {sender_name} (replied-to message)"
-    disclaimer = (
-        f'[{media_type} {source} - Transcription]: "{transcription}"\n'
-        "[TRANSCRIPTION NOTE: The above was transcribed from audio. It may contain "
-        "phonetic spelling errors, hallucinated artifacts, or illogical words due to "
-        "dialect variations (especially Egyptian Arabic). Before responding, intelligently "
-        "interpret any illogical words based on context to find the nearest logical meaning.]"
-    )
-    return f"{disclaimer}\n\n{prompt}" if prompt.strip() else disclaimer
-
-
-def find_audio_in_reply_chain(msg: UnifiedMessage) -> UnifiedMessage | None:
+    seen = set()
     current = msg
-    for _ in range(10):
-        reply = current.reply_to_message
-        if reply is None:
+    for depth in range(11):
+        key = str(current.id)
+        if key in seen:
             break
-        if reply.voice or reply.audio:
-            return reply
+        seen.add(key)
+        yield current, False
+        if depth == 10:
+            break
+        reply = current.reply_to_message
+        if reply is None and current.reply_to_message_id is not None:
+            reply = await platform.get_message(msg.chat.id, current.reply_to_message_id)
+        if not reply or normalize_chat_id(msg.platform, reply.chat.id) != chat_id:
+            break
         current = reply
+
+    recent_messages = get_recent_audio_messages if audio else get_recent_media_messages
+    for entry in recent_messages(
+        platform.platform_name, msg.chat.id, max_count=5, coordination_scope=platform.coordination_scope
+    ):
+        target_id = entry["msg_id"]
+        if str(target_id) in seen:
+            continue
+        target = await platform.get_message(msg.chat.id, target_id)
+        if target and normalize_chat_id(msg.platform, target.chat.id) == chat_id:
+            yield target, True
+
+
+def _image_handle(msg: UnifiedMessage) -> UnifiedMedia | None:
+    if msg.photo:
+        return msg.photo
+    if msg.sticker and not msg.sticker.is_animated and not msg.sticker.is_video:
+        return msg.sticker
     return None
 
 
-async def download_message_media(
+async def load_chat_images(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
+    message_id: str | None = None,
 ) -> list[dict]:
-    async def download(target: UnifiedMessage):
-        sender = target.from_user.username or target.from_user.first_name if target.from_user else "Unknown"
-        if target.photo:
-            return (
-                await platform.download_media(target.photo),
-                target.photo.mime_type or "image/jpeg",
-                "photo",
-                sender,
-            )
-        if target.sticker and not target.sticker.is_animated and not target.sticker.is_video:
-            return (
-                await platform.download_media(target.sticker),
-                target.sticker.mime_type or "image/webp",
-                f"sticker {target.sticker.emoji or ''}".strip(),
-                sender,
-            )
-        return None
-
-    media = []
-    current: UnifiedMessage | None = msg
-    depth = 0
+    """Load images from the selected message, reply chain, or most recent image."""
+    limits = get_settings().runtime
+    images = []
     retained_bytes = 0
-    while current is not None and depth <= 10 and len(media) < get_settings().runtime.media_max_items:
-        downloaded = await download(current)
-        if downloaded is not None and downloaded[0]:
-            content, mime_type, media_type, sender = downloaded
-            if _media_fits_limits(content, retained_bytes):
-                media.append(
-                    {
-                        "bytes": content,
-                        "mime_type": mime_type,
-                        "sender": sender,
-                        "position": "Current message" if depth == 0 else f"{depth} messages back",
-                        "media_type": media_type,
-                    }
-                )
-                retained_bytes += len(content)
-        current = current.reply_to_message
-        depth += 1
-    return media
-
-
-async def transcribe_audio_message(
-    platform: PlatformAdapter,
-    msg: UnifiedMessage,
-    *,
-    transcriber: Transcriber = transcribe_audio_source,
-) -> str:
-    media_handle = msg.voice or msg.audio
-    if not media_handle:
-        return ""
-    mime_type = media_handle.mime_type or "audio/ogg"
-    try:
-        transcription = await transcriber(
-            lambda: platform.download_media(media_handle),
-            mime_type,
-        )
-        if transcription:
-            logger.info(
-                'Audio transcribed — mime=%s chars=%d preview="%s%s"',
-                mime_type,
-                len(transcription),
-                transcription[:80],
-                "..." if len(transcription) > 80 else "",
-            )
-        else:
-            logger.warning("Whisper returned empty transcription — mime=%s", mime_type)
-        return transcription
-    except Exception as error:
-        logger.error("Audio transcription failed: %s", error)
-        return ""
-
-
-async def download_mentioned_recent_media(
-    platform: PlatformAdapter,
-    msg: UnifiedMessage,
-    prompt: str,
-) -> list[dict]:
-    keywords = ("image", "photo", "picture", "pic", "sticker", "صورة", "الصورة", "صوره")
-    if not any(keyword in prompt.lower() for keyword in keywords):
-        return []
-
-    logger.debug("Media mentioned without a reply; checking recent context")
-    recent = get_recent_media_messages(platform.platform_name, msg.chat.id, max_count=10)
-    return await download_context_media(
-        platform,
-        msg.chat.id,
-        [entry["msg_id"] for entry in recent[:5]],
-    )
-
-
-async def download_context_media(
-    platform: PlatformAdapter,
-    chat_id: int | str,
-    message_ids: list[int | str],
-) -> list[dict]:
-    media = []
-    retained_bytes = 0
-    for index, message_id in enumerate(message_ids):
-        if len(media) >= get_settings().runtime.media_max_items:
+    async for target, is_recent in _candidate_messages(platform, msg, message_id):
+        if is_recent and images:
             break
-        message = await platform.get_message(chat_id, message_id)
-        if not message:
+        handle = _image_handle(target)
+        if handle is None:
             continue
-        sender = (
-            message.from_user.username or message.from_user.first_name if message.from_user else "Unknown"
+        max_bytes = min(limits.media_max_file_bytes, limits.media_max_total_bytes - retained_bytes)
+        if handle.size_bytes is not None and handle.size_bytes > max_bytes:
+            continue
+        try:
+            content = await platform.download_media(handle)
+        except Exception:
+            logger.exception("Image download failed", extra={"event_name": "media.download_failed"})
+            continue
+        if not content:
+            continue
+        size = len(content)
+        if size > max_bytes:
+            logger.warning(
+                "Image exceeds media limits (bytes=%d retained=%d)", size, retained_bytes,
+                extra={"event_name": "media.rejected"},
+            )
+            continue
+
+        sender = target.from_user
+        images.append({
+            "bytes": content,
+            "mime_type": handle.mime_type or ("image/jpeg" if target.photo else "image/webp"),
+            "sender": (sender.username or sender.first_name) if sender else "Unknown",
+            "position": f"Message ID {target.id}",
+            "media_type": "photo" if target.photo else "sticker",
+        })
+        retained_bytes += size
+        if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
+            break
+        if is_recent:
+            break
+    return images
+
+
+async def transcribe_chat_audio(
+    platform: PlatformAdapter,
+    msg: UnifiedMessage,
+    message_id: str | None = None,
+) -> str:
+    async for target, _ in _candidate_messages(platform, msg, message_id, audio=True):
+        handle = target.voice or target.audio
+        if handle is None:
+            continue
+        if handle.size_bytes is not None and handle.size_bytes > get_settings().whisper.max_file_bytes:
+            return f"Audio in message {target.id} exceeds the transcription size limit."
+        text = await transcribe_audio_source(
+            partial(platform.download_media, handle),
+            handle.mime_type or "audio/ogg",
         )
-        if message.photo:
-            content = await platform.download_media(message.photo)
-            if content and _media_fits_limits(content, retained_bytes):
-                media.append(
-                    {
-                        "bytes": content,
-                        "mime_type": message.photo.mime_type or "image/jpeg",
-                        "sender": sender,
-                        "position": f"From context msg {index + 1}",
-                        "media_type": "photo",
-                    }
-                )
-                retained_bytes += len(content)
-        elif message.sticker and not message.sticker.is_animated and not message.sticker.is_video:
-            content = await platform.download_media(message.sticker)
-            if content and _media_fits_limits(content, retained_bytes):
-                media.append(
-                    {
-                        "bytes": content,
-                        "mime_type": message.sticker.mime_type or "image/webp",
-                        "sender": sender,
-                        "position": f"From context msg {index + 1}",
-                        "media_type": f"sticker {message.sticker.emoji or ''}",
-                    }
-                )
-                retained_bytes += len(content)
-    return media
+        if not text:
+            return f"Transcription for message {target.id} produced no text."
+        logger.info(
+            "Audio transcribed (target=%s chars=%d)", target.id, len(text),
+            extra={"event_name": "media.transcribed"},
+        )
+        return f"Whisper transcription for message {target.id} (may contain errors):\n{text}"
+    return "No voice message or audio file found for that target in this chat."

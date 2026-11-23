@@ -32,7 +32,7 @@ def register():
         unified_msg = await whatsapp_platform.ingest_event_message(event_msg)
 
         if should_record_context(unified_msg):
-            add_message_to_context(unified_msg)
+            add_message_to_context(unified_msg, coordination_scope=whatsapp_platform.coordination_scope)
 
         def _whatsapp_debug(reason: str, text: str) -> None:
             if not debug:

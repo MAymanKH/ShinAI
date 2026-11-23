@@ -112,6 +112,7 @@ def apply_media(
             is_animated=bool(message.stickerMessage.isAnimated),
             mime_type=mime,
             native_obj=native_payload,
+            size_bytes=message.stickerMessage.fileLength or None,
         )
     if message.videoMessage.ListFields():
         mime = message.videoMessage.mimetype or "video/mp4"
@@ -129,6 +130,7 @@ def apply_media(
                 id=media_id(media_msg_id, "voice"),
                 mime_type=mime,
                 native_obj=native_payload,
+                size_bytes=message.audioMessage.fileLength or None,
             )
         else:
             unified_msg.audio = UnifiedMedia(
@@ -136,6 +138,7 @@ def apply_media(
                 id=media_id(media_msg_id, "audio"),
                 mime_type=mime,
                 native_obj=native_payload,
+                size_bytes=message.audioMessage.fileLength or None,
             )
     if message.documentMessage.ListFields():
         mime = message.documentMessage.mimetype or "application/octet-stream"

@@ -459,6 +459,7 @@ async def _record_outgoing_context(
             reply_to_id=reply_to_id,
             reply_to_user=reply_to_user,
             media_type=media_type,
+            coordination_scope=platform.coordination_scope,
         )
     except Exception as e:
         logger.debug("Failed to record outgoing context: %s", e)

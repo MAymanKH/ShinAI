@@ -1,18 +1,9 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 from shin_ai.platforms.models import UnifiedChat, UnifiedMedia, UnifiedMessage, UnifiedUser
 from shin_ai.services import media as media_module
-from shin_ai.services.media import (
-    download_context_media,
-    download_message_media,
-    extract_prompt,
-    find_audio_in_reply_chain,
-    prepare_prompt_and_media,
-)
-
-
-def run(coro):
-    return asyncio.run(coro)
+from shin_ai.services.media import extract_prompt, load_chat_images, transcribe_chat_audio
 
 
 def _message(message_id: int, **kwargs) -> UnifiedMessage:
@@ -27,78 +18,58 @@ def _message(message_id: int, **kwargs) -> UnifiedMessage:
 
 class _Platform:
     platform_name = "telegram"
+    coordination_scope = "telegram:test"
+    uses_integer_message_ids = True
 
-    async def download_media(self, media) -> bytes:
-        return f"content-{media.id}".encode()
+    def __init__(self):
+        self.get_message = AsyncMock(return_value=None)
+        self.download_media = AsyncMock(side_effect=lambda media: f"content-{media.id}".encode())
 
 
 def test_extract_prompt_uses_text_then_media_placeholder() -> None:
     assert extract_prompt(_message(1, text="hello")) == "hello"
     assert extract_prompt(_message(2, photo=UnifiedMedia(type="PHOTO", id="photo"))) == "[User sent a photo]"
+    assert extract_prompt(_message(3, voice=UnifiedMedia(type="VOICE", id="voice"))) == "[User sent a voice message]"
 
 
-def test_download_message_media_preserves_reply_positions() -> None:
-    reply = _message(
-        1,
-        sticker=UnifiedMedia(type="STICKER", id="sticker", emoji="🙂"),
-    )
-    current = _message(
-        2,
-        photo=UnifiedMedia(type="PHOTO", id="photo", mime_type="image/png"),
-        reply_to_message=reply,
-    )
+def test_image_loader_uses_explicit_id_in_current_chat() -> None:
+    platform = _Platform()
+    target = _message(1, photo=UnifiedMedia(type="PHOTO", id="photo", mime_type="image/png"))
+    platform.get_message.return_value = target
 
-    media = run(download_message_media(_Platform(), current))
+    media = asyncio.run(load_chat_images(platform, _message(2), "1"))
 
-    assert [entry["bytes"] for entry in media] == [b"content-photo", b"content-sticker"]
-    assert [entry["position"] for entry in media] == ["Current message", "1 messages back"]
+    platform.get_message.assert_awaited_once_with(1, 1)
+    platform.download_media.assert_awaited_once_with(target.photo)
+    assert media[0]["bytes"] == b"content-photo"
     assert media[0]["mime_type"] == "image/png"
+    assert media[0]["position"] == "Message ID 1"
 
 
-def test_prepare_prompt_transcribes_audio_inside_injected_service() -> None:
+def test_audio_tool_resolves_reply_and_transcribes_inside_whisper_slot(monkeypatch) -> None:
+    platform = _Platform()
     voice = UnifiedMedia(type="VOICE", id="voice", mime_type="audio/ogg")
-    message = _message(1, text="answer this", voice=voice)
+    platform.get_message.return_value = _message(1, voice=voice)
 
     async def transcriber(loader, mime_type: str) -> str:
         assert mime_type == "audio/ogg"
+        platform.download_media.assert_not_awaited()
         assert await loader() == b"content-voice"
         return "heard words"
 
-    prompt, media = run(prepare_prompt_and_media(_Platform(), message, transcriber=transcriber))
+    monkeypatch.setattr(media_module, "transcribe_audio_source", transcriber)
+    result = asyncio.run(transcribe_chat_audio(platform, _message(2, reply_to_message_id=1)))
 
-    assert "heard words" in prompt
-    assert prompt.endswith("answer this")
-    assert media == []
-
-
-def test_find_audio_walks_reply_chain() -> None:
-    audio = _message(1, audio=UnifiedMedia(type="AUDIO", id="audio"))
-    middle = _message(2, reply_to_message=audio)
-    current = _message(3, reply_to_message=middle)
-
-    assert find_audio_in_reply_chain(current) is audio
+    assert "heard words" in result
+    platform.get_message.assert_awaited_once_with(1, 1)
 
 
-def test_download_message_media_enforces_item_and_total_byte_limits(override_settings) -> None:
+def test_image_loader_enforces_item_and_total_byte_limits(override_settings) -> None:
     first = _message(1, photo=UnifiedMedia(type="PHOTO", id="first"))
-    second = _message(
-        2,
-        photo=UnifiedMedia(type="PHOTO", id="second"),
-        reply_to_message=first,
-    )
-    current = _message(
-        3,
-        photo=UnifiedMedia(type="PHOTO", id="oversized"),
-        reply_to_message=second,
-    )
-
-    class SizedPlatform(_Platform):
-        async def download_media(self, media) -> bytes:
-            return {
-                "oversized": b"x" * 6,
-                "second": b"y" * 4,
-                "first": b"z" * 4,
-            }[media.id]
+    second = _message(2, photo=UnifiedMedia(type="PHOTO", id="second"), reply_to_message=first)
+    current = _message(3, photo=UnifiedMedia(type="PHOTO", id="oversized"), reply_to_message=second)
+    platform = _Platform()
+    platform.download_media.side_effect = [b"x" * 6, b"y" * 4, b"z" * 4]
 
     override_settings(
         media_module,
@@ -108,27 +79,11 @@ def test_download_message_media_enforces_item_and_total_byte_limits(override_set
         media_max_items=5,
     )
 
-    media = run(download_message_media(SizedPlatform(), current))
+    images = asyncio.run(load_chat_images(platform, current))
+    assert [entry["bytes"] for entry in images] == [b"y" * 4]
 
-    assert [entry["bytes"] for entry in media] == [b"y" * 4]
-
-
-def test_context_media_stops_after_configured_item_count(override_settings) -> None:
-    class ContextPlatform(_Platform):
-        async def get_message(self, _chat_id, message_id):
-            return _message(
-                int(message_id),
-                photo=UnifiedMedia(type="PHOTO", id=str(message_id)),
-            )
-
-    override_settings(
-        media_module,
-        "runtime",
-        media_max_file_bytes=100,
-        media_max_total_bytes=100,
-        media_max_items=2,
-    )
-
-    media = run(download_context_media(ContextPlatform(), 1, [1, 2, 3, 4]))
-
-    assert len(media) == 2
+    platform.download_media.reset_mock(side_effect=True)
+    platform.download_media.side_effect = [b"x" * 6, b"y" * 4]
+    override_settings(media_module, "runtime", media_max_file_bytes=5, media_max_total_bytes=6, media_max_items=1)
+    assert len(asyncio.run(load_chat_images(platform, current))) == 1
+    assert platform.download_media.await_count == 2

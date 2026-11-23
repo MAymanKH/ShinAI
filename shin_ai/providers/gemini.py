@@ -23,11 +23,10 @@ from shin_ai.providers.gemini_keys import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
+from shin_ai.providers.tool_loop import dispatch_tool, tools_for_context
 from shin_ai.settings import ProviderSettings, get_settings
-from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, POST_ACTION_TOOL_REMINDER
+from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
-from shin_ai.utils.memory_lookup import memory_lookup_tool
-from shin_ai.utils.web_search import search_web_tool
 
 # Cache genai.Client instances per API key to avoid recreating connections
 _genai_client_cache: dict[str, genai.Client] = {}
@@ -107,7 +106,7 @@ async def gemini_api(
     provider: ProviderSettings | None = None,
     msg: UnifiedMessage | None = None,
     scheduler: GeminiScheduler | None = None,
-    allow_image_tool: bool = True,
+    allow_tools: bool = True,
     attempt_timeout_seconds: float | None = None,
     rotation_budget_seconds: float | None = None,
 ) -> tuple[str, list[dict]]:
@@ -117,8 +116,7 @@ async def gemini_api(
         system_prompt: The static system prompt.
         prompt:        The user prompt (may include dynamic context).
         media_list:    Optional list of media dicts (images) to attach.
-        allow_image_tool: Declare ask_gemini_about_image. Cleared for the
-                       nested call that tool itself makes, so it cannot recurse.
+        allow_tools: Disable tools for the nested image analysis call.
         tool_context:  Optional (platform, triggering_msg) tuple that gives
                        context-bound tools (e.g. transcribe_audio) access to
                        the current chat.
@@ -181,7 +179,7 @@ async def gemini_api(
             try:
                 genai_client = _get_genai_client(reservation.api_key)
                 contents = _build_gemini_contents(prompt, media_list)
-                config = _build_gemini_config(system_prompt, model, media_list if allow_image_tool else None)
+                config = _build_gemini_config(system_prompt, model, tool_context, allow_tools=allow_tools)
                 attempt_started = time.monotonic()
                 try:
                     response, pending_actions = await asyncio.wait_for(
@@ -191,7 +189,7 @@ async def gemini_api(
                             contents,
                             config,
                             tool_context,
-                            media_list,
+                            allow_tools=allow_tools,
                         ),
                         timeout=attempt_timeout,
                     )
@@ -293,41 +291,11 @@ def _build_gemini_contents(prompt: str, media_list=None) -> list:
     return contents
 
 
-def _build_gemini_config(system_prompt: str, model: str, media_list=None, tool_context=None):
-    from shin_ai.providers.tool_loop import (
-        ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA,
-        TRANSCRIBE_AUDIO_TOOL_SCHEMA,
-        tools_for_platform,
+def _build_gemini_config(system_prompt: str, model: str, tool_context=None, *, allow_tools: bool = True):
+    gemini_tools = (
+        [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
+        if allow_tools else None
     )
-    from shin_ai.utils.action_tools import (
-        MODERATE_USER_TOOL_SCHEMA,
-        SEND_REACTION_TOOL_SCHEMA,
-        SEND_STICKER_TOOL_SCHEMA,
-    )
-
-    # Build Gemini-native tool declarations from the OpenAI schemas, keeping
-    # only the ones this platform can actually carry out.
-    platform = tool_context[0] if tool_context else None
-    platform_tools = tools_for_platform(
-        [
-            TRANSCRIBE_AUDIO_TOOL_SCHEMA,
-            SEND_REACTION_TOOL_SCHEMA,
-            SEND_STICKER_TOOL_SCHEMA,
-            MODERATE_USER_TOOL_SCHEMA,
-        ],
-        platform,
-    )
-    gemini_tools = [
-        search_web_tool,
-        memory_lookup_tool,
-        *(_openai_schema_to_gemini_function(schema) for schema in platform_tools),
-    ]
-    # The static system prompt tells every model it has this tool. Gemini sees
-    # images natively, but leaving the tool undeclared meant the prompt was
-    # describing a capability the model could not actually invoke.
-    if media_list:
-        gemini_tools.append(_openai_schema_to_gemini_function(ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA))
-
     thinking_config = genai.types.ThinkingConfig(thinking_level="high") if "gemini-3" in model else None
     return genai.types.GenerateContentConfig(
         system_instruction=system_prompt,
@@ -381,7 +349,7 @@ def _param_to_gemini_schema(param: dict):
 
 
 async def _run_gemini_generation_loop(
-    genai_client, model: str, contents: list, config, tool_context=None, media_list=None
+    genai_client, model: str, contents: list, config, tool_context=None, *, allow_tools: bool = True
 ) -> tuple[object, list[dict]]:
     max_turns = 3
     current_turn = 0
@@ -395,12 +363,12 @@ async def _run_gemini_generation_loop(
             config=config,
         )
 
-        if not response.function_calls:
+        if not allow_tools or not response.function_calls:
             break
 
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
-            tool_result_str, pending_action = await _dispatch_gemini_tool(fn_call, tool_context, media_list)
+            tool_result_str, pending_action = await _dispatch_gemini_tool(fn_call, tool_context)
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
@@ -415,50 +383,5 @@ async def _run_gemini_generation_loop(
     return response, pending_actions
 
 
-async def _dispatch_gemini_tool(fn_call, tool_context=None, media_list=None) -> tuple[str, dict | None]:
-    """Dispatch a Gemini function call to the appropriate handler.
-
-    Returns:
-        (tool_result_str, pending_action_or_None)
-    """
-    args = dict(fn_call.args) if fn_call.args else {}
-    logger.info(
-        "Tool requested — provider=Gemini tool=%s",
-        fn_call.name,
-        extra={"event_name": "tool.requested"},
-    )
-    logger.debug("Tool arguments — provider=Gemini tool=%s args=%r", fn_call.name, args)
-
-    if fn_call.name == "search_web_tool":
-        query = args.get("query", "")
-        return await search_web_tool(query), None
-
-    if fn_call.name == "memory_lookup_tool":
-        return await memory_lookup_tool(**args), None
-
-    if fn_call.name == "transcribe_audio":
-        message_id = args.get("message_id")
-        suffix = f" for message_id='{message_id}'" if message_id is not None else " (latest audio in chat)"
-        logger.debug("Audio transcription target%s", suffix)
-        if tool_context is None:
-            return "Audio transcription is unavailable in this context (no chat/platform bound).", None
-        platform, msg = tool_context
-        from shin_ai.providers.tool_loop import _transcribe_chat_audio
-
-        try:
-            return await _transcribe_chat_audio(platform, msg, "Gemini", message_id), None
-        except Exception as e:
-            logger.error("Tool transcribe_audio failed: %s", e, exc_info=True)
-            return f"Error transcribing audio: {e!s}", None
-
-    if fn_call.name == "ask_gemini_about_image":
-        from shin_ai.providers.tool_loop import ask_gemini_about_image
-
-        return await ask_gemini_about_image(args.get("question", ""), media_list, tool_context), None
-
-    handler = ACTION_TOOL_HANDLERS.get(fn_call.name)
-    if handler:
-        return await handler(args)
-
-    logger.warning("Gemini → unknown tool requested: %r", fn_call.name)
-    return f"Unknown tool: {fn_call.name}", None
+async def _dispatch_gemini_tool(fn_call, tool_context=None) -> tuple[str, dict | None]:
+    return await dispatch_tool("Gemini", fn_call.name, dict(fn_call.args or {}), tool_context)

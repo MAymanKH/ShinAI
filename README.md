@@ -385,7 +385,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `send_sticker` | `sticker_id`, `reply_to_message_id` | Sends a sticker from the custom library | Telegram ✅ WhatsApp ✅ Discord ❌ |
 | `moderate_user` | `action`, `target_username`, `target_message_id` | Restricts or manages group members | kick (all ✅), ban/unban/mute/unmute (Telegram & Discord ✅), add (Telegram ✅) |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand via the configured Whisper model | All platforms ✅ |
-| `ask_gemini_about_image` | `query` | Asks the Gemini vision model a specific question about the attached image(s) | All platforms ✅ |
+| `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
 | `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory with fine-grained filters when the injected memories are insufficient | All platforms ✅ |
 
@@ -440,9 +440,16 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 | **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
 | **Interaction Type** | Per-message | Distinguishes between direct mentions, replies, or speculative interjections. |
 
-#### Visual Context (Multimodal)
-- **Native Gemini Vision**: If using Gemini, the bot directly processes incoming photos and stickers. It can comment on images, understand sticker emotions, and reference visual memes.
-- **OpenAI-Compatible Vision & Fallback**: OpenAI-compatible providers that support vision receive image assets as base64-encoded data URIs. For text-only providers (e.g., Groq, Cerebras), ShinAI automatically utilizes the primary Gemini provider to generate a textual description of the media asset, appending it to the prompt. Text-only models can also invoke the `ask_gemini_about_image` tool to ask questions about visual attachments dynamically.
+#### On-demand media
+
+Chat prompts contain captions and attachment labels. When an image matters, the
+model calls `ask_gemini_about_image`. The tool downloads photos or static
+stickers and sends them to a Gemini provider assigned to the chat or available
+to every chat. The main provider receives the tool's text answer.
+
+Pass a message ID to inspect a specific message. With no ID, the media tools
+check the current message, its reply chain, and recent history. Voice and audio
+downloads run inside `transcribe_audio` and go to local Whisper.
 
 ### Real-Time Web Search
 

@@ -43,7 +43,7 @@ def stub_gemini(monkeypatch):
         monkeypatch.setattr(gemini_module, "_get_genai_client", lambda api_key: api_key)
         monkeypatch.setattr(gemini_module, "_build_gemini_config", lambda *args, **kwargs: None)
 
-        async def loop(genai_client, model, _contents, _config, _tool_context, _media):
+        async def loop(genai_client, model, _contents, _config, _tool_context, *, allow_tools):
             attempts.append((model, genai_client))
             return await generation_loop(model)
 
@@ -186,7 +186,7 @@ def test_router_uses_only_the_selected_gemini_keys_and_models(scoped_gemini, stu
     async def scenario():
         for msg in (_message(), _message(chat_id=99), _message(platform="discord")):
             response, _ = await call_ai_provider(
-                msg=msg, system_prompt="system", prompt="hello", media_list=[]
+                msg=msg, system_prompt="system", prompt="hello"
             )
             assert response == "answered"
 
@@ -198,9 +198,8 @@ def test_router_uses_only_the_selected_gemini_keys_and_models(scoped_gemini, stu
     ]
 
 
-def test_media_helpers_use_only_chat_eligible_gemini_providers(scoped_gemini, stub_gemini):
-    from shin_ai.core.provider_router import describe_media_with_gemini
-    from shin_ai.providers.tool_loop import ask_gemini_about_image
+def test_image_tool_uses_only_chat_eligible_gemini_providers(scoped_gemini, stub_gemini, monkeypatch):
+    from shin_ai.providers import tool_loop
 
     async def answer(_model):
         return SimpleNamespace(text="an image", usage_metadata=None), []
@@ -218,11 +217,13 @@ def test_media_helpers_use_only_chat_eligible_gemini_providers(scoped_gemini, st
                     "media_type": "photo",
                 }
             ]
-            assert await describe_media_with_gemini("describe", media, msg=msg) == "an image"
-            assert await ask_gemini_about_image("question", media, (None, msg)) == "an image"
+            from unittest.mock import AsyncMock
+
+            monkeypatch.setattr(tool_loop, "load_chat_images", AsyncMock(return_value=media))
+            assert await tool_loop.ask_gemini_about_image("question", None, msg, None) == "an image"
 
     asyncio.run(scenario())
-    assert attempts == [("dedicated-model", "dedicated-secret")] * 2 + [("shared-model", "shared-secret")] * 2
+    assert attempts == [("dedicated-model", "dedicated-secret"), ("shared-model", "shared-secret")]
 
 
 def test_direct_gemini_execution_rejects_other_chats(scoped_gemini, stub_gemini):
@@ -236,7 +237,7 @@ def test_direct_gemini_execution_rejects_other_chats(scoped_gemini, stub_gemini)
     async def scenario():
         provider = scoped_gemini["dedicated"]
         with pytest.raises(ValueError, match="not assigned"):
-            await execute_provider_once(provider, _message(chat_id=99), "system", "prompt", [])
+            await execute_provider_once(provider, _message(chat_id=99), "system", "prompt")
         with pytest.raises(ValueError, match="No eligible"):
             await gemini_api("system", "prompt", provider=provider, msg=_message(chat_id=99))
         with pytest.raises(ValueError, match="No eligible"):
@@ -287,9 +288,13 @@ def test_detailed_gemini_health_keeps_key_issues_in_their_provider_block(scoped_
     assert report.count("Eligible keys: 0/1") == 2
 
 
-def test_image_helpers_do_not_call_gemini_without_an_eligible_provider(scoped_gemini, stub_gemini):
-    from shin_ai.core.provider_router import describe_media_with_gemini
-    from shin_ai.providers.tool_loop import ask_gemini_about_image
+def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini, stub_gemini, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from shin_ai.providers import tool_loop
+
+    load = AsyncMock()
+    monkeypatch.setattr(tool_loop, "load_chat_images", load)
 
     scoped_gemini.pop("shared")
 
@@ -300,9 +305,9 @@ def test_image_helpers_do_not_call_gemini_without_an_eligible_provider(scoped_ge
 
     async def scenario():
         msg = _message(chat_id=99)
-        media = [{"bytes": b"image"}]
-        assert await describe_media_with_gemini("describe", media, msg=msg) == ""
-        assert "No eligible Gemini provider" in await ask_gemini_about_image("question", media, (None, msg))
+        result = await tool_loop.ask_gemini_about_image("question", None, msg, None)
+        assert "No eligible Gemini provider" in result
+        load.assert_not_awaited()
 
     asyncio.run(scenario())
     assert attempts == []

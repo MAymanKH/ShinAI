@@ -144,7 +144,7 @@ class TelegramPlatform(PlatformAdapter):
     async def download_media(self, media: UnifiedMedia) -> bytes:
         if media.native_obj:
             file_stream = await self.client.download_media(media.native_obj, in_memory=True)
-            return file_stream.getvalue()
+            return file_stream.getvalue() if file_stream else b""
         return b""
 
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
@@ -237,7 +237,7 @@ class TelegramPlatform(PlatformAdapter):
 
         # Handle media
         if msg.photo:
-            unified_msg.photo = UnifiedMedia(type="PHOTO", id=msg.photo.file_id, native_obj=msg.photo)
+            unified_msg.photo = UnifiedMedia(type="PHOTO", id=msg.photo.file_id, native_obj=msg.photo, size_bytes=msg.photo.file_size)
         if msg.sticker:
             unified_msg.sticker = UnifiedMedia(
                 type="STICKER",
@@ -246,6 +246,7 @@ class TelegramPlatform(PlatformAdapter):
                 is_animated=msg.sticker.is_animated,
                 is_video=msg.sticker.is_video,
                 native_obj=msg.sticker,
+                size_bytes=msg.sticker.file_size,
             )
         if msg.video:
             unified_msg.video = UnifiedMedia(type="VIDEO", id=msg.video.file_id, native_obj=msg.video)
@@ -254,9 +255,9 @@ class TelegramPlatform(PlatformAdapter):
                 type="ANIMATION", id=msg.animation.file_id, native_obj=msg.animation
             )
         if msg.voice:
-            unified_msg.voice = UnifiedMedia(type="VOICE", id=msg.voice.file_id, native_obj=msg.voice)
+            unified_msg.voice = UnifiedMedia(type="VOICE", id=msg.voice.file_id, native_obj=msg.voice, size_bytes=msg.voice.file_size)
         if msg.audio:
-            unified_msg.audio = UnifiedMedia(type="AUDIO", id=msg.audio.file_id, native_obj=msg.audio)
+            unified_msg.audio = UnifiedMedia(type="AUDIO", id=msg.audio.file_id, native_obj=msg.audio, size_bytes=msg.audio.file_size)
         if msg.document:
             unified_msg.document = UnifiedMedia(
                 type="DOCUMENT", id=msg.document.file_id, native_obj=msg.document

@@ -62,7 +62,6 @@ def test_exhausted_attempts_send_bilingual_notice(monkeypatch, trigger, should_n
             platform=_Platform(),
             msg=msg,
             prompt="hello",
-            media_list=[],
             reply_text="",
             recent_context_section="",
             style_examples="",
@@ -145,7 +144,6 @@ def test_visible_response_stops_typing_before_memory_persistence(monkeypatch) ->
             platform=_Platform(),
             msg=_message(),
             prompt="hello",
-            media_list=[],
             reply_text="",
             recent_context_section="",
             style_examples="",
@@ -192,7 +190,6 @@ def test_provider_failure_still_stops_typing(monkeypatch) -> None:
                 platform=_Platform(),
                 msg=_message(),
                 prompt="hello",
-                media_list=[],
                 reply_text="",
                 recent_context_section="",
                 style_examples="",
@@ -205,3 +202,33 @@ def test_provider_failure_still_stops_typing(monkeypatch) -> None:
         assert events == ["typing:start", "typing:stop"]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.integration
+def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch):
+    from shin_ai.platforms.models import UnifiedMedia
+
+    class Platform(_Platform):
+        download_media = AsyncMock()
+        get_message = AsyncMock()
+
+    msg = _message()
+    msg.text = None
+    msg.photo = UnifiedMedia(type="PHOTO", id="photo")
+    msg.voice = UnifiedMedia(type="VOICE", id="voice")
+    platform = Platform()
+    provider = AsyncMock(return_value=("[SKIP]", []))
+    for fn in ("check_rate_limit_shared", "check_group_rate_limit_shared", "_passes_speculative_preflight"):
+        monkeypatch.setattr(handler, fn, AsyncMock(return_value=True))
+    for fn in ("_get_reply_chain_text", "_get_style_examples", "get_social_context",
+               "_get_memory_section", "_build_runtime_context"):
+        monkeypatch.setattr(handler, fn, AsyncMock(return_value=""))
+    monkeypatch.setattr(handler, "call_ai_provider", provider)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock())
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock())
+
+    asyncio.run(handler._process_admitted_interaction(handler._AdmittedInteraction(platform, msg, "rid")))
+
+    assert "[User sent a photo]" in provider.await_args.kwargs["prompt"]
+    platform.download_media.assert_not_awaited()
+    platform.get_message.assert_not_awaited()

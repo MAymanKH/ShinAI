@@ -42,6 +42,7 @@ class UnifiedMedia:
 
     # Platform-specific native object, used only by adapters (e.g. for downloading)
     native_obj: Any = None
+    size_bytes: int | None = None
 
 
 @dataclass

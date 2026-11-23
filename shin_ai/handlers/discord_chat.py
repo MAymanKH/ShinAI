@@ -32,7 +32,7 @@ def register() -> DiscordPlatform | None:
         unified_msg = discord_platform.to_unified_message(message)
 
         if should_record_context(unified_msg):
-            add_message_to_context(unified_msg)
+            add_message_to_context(unified_msg, coordination_scope=discord_platform.coordination_scope)
 
         def _discord_debug(reason: str, text: str) -> None:
             if not debug:

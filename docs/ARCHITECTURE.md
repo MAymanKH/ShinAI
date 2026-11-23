@@ -25,10 +25,12 @@ is why the application is built inside `asyncio.run`, not at module scope.
    human-like delay.
 5. Trivial messages (stickers, bare laughter, emoji) are rejected here, before
    any download, transcription or vector query runs.
-6. `media` builds bounded prompt attachments. Context, memory, style, social,
-   reply-chain, and runtime sections are added by the core handler.
+6. The core handler builds the prompt from text, attachment labels, context,
+   memory, style examples, social details, and the reply chain.
 7. `provider_router` applies one total deadline across retries and fallbacks.
-   Gemini delegates key/model-pair selection to `GeminiScheduler`.
+   Gemini delegates key/model-pair selection to `GeminiScheduler`. A shared tool
+   dispatcher handles calls from both provider formats. Only the image and
+   transcription tools load attachments.
 8. `response_policy` strips model control syntax and rejects action
    meta-commentary.
 9. `action_executor` sends text/actions and records only outcomes that actually
@@ -44,10 +46,10 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Provider deadlines/fallback | `core/provider_router.py` | One hard deadline covers the full provider chain |
 | Gemini rotation | `providers/gemini_scheduler.py` | Health is per credential/model pair; a model is available while any key works |
 | Model response parsing | `core/response_policy.py` | Control tags never leak into user-visible text |
-| Media preparation | `services/media.py` | Downloads and retained attachments are bounded |
+| Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded inference concurrency |
 | Audio | `services/audio_transcriber.py` | Downloads are bounded; Whisper can run in a reclaimable child process |
-| Short context | `utils/context_manager.py` | LRU, messages-per-chat, and idle TTL are all bounded |
+| Short context | `utils/context_manager.py` | Credential-scoped context with LRU, per-chat size, and idle TTL limits |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
 | Composition | `app.py`, `main.py` | The only place that wires clients, handlers and services together |

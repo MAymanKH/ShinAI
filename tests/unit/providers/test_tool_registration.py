@@ -2,13 +2,13 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from shin_ai.providers.tool_loop import (
     ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA,
     TOOLS,
-    ask_gemini_about_image,
 )
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, POST_ACTION_TOOL_REMINDER
 
@@ -44,62 +44,54 @@ def test_post_action_reminder_has_one_definition() -> None:
     assert tool_loop.POST_ACTION_TOOL_REMINDER is POST_ACTION_TOOL_REMINDER
 
 
-class TestAskGeminiAboutImage:
-    def test_reports_when_no_media_is_attached(self) -> None:
-        result = asyncio.run(ask_gemini_about_image("what is this?", None))
-        assert "No image" in result
+def test_image_tool_is_available_to_both_providers_before_media_is_loaded(monkeypatch):
+    from shin_ai.providers import gemini, tool_loop
 
-    def test_does_not_redeclare_itself_on_the_nested_call(self, monkeypatch) -> None:
-        """Guards against the tool being offered to the call it makes itself."""
-        from shin_ai.providers import gemini
+    platform = SimpleNamespace(
+        supported_moderation_actions=frozenset(), supports_stickers=False,
+    )
+    msg = object()
+    context = (platform, msg)
+    ask = AsyncMock(return_value="an image")
+    monkeypatch.setattr(tool_loop, "ask_gemini_about_image", ask)
 
-        captured = {}
+    assert "ask_gemini_about_image" in _tool_names(tool_loop.tools_for_context(context))
+    config = gemini._build_gemini_config("system", "model", context)
+    assert "ask_gemini_about_image" in {tool.function_declarations[0].name for tool in config.tools}
+    openai_call = SimpleNamespace(
+        function=SimpleNamespace(name="ask_gemini_about_image", arguments='{"question": "openai"}')
+    )
+    gemini_call = SimpleNamespace(name="ask_gemini_about_image", args={"question": "gemini"})
 
-        async def fake_gemini_api(system_prompt, prompt, *, media_list=None, **kwargs):
-            captured.update(kwargs)
-            return "a cat", []
+    async def scenario():
+        await tool_loop._execute_tool_call("openai", openai_call, context)
+        await gemini._dispatch_gemini_tool(gemini_call, context)
 
-        monkeypatch.setattr(gemini, "gemini_api", fake_gemini_api)
-        result = asyncio.run(ask_gemini_about_image("what is this?", [{"bytes": b"x"}]))
-
-        assert result == "a cat"
-        assert captured["allow_image_tool"] is False
-
-    def test_returns_an_error_string_instead_of_raising(self, monkeypatch) -> None:
-        from shin_ai.providers import gemini
-
-        async def boom(*_args, **_kwargs):
-            raise RuntimeError("provider exploded")
-
-        monkeypatch.setattr(gemini, "gemini_api", boom)
-        result = asyncio.run(ask_gemini_about_image("what is this?", [{"bytes": b"x"}]))
-        assert "provider exploded" in result
-
-    def test_both_provider_dispatchers_forward_the_chat_context(self, monkeypatch):
-        from shin_ai.providers import gemini, tool_loop
-
-        context = (object(), object())
-        calls = []
-
-        async def ask(question, media, tool_context):
-            calls.append((question, tool_context))
-            return "an image"
-
-        monkeypatch.setattr(tool_loop, "ask_gemini_about_image", ask)
-        openai_call = SimpleNamespace(
-            function=SimpleNamespace(name="ask_gemini_about_image", arguments='{"question": "openai"}')
-        )
-        gemini_call = SimpleNamespace(name="ask_gemini_about_image", args={"question": "gemini"})
-
-        async def scenario():
-            await tool_loop._execute_tool_call("openai", openai_call, [], context)
-            await gemini._dispatch_gemini_tool(gemini_call, context, [])
-
-        asyncio.run(scenario())
-        assert calls == [("openai", context), ("gemini", context)]
+    asyncio.run(scenario())
+    assert [call.args for call in ask.await_args_list] == [
+        ("openai", platform, msg, None),
+        ("gemini", platform, msg, None),
+    ]
 
 
-@pytest.mark.parametrize("schema", [*TOOLS, ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA])
+def test_image_tool_does_not_expose_tools_on_vision_request(monkeypatch):
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import gemini, registry, tool_loop
+
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(7, "chat", "GROUP"), None)
+    provider = object()
+    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: provider)
+    monkeypatch.setattr(tool_loop, "load_chat_images", AsyncMock(return_value=[{"bytes": b"x"}]))
+    vision = AsyncMock(return_value=("a cat", []))
+    monkeypatch.setattr(gemini, "gemini_api", vision)
+
+    assert asyncio.run(tool_loop.ask_gemini_about_image("what is this?", object(), msg, None)) == "a cat"
+    assert vision.await_args.kwargs["allow_tools"] is False
+    assert vision.await_args.kwargs["provider"] is provider
+    assert gemini._build_gemini_config("system", "model", allow_tools=False).tools is None
+
+
+@pytest.mark.parametrize("schema", TOOLS)
 def test_schemas_are_well_formed(schema) -> None:
     assert schema["type"] == "function"
     function = schema["function"]

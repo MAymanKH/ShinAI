@@ -287,7 +287,10 @@ class DiscordPlatform(PlatformAdapter):
                 filename_str = str(att.filename or "").lower()
 
                 if "image" in content_type_str and not unified_msg.photo:
-                    unified_msg.photo = UnifiedMedia(type="PHOTO", id=str(att.id), native_obj=att)
+                    unified_msg.photo = UnifiedMedia(
+                        type="PHOTO", id=str(att.id), native_obj=att, mime_type=att.content_type,
+                        size_bytes=getattr(att, "size", None),
+                    )
                     continue
 
                 if "video" in content_type_str and not unified_msg.video:
@@ -303,6 +306,7 @@ class DiscordPlatform(PlatformAdapter):
                         id=str(att.id),
                         mime_type=att.content_type,
                         native_obj=att,
+                        size_bytes=getattr(att, "size", None),
                     )
                     continue
 

@@ -1,4 +1,4 @@
-"""Provider retry, deadline, failover, and media-fallback routing."""
+"""Provider retry, deadline, and failover routing."""
 
 from __future__ import annotations
 
@@ -8,12 +8,11 @@ from typing import Any
 
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.providers.registry import ProviderSettings, get_first_gemini_provider, get_provider_chain
+from shin_ai.providers.registry import ProviderSettings, get_provider_chain
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
 ProviderExecutor = Callable[..., Awaitable[tuple[str, list[dict]]]]
-MediaDescriber = Callable[[str, list[dict]], Awaitable[str]]
 
 
 async def call_ai_provider(
@@ -21,12 +20,9 @@ async def call_ai_provider(
     msg: UnifiedMessage,
     system_prompt: str,
     prompt: str,
-    media_list: list[dict],
-    original_prompt: str | None = None,
     platform: PlatformAdapter | None = None,
     provider_chain: Sequence[ProviderSettings] | None = None,
     executor: ProviderExecutor | None = None,
-    media_describer: MediaDescriber | None = None,
     # Resolved in the body, not here: a default argument is evaluated when the
     # module is imported, which would make importing this module require a
     # readable config.yaml.
@@ -50,7 +46,6 @@ async def call_ai_provider(
     )
     execute = executor or execute_provider_once
     last_error: BaseException | None = None
-    media_context: str | None = None
     chain_started = clock()
 
     for provider in chain:
@@ -62,25 +57,7 @@ async def call_ai_provider(
             )
             break
 
-        provider_prompt = prompt
-        provider_media = media_list if media_list else []
-        if media_list and provider.type != "gemini":
-            if media_context is None:
-                if media_describer is not None:
-                    media_context = await media_describer(original_prompt or prompt, media_list)
-                else:
-                    media_context = await describe_media_with_gemini(
-                        original_prompt or prompt, media_list, msg=msg
-                    )
-            if media_context:
-                provider_prompt = append_media_context(prompt, media_context)
-            else:
-                logger.warning(
-                    "Provider cannot use Gemini media description — provider=%s",
-                    provider.name,
-                )
-
-        retry_prompt = provider_prompt
+        retry_prompt = prompt
         attempts = max(1, max_retries)
         for attempt in range(1, attempts + 1):
             if clock() - chain_started >= global_timeout_seconds:
@@ -99,7 +76,6 @@ async def call_ai_provider(
                     msg,
                     system_prompt,
                     retry_prompt,
-                    provider_media,
                     platform,
                     attempt_timeout_seconds=attempt_timeout_seconds,
                 )
@@ -114,12 +90,12 @@ async def call_ai_provider(
                 return answer, pending_actions
             except TimeoutError as error:
                 last_error = error
-                retry_prompt = provider_prompt
+                retry_prompt = prompt
             except Exception as error:
                 last_error = error
                 error_text = str(error).strip()[:400]
                 retry_prompt = (
-                    f"{provider_prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
+                    f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
                     f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
                     "If needed, adapt your response approach to avoid the same failure."
                 )
@@ -145,59 +121,11 @@ async def call_ai_provider(
     return None, []
 
 
-async def describe_media_with_gemini(
-    user_message: str, media_list: list[dict], *, msg: UnifiedMessage | None = None
-) -> str:
-    """Describe media once for providers that may not support raw image input."""
-    provider = get_first_gemini_provider(msg.platform if msg else None, msg.chat.id if msg else None)
-    if provider is None:
-        logger.warning("No eligible Gemini provider for media description")
-        return ""
-
-    from shin_ai.providers.gemini import gemini_api
-
-    system_prompt = (
-        "You describe attached media for another AI model. Return a concise, "
-        "factual description of what is visible and any readable text. "
-        "If the user asks about something specific, identify and answer it directly."
-    )
-    summary_prompt = (
-        "Describe the attached media for another AI provider that cannot see images. "
-        "Include visually relevant details, readable text, people, objects, actions, and layout.\n\n"
-        f"User message/context:\n{user_message}"
-    )
-    try:
-        media_context, _ = await gemini_api(
-            system_prompt,
-            summary_prompt,
-            media_list=media_list,
-            provider=provider,
-            msg=msg,
-        )
-    except Exception as error:
-        logger.error("Gemini media fallback failed: %s", error)
-        return ""
-
-    result = media_context.strip() if isinstance(media_context, str) else ""
-    if result:
-        logger.info("Gemini media description ready — chars=%d", len(result))
-    return result
-
-
-def append_media_context(prompt: str, media_context: str) -> str:
-    return (
-        f"{prompt}\n\n"
-        "[INTERNAL MEDIA CONTEXT - generated by Gemini from attached media, not a user message]\n"
-        f"{media_context}"
-    )
-
-
 async def execute_provider_once(
     provider: ProviderSettings,
     msg: UnifiedMessage,
     system_prompt: str,
     prompt: str,
-    media_list: list[dict],
     platform: PlatformAdapter | None = None,
     *,
     attempt_timeout_seconds: float | None = None,
@@ -212,7 +140,6 @@ async def execute_provider_once(
         return await gemini_api(
             system_prompt,
             prompt,
-            media_list=media_list,
             tool_context=tool_context,
             attempt_timeout_seconds=attempt_timeout_seconds,
             provider=provider,
@@ -225,7 +152,6 @@ async def execute_provider_once(
             provider,
             system_prompt,
             prompt,
-            media_list=media_list,
             tool_context=tool_context,
             attempt_timeout_seconds=attempt_timeout_seconds,
         )

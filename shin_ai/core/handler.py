@@ -33,7 +33,7 @@ from shin_ai.core.response_policy import (
 from shin_ai.data.loader import PERSONALITY
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.services.media import extract_prompt, prepare_prompt_and_media
+from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import get_reply_chain
 from shin_ai.services.social import get_social_context
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
@@ -253,9 +253,6 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
                 )
                 return
 
-            # Cheap, purely local rejections first. Everything below this point
-            # downloads media, runs Whisper, or hits the vector store, and a
-            # text-free sticker would have thrown all of it away.
             if is_trivial_message(msg):
                 logger.info(
                     "Skipped reply — trivial message (laugh/sticker/emoji-only)",
@@ -263,20 +260,17 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
                 )
                 return
 
-            recent_context_section = _get_recent_context(platform.platform_name, msg)
+            recent_context_section = _get_recent_context(platform, msg)
 
-            # The pre-flight only needs the message text, so run it before any
-            # media download or transcription work.
             if not await _passes_speculative_preflight(msg, extract_prompt(msg), recent_context_section):
                 return
 
-            prompt, media_list = await prepare_prompt_and_media(platform, msg)
+            prompt = extract_prompt(msg)
             reply_text = await _get_reply_chain_text(platform, msg)
             await _execute_frozen_message(
                 platform=platform,
                 msg=msg,
                 prompt=prompt,
-                media_list=media_list,
                 reply_text=reply_text,
                 recent_context_section=recent_context_section,
                 style_examples=await _get_style_examples(prompt),
@@ -323,7 +317,6 @@ async def _passes_speculative_preflight(
             msg=msg,
             system_prompt=eval_system,
             prompt=eval_prompt,
-            media_list=[],
             max_retries=1,
             attempt_timeout_seconds=get_settings().ai.preflight_timeout_seconds,
             global_timeout_seconds=get_settings().ai.preflight_timeout_seconds,
@@ -387,7 +380,6 @@ async def _execute_frozen_message(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
     prompt: str,
-    media_list: list,
     reply_text: str,
     recent_context_section: str,
     style_examples: str,
@@ -420,8 +412,6 @@ async def _execute_frozen_message(
             msg=msg,
             system_prompt=system_prompt,
             prompt=enriched_prompt,
-            media_list=media_list,
-            original_prompt=prompt,
             platform=platform,
         )
 
@@ -502,7 +492,6 @@ async def _execute_frozen_message(
                 msg=msg,
                 system_prompt=system_prompt,
                 prompt=error_prompt,
-                media_list=[],
                 platform=platform,
             )
 
@@ -680,9 +669,11 @@ async def _get_memory_section(prompt: str, msg: UnifiedMessage) -> str:
     return ""
 
 
-def _get_recent_context(platform_name: str, msg: UnifiedMessage) -> str:
+def _get_recent_context(platform: PlatformAdapter, msg: UnifiedMessage) -> str:
     try:
-        context_str = get_recent_context_string(platform_name, msg.chat.id, msg.id)
+        context_str = get_recent_context_string(
+            platform.platform_name, msg.chat.id, msg.id, coordination_scope=platform.coordination_scope
+        )
         if context_str:
             return f"RECENT CHAT ACTIVITY:\n{context_str}"
     except Exception as error:
