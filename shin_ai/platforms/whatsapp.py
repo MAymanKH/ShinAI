@@ -295,8 +295,7 @@ class WhatsAppPlatform(PlatformAdapter):
                 try:
                     group_info = await self._run_sync(self.client.get_group_info, chat_jid)
                     if group_info and group_info.GroupName and group_info.GroupName.Name:
-                        chat_title = group_info.GroupName.Name
-                        self._group_title_cache[chat_id] = chat_title
+                        chat_title = self._group_title_cache.setdefault(chat_id, group_info.GroupName.Name)
                         self._trim_cache_if_needed()
                 except Exception as e:
                     logger.debug("Failed to fetch group info for %s: %s", chat_id, e)
@@ -698,11 +697,16 @@ class WhatsAppPlatform(PlatformAdapter):
         if chat_jid.Server != "g.us":
             return "MEMBER"
 
-        target = str(user_id)
+        target = normalize_jid_identity(str(user_id))
+        if not target:
+            return "Unknown"
         try:
             group_info = await self._run_sync(self.client.get_group_info, chat_jid)
             for participant in group_info.Participants:
-                candidate_ids = {participant.JID.User, Jid2String(participant.JID)}
+                aliases = (participant.JID, participant.LID, participant.PhoneNumber)
+                candidate_ids = {
+                    jid_to_user_id(jid) if "@" in target else jid.User for jid in aliases if jid.User
+                }
                 if target in candidate_ids:
                     if participant.IsSuperAdmin:
                         return "OWNER"
@@ -753,6 +757,10 @@ class WhatsAppPlatform(PlatformAdapter):
         error = await self._run_sync(self.client.set_group_name, chat_jid, title)
         if error:
             raise RuntimeError(error)
+        key = normalize_jid_identity(Jid2String(chat_jid))
+        self._group_title_cache[key] = title
+        self._group_title_cache.move_to_end(key)
+        self._trim_cache_if_needed()
 
     async def create_chat_invite_link(self, chat_id: int | str) -> str:
         chat_jid = self._chat_id_to_jid(chat_id)

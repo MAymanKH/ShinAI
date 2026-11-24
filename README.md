@@ -445,12 +445,14 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 
 #### Group management
 
-To pin or unpin a message, mention the bot in the group and include the
-message ID, or mention it in a reply to the target. To rename the group,
-mention the bot and include the exact new title. These operations require
-the requester to be an owner or administrator and the bot to have the
-platform permission for the change. The bot checks the requester's role
-before applying the change.
+Start with a mention of the bot and use one of these commands in the group.
+
+- `@bot pin 12345` or `@bot unpin 12345`. Omit the ID when replying to the target.
+- `@bot rename to New Title`. Supply a title of 1 to 100 characters.
+
+When replying directly to the bot, you can omit the mention. You must be a
+group owner or administrator, and the bot needs platform permission for the
+change. Each command can apply one change to the current group or channel.
 
 #### Chat history search
 

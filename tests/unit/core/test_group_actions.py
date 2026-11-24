@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,13 +13,13 @@ from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
 
 
-def _message(*, chat_type="GROUP", mentioned=True):
+def _message(*, chat_type="GROUP", mentioned=True, text="@shin rename the group to New Title"):
     return UnifiedMessage(
         "telegram",
         2,
         UnifiedChat(10, "group", chat_type),
         UnifiedUser(40, "user", "User", False),
-        text="@shin rename the group to New Title",
+        text=text,
         mentioned=mentioned,
         reply_to_message_id=1,
     )
@@ -27,8 +28,8 @@ def _message(*, chat_type="GROUP", mentioned=True):
 @pytest.mark.parametrize(
     ("platform", "tools"),
     [
-        (TelegramPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
-        (DiscordPlatform, {"pin_group_message", "unpin_group_message", "rename_group"}),
+        (TelegramPlatform, {"rename_group"}),
+        (DiscordPlatform, {"rename_group"}),
         (WhatsAppPlatform, {"rename_group"}),
     ],
 )
@@ -54,7 +55,7 @@ def test_pin_runs_only_after_generation_and_requester_authorization(role, allowe
             get_chat_member_status=AsyncMock(return_value=role),
             set_message_pinned=AsyncMock(),
         )
-        msg = _message()
+        msg = _message(text="@shin pin")
         result, action = await dispatch_tool("Gemini", "pin_group_message", {}, (platform, msg))
         assert "queued" in result
         platform.set_message_pinned.assert_not_awaited()
@@ -99,5 +100,57 @@ def test_whatsapp_rename_propagates_platform_error(monkeypatch):
         monkeypatch.setattr(platform, "_run_sync", AsyncMock(return_value="no permission"))
         with pytest.raises(RuntimeError, match="no permission"):
             await platform.set_chat_title("123@g.us", "New Title")
+
+    asyncio.run(run())
+
+
+def test_admin_rename_message_cannot_queue_pin():
+    platform = SimpleNamespace(
+        supported_group_actions={"pin_group_message", "rename_group"}, uses_integer_message_ids=True
+    )
+    msg = _message()
+    _, action = asyncio.run(dispatch_tool("Gemini", "pin_group_message", {}, (platform, msg)))
+    assert action is None
+
+
+def test_whatsapp_rename_matches_sender_alias_and_refreshes_title():
+    from neonize.proto.Neonize_pb2 import JID, GroupInfo, GroupParticipant
+
+    async def run():
+        platform = WhatsAppPlatform.__new__(WhatsAppPlatform)
+        platform.client = SimpleNamespace(get_group_info=object(), set_group_name=object())
+        platform._group_title_cache = OrderedDict({"123@g.us": "Old"})
+        platform._trim_cache_if_needed = lambda: None
+        admin = GroupParticipant(
+            JID=JID(User="444", Server="lid"),
+            PhoneNumber=JID(User="555", Server="s.whatsapp.net"),
+            IsAdmin=True,
+        )
+        platform._run_sync = AsyncMock(side_effect=[GroupInfo(Participants=[admin]), ""])
+        status = await platform.get_chat_member_status("123@g.us", "555@s.whatsapp.net")
+        await platform.set_chat_title("123@g.us", "New")
+        assert (status, platform._group_title_cache.get("123@g.us")) == ("ADMINISTRATOR", "New")
+
+    asyncio.run(run())
+
+
+def test_group_tool_cannot_redirect_or_repeat_explicit_pin():
+    async def run():
+        platform = SimpleNamespace(
+            supported_group_actions={"pin_group_message"},
+            uses_integer_message_ids=True,
+            get_chat_member_status=AsyncMock(return_value="ADMINISTRATOR"),
+            set_message_pinned=AsyncMock(),
+        )
+        msg = _message(text="@shin pin 20")
+        _, wrong_target = await dispatch_tool(
+            "Gemini", "pin_group_message", {"message_id": "21"}, (platform, msg)
+        )
+        assert wrong_target is None
+        _, action = await dispatch_tool("Gemini", "pin_group_message", {}, (platform, msg))
+        assert action is not None
+        outcome = await execute_pending_actions(platform, msg, [action, action], msg.id)
+        platform.set_message_pinned.assert_awaited_once_with(msg.chat.id, 20, pinned=True)
+        assert outcome.completed_actions == [action]
 
     asyncio.run(run())

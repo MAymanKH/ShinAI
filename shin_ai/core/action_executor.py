@@ -164,6 +164,7 @@ async def execute_pending_actions(
 
     action_errors: list[str] = []
     completed_actions: list[dict] = []
+    group_action_attempted = False
 
     for action in pending_actions:
         action_type = action.get("type")
@@ -177,6 +178,10 @@ async def execute_pending_actions(
                 completed_actions.append(action)
 
         elif action_type in {"moderation", "group"}:
+            if action_type == "group":
+                if group_action_attempted:
+                    continue
+                group_action_attempted = True
             execute = execute_group_action if action_type == "group" else _execute_mod_action
             error = await execute(platform, msg, action)
             if error:

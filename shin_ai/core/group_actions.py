@@ -1,5 +1,9 @@
 """Group-management tool declarations, request policy, and execution."""
 
+import asyncio
+import re
+from dataclasses import dataclass
+
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.utils.logger_config import logger
@@ -41,49 +45,89 @@ GROUP_TOOL_SCHEMAS = {
 }
 
 
-def group_tools_for(platform: PlatformAdapter, msg: UnifiedMessage) -> frozenset[str]:
-    if msg.chat.type not in {"GROUP", "SUPERGROUP"} or not msg.from_user or msg.from_user.is_self:
-        return frozenset()
-    if msg.is_speculative_reply:
-        return frozenset()
+# A model can request a tool, but the command and its arguments come from the triggering message.
+_MENTION_PREFIX = re.compile(r"^(?:<@!?[0-9]+>|@[\w.]+)[,:]?\s+")
+_PIN_REQUEST = re.compile(r"(?P<verb>pin|unpin)(?:\s+(?P<target>[0-9]{1,20}))?", re.IGNORECASE)
+_RENAME_REQUEST = re.compile(
+    r"rename(?:\s+(?:the\s+)?(?:group|channel))?\s+to\s+(?P<title>.+)",
+    re.IGNORECASE,
+)
 
+
+@dataclass(frozen=True, slots=True)
+class GroupRequest:
+    tool: str
+    title: str | None = None
+    message_id: int | None = None
+
+
+def _group_request(platform: PlatformAdapter, msg: UnifiedMessage) -> GroupRequest | None:
+    if msg.chat.type not in {"GROUP", "SUPERGROUP"} or not msg.from_user or msg.from_user.is_self:
+        return None
     reply = msg.reply_to_message
     reply_to_bot = bool(reply and reply.from_user and reply.from_user.is_self)
-    if not msg.mentioned and not reply_to_bot:
-        return frozenset()
-    return platform.supported_group_actions
+    text = (msg.text or msg.caption or "").strip()
+    if not text or len(text) > 320:
+        return None
+    mention = _MENTION_PREFIX.match(text) if msg.mentioned else None
+    if mention:
+        text = text[mention.end() :]
+    elif not reply_to_bot:
+        return None
+    elif msg.is_speculative_reply:
+        return None
+
+    rename = _RENAME_REQUEST.fullmatch(text)
+    if rename and "rename_group" in platform.supported_group_actions:
+        title = rename["title"].strip()
+        if 1 <= len(title) <= 100 and "\x00" not in title:
+            return GroupRequest("rename_group", title=title)
+        return None
+
+    pin = _PIN_REQUEST.fullmatch(text)
+    if pin and platform.uses_integer_message_ids:
+        tool = f"{pin['verb'].lower()}_group_message"
+        target = pin["target"] or msg.reply_to_message_id or (reply.id if reply else None)
+        if tool in platform.supported_group_actions and target is not None:
+            target = str(target)
+            if target.isascii() and target.isdecimal() and 1 <= len(target) <= 20:
+                message_id = int(target)
+                if 0 < message_id < 2**64:
+                    return GroupRequest(tool, message_id=message_id)
+    return None
+
+
+def group_tools_for(platform: PlatformAdapter, msg: UnifiedMessage) -> frozenset[str]:
+    request = _group_request(platform, msg)
+    return frozenset({request.tool}) if request else frozenset()
 
 
 def queue_group_action(
     platform: PlatformAdapter, msg: UnifiedMessage, name: str, args: dict
 ) -> tuple[str, dict | None]:
-    if name not in group_tools_for(platform, msg):
-        return "This group tool is unavailable for this request.", None
+    request = _group_request(platform, msg)
+    if request is None or name != request.tool:
+        return "The triggering message must request this exact group action.", None
 
-    if name == "rename_group":
+    if request.title is not None:
         title = args.get("title")
-        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 100:
-            return "The new title must have 1 to 100 characters.", None
-        title = title.strip()
-        if title not in (msg.text or msg.caption or "") or "\x00" in title:
+        if not isinstance(title, str) or title.strip() != request.title:
             return "Use the exact title supplied in the triggering message.", None
-        action = {"title": title}
+        action = {"title": request.title}
     else:
-        message_id = args.get("message_id")
-        if message_id is None:
-            message_id = msg.reply_to_message_id or (
-                msg.reply_to_message.id if msg.reply_to_message else None
-            )
-        if not isinstance(message_id, (int, str)) or isinstance(message_id, bool):
-            return "A message ID or a reply target is required.", None
-        message_id = str(message_id).strip()
-        if not 1 <= len(message_id) <= 128 or any(char.isspace() or char == "\x00" for char in message_id):
-            return "Invalid message ID.", None
-        if platform.uses_integer_message_ids:
-            if not message_id.isascii() or not message_id.isdecimal() or len(message_id) > 20:
-                return "Invalid numeric message ID.", None
-            message_id = int(message_id)
-        action = {"message_id": message_id}
+        target = args.get("message_id")
+        if target is not None:
+            if not isinstance(target, (int, str)) or isinstance(target, bool):
+                return "Use the message ID supplied in the triggering message or its reply target.", None
+            value = str(target).strip()
+            if (
+                not value.isascii()
+                or not value.isdecimal()
+                or len(value) > 20
+                or int(value) != request.message_id
+            ):
+                return "Use the message ID supplied in the triggering message or its reply target.", None
+        action = {"message_id": request.message_id}
 
     return "Group action queued.", {"type": "group", "action": name, **action}
 
@@ -91,18 +135,20 @@ def queue_group_action(
 async def execute_group_action(platform: PlatformAdapter, msg: UnifiedMessage, action: dict) -> str | None:
     name = action["action"]
     try:
-        if name not in group_tools_for(platform, msg):
-            return "Group management is unavailable for this request."
-        status = await platform.get_chat_member_status(msg.chat.id, msg.from_user.id)
-        if status not in {"OWNER", "ADMINISTRATOR"}:
-            return "Only a group owner or administrator can request this change."
+        error, verified = queue_group_action(platform, msg, name, action)
+        if verified is None:
+            return error
+        async with asyncio.timeout(15):
+            status = await platform.get_chat_member_status(msg.chat.id, msg.from_user.id)
+            if status not in {"OWNER", "ADMINISTRATOR"}:
+                return "Only a group owner or administrator can request this change."
 
-        if name == "rename_group":
-            await platform.set_chat_title(msg.chat.id, action["title"])
-        else:
-            await platform.set_message_pinned(
-                msg.chat.id, action["message_id"], pinned=name == "pin_group_message"
-            )
+            if name == "rename_group":
+                await platform.set_chat_title(msg.chat.id, verified["title"])
+            else:
+                await platform.set_message_pinned(
+                    msg.chat.id, verified["message_id"], pinned=name == "pin_group_message"
+                )
     except Exception:
         logger.exception("Group action failed (action=%s)", name, extra={"event_name": "action.failed"})
         return f"Could not complete {name}. The platform did not confirm the change."

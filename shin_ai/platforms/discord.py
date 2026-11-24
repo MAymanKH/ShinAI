@@ -285,7 +285,7 @@ class DiscordPlatform(PlatformAdapter):
             native_msg=msg,
         )
 
-        if self.client.user and self.client.user.mentioned_in(msg):
+        if self.client.user and any(user.id == self.client.user.id for user in msg.mentions):
             unified_msg.mentioned = True
 
         if msg.reference and msg.reference.message_id:
