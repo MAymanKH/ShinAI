@@ -187,6 +187,9 @@ def test_json_file_logs_context_fields_and_exception_on_one_line(tmp_path, capsy
 
         first, second = [json.loads(line) for line in log_path.read_text().splitlines()]
         assert first["event"] == "tool.failed"
+        assert first["source"].startswith(
+            "test_logger_config:test_json_file_logs_context_fields_and_exception_on_one_line:"
+        )
         assert first["request_id"] == "rid"
         assert first["chat_id"] == "2"
         assert first["fields"] == {"tool": "search_chat_history"}

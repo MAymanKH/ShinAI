@@ -104,6 +104,7 @@ class ApplicationLogger(logging.Logger):
     def error(self, msg, *args, **kwargs) -> None:
         if "exc_info" not in kwargs and sys.exc_info()[0] is not None:
             kwargs["exc_info"] = True
+        kwargs["stacklevel"] = kwargs.get("stacklevel", 1) + 1
         super().error(msg, *args, **kwargs)
 
 
