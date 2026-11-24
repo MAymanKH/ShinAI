@@ -11,7 +11,13 @@ import time
 from google import genai
 
 from shin_ai.coordination.runtime import get_coordination_store
-from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
+from shin_ai.core.chat_tools import (
+    IMAGE_ANALYSIS_INSTRUCTION,
+    ChatToolContext,
+    ImageAnalyzer,
+    dispatch_tool,
+    tools_for_context,
+)
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.gemini_errors import (
     GeminiFailure,
@@ -179,7 +185,13 @@ async def gemini_api(
             try:
                 genai_client = _get_genai_client(reservation.api_key)
                 contents = _build_gemini_contents(prompt, media_list)
-                config = _build_gemini_config(system_prompt, model, tool_context, allow_tools=allow_tools)
+                config = _build_gemini_config(
+                    system_prompt,
+                    model,
+                    tool_context,
+                    allow_tools=allow_tools,
+                    image_analysis=bool(media_list),
+                )
                 attempt_started = time.monotonic()
                 try:
                     response, pending_actions = await asyncio.wait_for(
@@ -292,18 +304,28 @@ def _build_gemini_contents(prompt: str, media_list=None) -> list:
 
 
 def _build_gemini_config(
-    system_prompt: str, model: str, tool_context: ChatToolContext | None = None, *, allow_tools: bool = True
+    system_prompt: str,
+    model: str,
+    tool_context: ChatToolContext | None = None,
+    *,
+    allow_tools: bool = True,
+    image_analysis: bool = False,
 ):
     gemini_tools = (
         [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
         if allow_tools
         else None
     )
-    thinking_config = genai.types.ThinkingConfig(thinking_level="high") if "gemini-3" in model else None
+    thinking_config = (
+        genai.types.ThinkingConfig(thinking_level="high")
+        if "gemini-3" in model and not image_analysis
+        else None
+    )
     return genai.types.GenerateContentConfig(
         system_instruction=system_prompt,
         tools=gemini_tools,
         thinking_config=thinking_config,
+        max_output_tokens=4_096 if image_analysis else None,
     )
 
 
@@ -365,6 +387,20 @@ async def _run_gemini_generation_loop(
     response = None
     pending_actions: list[dict] = []
 
+    async def analyze_image(question: str, images: list[dict]) -> str:
+        # Run on the pair reserved for this turn. The outer attempt timeout covers this call.
+        result = await genai_client.aio.models.generate_content(
+            model=model,
+            contents=_build_gemini_contents(question, images),
+            config=_build_gemini_config(
+                IMAGE_ANALYSIS_INSTRUCTION,
+                model,
+                allow_tools=False,
+                image_analysis=True,
+            ),
+        )
+        return _extract_gemini_text(result)
+
     while current_turn < max_turns:
         response = await genai_client.aio.models.generate_content(
             model=model,
@@ -377,7 +413,9 @@ async def _run_gemini_generation_loop(
 
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
-            tool_result_str, pending_action = await _dispatch_gemini_tool(fn_call, tool_context)
+            tool_result_str, pending_action = await _dispatch_gemini_tool(
+                fn_call, tool_context, analyze_image=analyze_image
+            )
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
@@ -393,6 +431,12 @@ async def _run_gemini_generation_loop(
 
 
 async def _dispatch_gemini_tool(
-    fn_call, tool_context: ChatToolContext | None = None
+    fn_call, tool_context: ChatToolContext | None = None, *, analyze_image: ImageAnalyzer | None = None
 ) -> tuple[str, dict | None]:
-    return await dispatch_tool("Gemini", fn_call.name, dict(fn_call.args or {}), tool_context)
+    return await dispatch_tool(
+        "Gemini",
+        fn_call.name,
+        dict(fn_call.args or {}),
+        tool_context,
+        analyze_image=analyze_image,
+    )

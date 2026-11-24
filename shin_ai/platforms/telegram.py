@@ -1,8 +1,10 @@
+from contextlib import aclosing
+
 import httpx
 from pyrogram import Client, enums
 from pyrogram.types import ChatPermissions, Message
 
-from shin_ai.platforms.base import PlatformAdapter
+from shin_ai.platforms.base import PlatformAdapter, collect_media_bytes
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -141,11 +143,13 @@ class TelegramPlatform(PlatformAdapter):
         if tg_action:
             await self.client.send_chat_action(int(chat_id), tg_action)
 
-    async def download_media(self, media: UnifiedMedia) -> bytes:
-        if media.native_obj:
-            file_stream = await self.client.download_media(media.native_obj, in_memory=True)
-            return file_stream.getvalue() if file_stream else b""
-        return b""
+    async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
+        if not media.native_obj or (media.size_bytes is not None and media.size_bytes > max_bytes):
+            return b""
+        # Read at most one chunk beyond the cap to distinguish a full file from a prefix.
+        chunk_limit = max_bytes // (1024 * 1024) + 1
+        async with aclosing(self.client.stream_media(media.native_obj, limit=chunk_limit)) as chunks:
+            return await collect_media_bytes(chunks, max_bytes)
 
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
         try:

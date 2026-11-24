@@ -103,6 +103,7 @@ def apply_media(
             id=media_id(media_msg_id, "photo"),
             mime_type=mime,
             native_obj=native_payload,
+            size_bytes=message.imageMessage.fileLength or None,
         )
     if message.stickerMessage.ListFields():
         mime = message.stickerMessage.mimetype or "image/webp"

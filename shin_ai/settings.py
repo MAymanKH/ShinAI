@@ -6,6 +6,7 @@ can load configuration without importing provider rotation state or platform SDK
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -131,6 +132,7 @@ class RuntimeSettings:
     media_max_items: int
     media_max_file_bytes: int
     media_max_total_bytes: int
+    media_download_timeout_seconds: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,8 +211,8 @@ def _positive_int(value: Any, *, name: str, default: int) -> int:
 
 def _positive_float(value: Any, *, name: str, default: float) -> float:
     parsed = float(default if value is None else value)
-    if parsed <= 0:
-        raise ValueError(f"{name} must be greater than zero.")
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{name} must be a finite number greater than zero.")
     return parsed
 
 
@@ -418,6 +420,11 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             runtime_raw.get("media_max_total_bytes"),
             name="runtime.media_max_total_bytes",
             default=20_000_000,
+        ),
+        media_download_timeout_seconds=_positive_float(
+            runtime_raw.get("media_download_timeout_seconds"),
+            name="runtime.media_download_timeout_seconds",
+            default=15.0,
         ),
     )
     if runtime.media_max_total_bytes < runtime.media_max_file_bytes:

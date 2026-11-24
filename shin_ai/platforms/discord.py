@@ -1,8 +1,9 @@
 import asyncio
 
 import discord
+import httpx
 
-from shin_ai.platforms.base import PlatformAdapter
+from shin_ai.platforms.base import PlatformAdapter, collect_media_bytes
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -143,10 +144,22 @@ class DiscordPlatform(PlatformAdapter):
             if context is not None:
                 await context.__aexit__(None, None, None)
 
-    async def download_media(self, media: UnifiedMedia) -> bytes:
-        if media.native_obj and isinstance(media.native_obj, discord.Attachment):
-            return await media.native_obj.read()
-        return b""
+    async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
+        attachment = media.native_obj
+        if not isinstance(attachment, discord.Attachment) or attachment.size > max_bytes:
+            return b""
+        timeout = get_settings().runtime.media_download_timeout_seconds
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            async with client.stream(
+                "GET", attachment.url, headers={"Accept-Encoding": "identity"}
+            ) as response:
+                response.raise_for_status()
+                size = response.headers.get("Content-Length")
+                if (size and size.isdecimal() and int(size) > max_bytes) or response.headers.get(
+                    "Content-Encoding", "identity"
+                ).lower() != "identity":
+                    return b""
+                return await collect_media_bytes(response.aiter_raw(chunk_size=64 * 1024), max_bytes)
 
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
         try:

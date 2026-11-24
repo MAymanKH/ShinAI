@@ -27,7 +27,7 @@ from shin_ai.core.prompt_builder import (
     get_static_system_prompt,
 )
 from shin_ai.core.provider_router import call_ai_provider
-from shin_ai.core.request_context import reset_request_context
+from shin_ai.core.request_context import bind_media_tool_budget, reset_request_context
 from shin_ai.core.response_policy import (
     is_trivial_message,
     parse_model_response,
@@ -243,7 +243,10 @@ def _log_interaction_trigger(msg: UnifiedMessage) -> None:
 async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
     platform = payload.platform
     msg = payload.message
-    with bind_log_context(**_message_log_context(platform, msg, payload.trace.request_id)):
+    with (
+        bind_log_context(**_message_log_context(platform, msg, payload.trace.request_id)),
+        bind_media_tool_budget(),
+    ):
         reset_request_context()
         started = time.monotonic()
         try:

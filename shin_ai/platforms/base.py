@@ -1,9 +1,19 @@
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable
+from collections.abc import AsyncIterable, Awaitable
 from typing import Any
 
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
+
+
+async def collect_media_bytes(chunks: AsyncIterable[bytes], max_bytes: int) -> bytes:
+    """Stop reading once a chunk would put the attachment over its byte limit."""
+    data = bytearray()
+    async for chunk in chunks:
+        if len(data) + len(chunk) > max_bytes:
+            return b""
+        data.extend(chunk)
+    return bytes(data)
 
 
 class PlatformAdapter(ABC):
@@ -138,8 +148,8 @@ class PlatformAdapter(ABC):
         pass
 
     @abstractmethod
-    async def download_media(self, media: UnifiedMedia) -> bytes:
-        """Downloads a media object into memory."""
+    async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
+        """Download media into memory. Return empty bytes if it exceeds max_bytes."""
         pass
 
     @abstractmethod

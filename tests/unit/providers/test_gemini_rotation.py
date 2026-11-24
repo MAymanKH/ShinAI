@@ -309,3 +309,71 @@ def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini
 
     asyncio.run(scenario())
     assert attempts == []
+
+
+def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import registry
+
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    provider = SimpleNamespace(is_available_for=lambda *_: True)
+    scheduler = _scheduler(keys=1, models=("test-model",))
+    platform = SimpleNamespace(
+        supported_moderation_actions=frozenset(),
+        supports_stickers=False,
+    )
+
+    def response(part):
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))],
+        )
+
+    responses = iter(
+        [
+            response(
+                types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"})
+            ),
+            response(types.Part(text="the vision result")),
+            response(types.Part(text="the final answer")),
+        ]
+    )
+
+    async def generate_content(**kwargs):
+        return next(responses)
+
+    calls = AsyncMock(side_effect=generate_content)
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=calls)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module, "get_gemini_scheduler", lambda _: scheduler)
+    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: provider)
+    monkeypatch.setattr(
+        chat_tools,
+        "load_chat_images",
+        AsyncMock(
+            return_value=[
+                {
+                    "bytes": b"image",
+                    "mime_type": "image/png",
+                    "sender": "u",
+                    "position": "1",
+                    "media_type": "photo",
+                }
+            ]
+        ),
+    )
+
+    answer, actions = asyncio.run(
+        gemini_api("system", "what is this?", tool_context=(platform, msg), scheduler=scheduler)
+    )
+
+    assert answer == "the final answer"
+    assert actions == []
+    assert calls.await_count == 3
+    assert calls.await_args_list[1].kwargs["config"].tools is None
+    tool_result = calls.await_args_list[2].kwargs["contents"][-1].parts[0].function_response
+    assert tool_result.response["result"] == "the vision result"

@@ -43,6 +43,7 @@ from shin_ai.platforms.whatsapp_runtime import (
     WaMessage,
     build_jid,
 )
+from shin_ai.services.native_work import NativeWorkLimiter
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
@@ -61,6 +62,7 @@ class WhatsAppPlatform(PlatformAdapter):
         self._unified_message_cache: OrderedDict[tuple[str, str], UnifiedMessage] = OrderedDict()
         self._cache_limit = get_settings().runtime.platform_message_cache_size
         self._group_title_cache: OrderedDict[str, str] = OrderedDict()
+        self._media_downloads = NativeWorkLimiter(1, task_name="shinai-whatsapp-media")
 
     @property
     def platform_name(self) -> str:
@@ -422,6 +424,8 @@ class WhatsAppPlatform(PlatformAdapter):
         except Exception as e:
             logger.error("Error while stopping WhatsApp client: %s", e)
 
+        await self._media_downloads.close()
+
         if self._connect_task is not None:
             results = await asyncio.gather(self._connect_task, return_exceptions=True)
             if results and isinstance(results[0], Exception):
@@ -623,7 +627,10 @@ class WhatsAppPlatform(PlatformAdapter):
                 ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT,
             )
 
-    async def download_media(self, media: UnifiedMedia) -> bytes:
+    async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
+        # Neonize buffers the entire download and cannot stream it into a capped reader.
+        if media.size_bytes is None or not 0 < media.size_bytes <= max_bytes:
+            return b""
         payload = media.native_obj
         wa_message = None
 
@@ -635,8 +642,12 @@ class WhatsAppPlatform(PlatformAdapter):
         if wa_message is None:
             return b""
 
-        data = await self._run_sync(self.client.download_any, wa_message)
-        return data or b""
+        async def download(commit):
+            commit()
+            data = await self._run_sync(self.client.download_any, wa_message)
+            return data if data and len(data) <= max_bytes else b""
+
+        return await self._media_downloads.run(download)
 
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
         cached = self._get_cached_unified_message(chat_id, message_id)

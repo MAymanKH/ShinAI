@@ -7,6 +7,7 @@ import pytest
 from shin_ai.platforms.discord import DiscordPlatform
 from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
+from shin_ai.services.native_work import NativeWorkLimiter
 
 
 @pytest.mark.integration
@@ -127,6 +128,7 @@ def test_whatsapp_stop_terminates_and_joins_connection_task() -> None:
         platform._raw_message_cache = OrderedDict()
         platform._unified_message_cache = OrderedDict()
         platform._group_title_cache = OrderedDict()
+        platform._media_downloads = NativeWorkLimiter(1, task_name="test-whatsapp-media")
         platform._bot_user_cache = object()
 
         async def run_sync(function, *args, **kwargs):

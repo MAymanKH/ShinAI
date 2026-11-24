@@ -140,6 +140,7 @@ runtime:
   media_max_items: 5
   media_max_file_bytes: 10000000
   media_max_total_bytes: 20000000
+  media_download_timeout_seconds: 15
   context:
     max_chats: 2000
     messages_per_chat: 50

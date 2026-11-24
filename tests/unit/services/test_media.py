@@ -23,7 +23,9 @@ class _Platform:
 
     def __init__(self):
         self.get_message = AsyncMock(return_value=None)
-        self.download_media = AsyncMock(side_effect=lambda media: f"content-{media.id}".encode())
+        self.download_media = AsyncMock(
+            side_effect=lambda media, *, max_bytes: f"content-{media.id}".encode()
+        )
 
 
 def test_extract_prompt_uses_text_then_media_placeholder() -> None:
@@ -43,7 +45,9 @@ def test_image_loader_uses_explicit_id_in_current_chat() -> None:
     media = asyncio.run(load_chat_images(platform, _message(2), "1"))
 
     platform.get_message.assert_awaited_once_with(1, 1)
-    platform.download_media.assert_awaited_once_with(target.photo)
+    platform.download_media.assert_awaited_once_with(
+        target.photo, max_bytes=media_module.get_settings().runtime.media_max_file_bytes
+    )
     assert media[0]["bytes"] == b"content-photo"
     assert media[0]["mime_type"] == "image/png"
     assert media[0]["position"] == "Message ID 1"
@@ -92,3 +96,106 @@ def test_image_loader_enforces_item_and_total_byte_limits(override_settings) -> 
     )
     assert len(asyncio.run(load_chat_images(platform, current))) == 1
     assert platform.download_media.await_count == 2
+
+
+def test_captioned_photo_exposes_attachment_without_loading_bytes():
+    msg = _message(1, caption="What do you think?", photo=UnifiedMedia("PHOTO", "photo"))
+    prompt = extract_prompt(msg)
+    assert "What do you think?" in prompt
+    assert "[User sent a photo]" in prompt
+
+
+def test_transcribing_explicit_text_reply_follows_audio_chain(monkeypatch):
+    platform = _Platform()
+    audio = _message(3, voice=UnifiedMedia("VOICE", "voice"))
+    platform.get_message.return_value = _message(2, text="listen", reply_to_message=audio)
+    monkeypatch.setattr(media_module, "transcribe_audio_source", AsyncMock(return_value="transcript"))
+    assert "transcript" in asyncio.run(transcribe_chat_audio(platform, _message(1), "2"))
+    platform.get_message.assert_awaited_once_with(1, 2)
+
+
+def test_whatsapp_advertised_oversize_photo_never_reaches_native_downloader():
+    from neonize.proto.waE2E.WAWebProtobufsE2E_pb2 import ImageMessage, Message
+
+    from shin_ai.platforms.whatsapp import WhatsAppPlatform
+    from shin_ai.platforms.whatsapp_message import apply_media
+
+    message = _message(1)
+    apply_media(message, Message(imageMessage=ImageMessage(fileLength=1_000_000_000)))
+    assert message.photo.size_bytes == 1_000_000_000
+
+    platform = WhatsAppPlatform.__new__(WhatsAppPlatform)
+    platform._run_sync = AsyncMock()
+    assert asyncio.run(platform.download_media(message.photo, max_bytes=10_000_000)) == b""
+    platform._run_sync.assert_not_awaited()
+
+
+def test_telegram_stream_stops_on_first_chunk_beyond_limit():
+    from types import SimpleNamespace
+
+    from shin_ai.platforms.telegram import TelegramPlatform
+
+    chunks_read = []
+    stream_closed = []
+
+    async def stream_media(_handle, *, limit):
+        assert limit == 1
+        try:
+            for chunk in (b"abc", b"def", b"never read"):
+                chunks_read.append(chunk)
+                yield chunk
+        finally:
+            stream_closed.append(True)
+
+    platform = TelegramPlatform(SimpleNamespace(stream_media=stream_media))
+    media = UnifiedMedia("PHOTO", "photo", native_obj=object())
+    assert asyncio.run(platform.download_media(media, max_bytes=4)) == b""
+    assert chunks_read == [b"abc", b"def"]
+    assert stream_closed == [True]
+
+
+def test_download_timeout_cancels_stream(monkeypatch, override_settings):
+    platform = _Platform()
+    cancelled = []
+
+    async def download(_media, *, max_bytes):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.append(True)
+
+    monkeypatch.setattr(platform, "download_media", download)
+    override_settings(media_module, "runtime", media_download_timeout_seconds=0.01)
+    msg = _message(1, photo=UnifiedMedia("PHOTO", "photo"))
+    assert asyncio.run(load_chat_images(platform, msg)) == []
+    assert cancelled == [True]
+
+
+def test_discord_stream_stops_after_capped_chunks(monkeypatch):
+    import discord
+    import httpx
+
+    from shin_ai.platforms.discord import DiscordPlatform
+
+    chunks_read = []
+
+    class AttachmentStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for index in range(3):
+                chunks_read.append(index)
+                yield b"x" * (64 * 1024)
+
+    def serve(request):
+        assert request.headers["Accept-Encoding"] == "identity"
+        return httpx.Response(200, stream=AttachmentStream())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+    attachment = discord.Attachment.__new__(discord.Attachment)
+    attachment.size = 4
+    attachment.url = "https://cdn.discordapp.com/attachments/test"
+    media = UnifiedMedia("PHOTO", "photo", native_obj=attachment)
+
+    platform = DiscordPlatform.__new__(DiscordPlatform)
+    assert asyncio.run(platform.download_media(media, max_bytes=64 * 1024)) == b""
+    assert chunks_read == [0, 1]

@@ -467,11 +467,20 @@ The buffer holds messages observed by this bot process under
 Chat prompts contain captions and attachment labels. When an image matters, the
 model calls `ask_gemini_about_image`. The tool downloads photos or static
 stickers and sends them to a Gemini provider assigned to the chat or available
-to every chat. The main provider receives the tool's text answer.
+to every chat. Gemini chat requests reuse their current key and model for
+vision. The main provider receives the tool's text answer.
 
-Pass a message ID to inspect a specific message. With no ID, the media tools
-check the current message, its reply chain, and recent history. Voice and audio
-downloads run inside `transcribe_audio` and go to local Whisper.
+Pass a message ID to inspect a specific image or to transcribe audio on a
+message or its reply chain. With no ID, the tools check the current message,
+up to 10 replies, and up to five recent candidates. Each interaction can
+make two image calls and two audio calls. Image count, byte limits, and the
+15-second download timeout are configurable under `runtime`. Audio downloads
+also use `whisper.max_file_bytes` and go to local Whisper.
+
+Telegram and Discord cap downloads as they read them. WhatsApp's SDK buffers
+each download internally. ShinAI requires a declared size, rejects missing or
+oversized sizes before calling the SDK, allows one native download at a time,
+and checks the returned size before using the contents.
 
 ### Real-Time Web Search
 
