@@ -105,3 +105,18 @@ def test_tracker_retains_latest_attempts_and_keeps_terminal_state(tmp_path, over
     asyncio.run(scenario())
     rows = request_tracker.list_requests(database, request_id="same_rid")
     assert [(row["message_id"], row["status"]) for row in rows] == [("2", "delivered"), ("1", "delivered")]
+
+
+def test_out_of_order_completion_cannot_evict_newest_attempt(tmp_path, override_settings):
+    database = tmp_path / "requests.sqlite3"
+    override_settings(request_tracker, "request_tracker", database_path=database, max_records=1)
+
+    async def scenario():
+        older = request_tracker.RequestTrace("older", "discord", "1", "1", started_at=1)
+        newer = request_tracker.RequestTrace("newer", "discord", "1", "2", started_at=2)
+        await request_tracker.track_request(older, "running")
+        await request_tracker.track_request(newer, "delivered")
+        await request_tracker.track_request(older, "delivered")
+
+    asyncio.run(scenario())
+    assert [row["request_id"] for row in request_tracker.list_requests(database)] == ["newer"]

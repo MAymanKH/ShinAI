@@ -16,6 +16,8 @@ from typing import Literal
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
+MAX_LIST_RECORDS = 1_000
+
 RequestStatus = Literal[
     "queued", "running", "delivered", "skipped", "failed", "rejected", "dropped", "cancelled"
 ]
@@ -59,6 +61,9 @@ def _record(
     updated_at = time.time()
     with closing(sqlite3.connect(database, timeout=0.25)) as connection, connection:
         connection.execute(_SCHEMA)
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS request_start_order ON requests(started_at DESC, id DESC)"
+        )
         connection.executemany(
             """
             INSERT INTO requests (attempt_id, request_id, platform, chat_id, message_id,
@@ -86,7 +91,11 @@ def _record(
             ),
         )
         connection.execute(
-            "DELETE FROM requests WHERE id <= (SELECT MAX(id) FROM requests) - ?", (max_records,)
+            """
+            DELETE FROM requests
+            WHERE id IN (SELECT id FROM requests ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?)
+            """,
+            (max_records,),
         )
 
 
@@ -109,6 +118,8 @@ async def track_requests(
 
 
 def list_requests(database: Path, *, request_id: str | None = None, limit: int = 20) -> list[dict]:
+    if not 1 <= limit <= MAX_LIST_RECORDS:
+        raise ValueError(f"limit must be between 1 and {MAX_LIST_RECORDS}")
     if not database.exists():
         return []
     with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection:
@@ -122,7 +133,7 @@ def list_requests(database: Path, *, request_id: str | None = None, limit: int =
             SELECT request_id, platform, chat_id, message_id, pid, started_at, updated_at, status, reason
             FROM requests
             WHERE (? IS NULL OR request_id = ?)
-            ORDER BY id DESC
+            ORDER BY started_at DESC, id DESC
             LIMIT ?
             """,
             (request_id, request_id, limit),
@@ -138,8 +149,8 @@ def main() -> None:
     parser.add_argument("--id", help="Request ID shown as rid= in logs.")
     parser.add_argument("--limit", type=int, default=20, help="Number of records, newest first.")
     args = parser.parse_args()
-    if args.limit < 1:
-        parser.error("--limit must be positive")
+    if not 1 <= args.limit <= MAX_LIST_RECORDS:
+        parser.error(f"--limit must be between 1 and {MAX_LIST_RECORDS}")
     database = args.database if args.database is not None else get_settings().request_tracker.database_path
     if database is None:
         parser.error("Request tracking is disabled. Use --database to inspect an existing tracker.")

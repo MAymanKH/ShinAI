@@ -118,7 +118,8 @@ include a reason. A process killed before cleanup can leave a request in
 `queued` or `running`.
 
 The default database is `data/requests.sqlite3` and retains the latest 10,000
-attempts. Configure `request_tracker.max_records` to change the cap or set
+attempts by start time. The CLI returns up to 1,000 records per invocation.
+Configure `request_tracker.max_records` to change the cap or set
 `request_tracker.database_path: null` to disable tracking. Pass `--database`
 to inspect a copy or a database from a different instance. The tracker stores
 request metadata and outcomes. Message text, attachments, prompts, and provider
