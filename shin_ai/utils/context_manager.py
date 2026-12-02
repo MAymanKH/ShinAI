@@ -79,7 +79,7 @@ class ContextBuffer:
 
 
 _context_buffer: ContextBuffer | None = None
-RECENT_CONTEXT_MAX_CHARS = 6_000
+RECENT_CONTEXT_MAX_CHARS = 12_000
 
 
 def _get_buffer() -> ContextBuffer:
@@ -201,46 +201,101 @@ def add_bot_message_to_context(
     )
 
 
+def buffered_chat_messages(
+    platform: str, chat_id: int | str, *, coordination_scope: str | None = None
+) -> list[dict]:
+    return _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))
+
+
+def text_excerpt(text: str, limit: int) -> str:
+    """Keep the opening and the end, with an explicit gap between them."""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…" if limit == 1 else ""
+    head = (limit - 1) * 3 // 5
+    tail = limit - 1 - head
+    return f"{text[:head]}…{text[-tail:]}"
+
+
+def _history_header(message: dict) -> str:
+    try:
+        time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
+    except (OSError, OverflowError, TypeError, ValueError):
+        time_string = "?"
+    name = "you" if message.get("is_bot") else " ".join(message["user_name"].split())[:80]
+    fields = [time_string, f"(id:{message['msg_id']})", f"{name} [u:{message['user_id']}]"]
+    if message["reply_to_id"] is not None:
+        fields.append(f"reply:{message['reply_to_id']}")
+    if message.get("reply_to_user_id") is not None:
+        fields.append(f"to:u:{message['reply_to_user_id']}")
+    if mentions := message.get("mentioned_users"):
+        fields.append(f"mentions:{','.join(mentions[:8])}")
+    if media := message["media_types"]:
+        fields.append(f"[{', '.join(media)}]")
+    return " ".join(fields)
+
+
+def _history_line(header: str, text: str, limit: int) -> str:
+    return f"{header} {json.dumps(text_excerpt(text, limit), ensure_ascii=False)}" if text else header
+
+
 def get_recent_context(
     platform: str,
     chat_id: int | str,
     current_msg_id: int | str | None = None,
     *,
     coordination_scope: str | None = None,
+    max_chars: int = RECENT_CONTEXT_MAX_CHARS,
+    max_messages: int | None = None,
 ) -> tuple[str, set[str]]:
-    messages = _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))
-    lines = []
+    """Render chronological history and return the IDs whose text appears in full."""
+    messages = buffered_chat_messages(platform, chat_id, coordination_scope=coordination_scope)
+    rows = []
     seen = {str(current_msg_id)} if current_msg_id is not None else set()
-    included_ids = set()
-    remaining = RECENT_CONTEXT_MAX_CHARS
+    remaining = max_chars
     for message in reversed(messages):
+        if max_messages is not None and len(rows) == max_messages:
+            break
         message_id = str(message["msg_id"])
         if message_id in seen:
             continue
         seen.add(message_id)
-        try:
-            time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
-        except (OSError, OverflowError, TypeError, ValueError):
-            time_string = "?"
-        name = "you" if message.get("is_bot") else " ".join(message["user_name"].split())[:80]
-        fields = [time_string, f"(id:{message_id})", f"{name} [u:{message['user_id']}]"]
-        if message["reply_to_id"] is not None:
-            fields.append(f"reply:{message['reply_to_id']}")
-        if message.get("reply_to_user_id") is not None:
-            fields.append(f"to:u:{message['reply_to_user_id']}")
-        if mentions := message.get("mentioned_users"):
-            fields.append(f"mentions:{','.join(mentions[:8])}")
-        if media := message["media_types"]:
-            fields.append(f"[{', '.join(media)}]")
+        header = _history_header(message)
         text = message["text"]
-        excerpt = text[:700] + ("…" if len(text) > 700 else "")
-        line = " ".join(fields) + (f" {json.dumps(excerpt, ensure_ascii=False)}" if text else "")
+        limit = min(len(text), 120)
+        line = _history_line(header, text, limit)
         if len(line) + 1 > remaining:
             break
-        lines.append(line)
-        included_ids.add(message_id)
+        rows.append((message_id, header, text, limit, line))
         remaining -= len(line) + 1
-    return "\n".join(reversed(lines)), included_ids
+
+    if sum(len(text) - limit for _, _, text, limit, _ in rows) <= remaining:
+        full_lines = [_history_line(header, text, len(text)) for _, header, text, _, _ in reversed(rows)]
+        full_history = "\n".join(full_lines)
+        if len(full_history) <= max_chars:
+            return full_history, {message_id for message_id, *_ in rows}
+
+    lines = []
+    complete_ids = set()
+    recent_count = min(6, len(rows))
+    for index, (message_id, header, text, limit, line) in enumerate(rows):
+        # Reserve a place for older turns before giving more room to recent ones.
+        allowance = remaining // max(1, recent_count - index)
+        target = min(len(text), 1_200 if index < recent_count else 400, limit + allowance)
+        if target > limit:
+            expanded = _history_line(header, text, target)
+            growth = len(expanded) - len(line)
+            if growth > allowance:
+                target = limit + (target - limit) * allowance // growth
+                expanded = _history_line(header, text, target)
+            if len(expanded) - len(line) <= allowance:
+                remaining -= len(expanded) - len(line)
+                limit, line = target, expanded
+        if limit == len(text):
+            complete_ids.add(message_id)
+        lines.append(line)
+    return "\n".join(reversed(lines)), complete_ids
 
 
 def _recent_media(
@@ -294,6 +349,15 @@ def get_recent_audio_messages(
     )
 
 
+def _history_match(entry: dict, text: str) -> dict:
+    return {
+        "message_id": str(entry["msg_id"]),
+        "sender": entry["user_name"],
+        "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
+        "text": text,
+    }
+
+
 def search_chat_history(
     msg: UnifiedMessage,
     query: str,
@@ -303,7 +367,7 @@ def search_chat_history(
     limit: int = 5,
 ) -> list[dict]:
     """Find recent literal matches within the triggering chat's context."""
-    messages = _get_buffer().snapshot(_get_chat_key(msg.platform, msg.chat.id, coordination_scope))
+    messages = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=coordination_scope)
     query = query.casefold()
     sender_filter = sender.casefold() if sender else None
     seen = {str(msg.id)}
@@ -320,14 +384,16 @@ def search_chat_history(
         if sender_filter and sender_filter not in entry["user_name"].casefold():
             continue
         snippet_start = max(0, min(position - 80, len(text) - 600))
-        results.append(
-            {
-                "message_id": message_id,
-                "sender": entry["user_name"],
-                "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
-                "text": text[snippet_start : snippet_start + 600],
-            }
-        )
+        results.append(_history_match(entry, text[snippet_start : snippet_start + 600]))
         if len(results) == limit:
             break
     return results
+
+
+def get_chat_history_message(msg: UnifiedMessage, message_id: str, *, coordination_scope: str) -> list[dict]:
+    """Return the retained text for one message from this chat without a platform fetch."""
+    messages = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=coordination_scope)
+    for entry in reversed(messages):
+        if str(entry["msg_id"]) == message_id:
+            return [_history_match(entry, entry["text"])]
+    return []

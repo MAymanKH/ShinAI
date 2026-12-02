@@ -69,8 +69,10 @@ Process-local state includes interaction queues, HTTP clients, platform object
 caches, short chat context, the embedding model, and the optional Whisper child.
 It is deliberately bounded and released during shutdown.
 
-The prompt sends up to 6,000 characters of recent chat activity and includes
-stable speaker and reply IDs. The chat history tool can search the full buffer.
+The prompt sends up to 12,000 characters of recent chat activity and includes
+stable speaker and reply IDs. It budgets excerpts for older turns before
+expanding newer ones. The chat history tool can search the buffer or retrieve
+the retained text of a message by ID.
 Speculative preflight uses a shorter transcript and has no tools. The
 `provider.usage` log event records input, cached input, and output tokens when
 the provider reports usage. It labels preflight, chat, and Gemini image calls.

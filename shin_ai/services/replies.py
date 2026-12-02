@@ -20,6 +20,7 @@ from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import extract_prompt
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id
+from shin_ai.utils.context_manager import buffered_chat_messages, reply_parent_id, text_excerpt
 from shin_ai.utils.logger_config import logger
 
 if TYPE_CHECKING:
@@ -291,51 +292,77 @@ async def check_reply_chain(
 async def get_reply_chain(
     msg: UnifiedMessage, platform: PlatformAdapter | None = None, *, included_ids: set[str]
 ) -> list[str]:
-    # This walks the reply chain. If platform is provided, it tries to fetch
-    # missing messages from the API to get deeper context.
-    chain = []
-    current_msg = msg
-    depth = 0
-    max_depth = 4
+    """Resolve up to ten ancestors, with at most four lookups outside the local buffer."""
+    parent_id = reply_parent_id(msg)
+    if parent_id is None:
+        return []
+
+    buffered = {
+        str(entry["msg_id"]): entry
+        for entry in buffered_chat_messages(
+            msg.platform, msg.chat.id, coordination_scope=platform.coordination_scope if platform else None
+        )
+    }
     visited = {str(msg.id)}
     chat_id = normalize_chat_id(msg.platform, msg.chat.id)
+    parent = msg.reply_to_message
+    remote_lookups = 0
+    chain = []
 
-    while depth < max_depth:
-        # Move up the chain
-        parent = current_msg.reply_to_message
-        parent_id = current_msg.reply_to_message_id
-
-        # If we have neither, the chain ends
-        if not parent and not parent_id:
+    for depth in range(10):
+        if parent_id is None or str(parent_id) in visited:
             break
-
-        # If we have the ID but not the full message, try fetching it
-        if not parent and parent_id and platform:
-            try:
-                parent = await platform.get_message(msg.chat.id, parent_id)
-            except Exception as e:
-                logger.warning("Failed to fetch parent message %s for reply chain: %s", parent_id, e)
-                break
-
-        # If we still don't have the parent message, we can't go deeper
-        if (
-            not parent
-            or parent.platform != msg.platform
-            or normalize_chat_id(msg.platform, parent.chat.id) != chat_id
-        ):
-            break
-
-        parent_key = str(parent.id)
-        if parent_key in visited:
-            break
+        parent_key = str(parent_id)
         visited.add(parent_key)
-        if depth == 0 or parent_key not in included_ids:
+        entry = buffered.get(parent_key) if parent is None else None
+        if entry is not None:
+            name = "you" if entry.get("is_bot") else entry["user_name"]
+            speaker_id = f" [u:{entry['user_id']}]"
+            content = entry["text"]
+            if media := entry["media_types"]:
+                content = f"[{', '.join(media)}] {content}".rstrip()
+            parent_id = entry["reply_to_id"]
+        else:
+            if parent is None and platform and remote_lookups < 4:
+                remote_lookups += 1
+                try:
+                    parent = await platform.get_message(msg.chat.id, parent_id)
+                except Exception as error:
+                    logger.warning("Failed to fetch parent message %s for reply chain: %s", parent_id, error)
+                    break
+            if (
+                parent is None
+                or str(parent.id) != parent_key
+                or parent.platform != msg.platform
+                or normalize_chat_id(msg.platform, parent.chat.id) != chat_id
+            ):
+                break
             sender = parent.from_user
-            speaker = f"{sender.first_name} [u:{sender.id}]" if sender else "Unknown"
-            content = extract_prompt(parent).strip() or "[Media]"
-            chain.append(f"(id:{parent.id}) {speaker}: {content[:700]}")
+            name = ("you" if sender.is_self else sender.first_name) if sender else "Unknown"
+            speaker_id = f" [u:{sender.id}]" if sender else ""
+            content = extract_prompt(parent).strip()
+            parent_id = reply_parent_id(parent)
+            if parent_id is None and parent_key in buffered:
+                parent_id = buffered[parent_key]["reply_to_id"]
+            parent = parent.reply_to_message
 
-        current_msg = parent
-        depth += 1
+        if depth == 0 or parent_key not in included_ids:
+            name = " ".join(name.split())[:80]
+            header = f"(id:{parent_key}) {name}{speaker_id}: "
+            chain.append((header, content or "[Media]"))
 
-    return chain
+    if not chain:
+        return []
+
+    # Keep the direct parent and oldest available ancestor richer than the links between them.
+    remaining = 5_000 - sum(len(header) + 3 for header, _ in chain)
+    first_size = min(len(chain[0][1]), 1_600, remaining // 2)
+    last_size = min(len(chain[-1][1]), 800, remaining - first_size) if len(chain) > 1 else 0
+    middle_size = min(230, (remaining - first_size - last_size) // max(1, len(chain) - 2))
+    limits = [middle_size] * len(chain)
+    limits[0] = first_size
+    if len(chain) > 1:
+        limits[-1] = last_size
+    return [
+        header + text_excerpt(content, limit) for (header, content), limit in zip(chain, limits, strict=True)
+    ]

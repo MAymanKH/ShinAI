@@ -386,7 +386,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `moderate_user` | `action`, `target_username`, `target_message_id` | Restricts or manages group members | kick (all ✅), ban/unban/mute/unmute (Telegram & Discord ✅), add (Telegram ✅) |
 | `pin_group_message`, `unpin_group_message` | `message_id` | Pins or unpins a message in the current group or channel | Telegram, Discord |
 | `rename_group` | `title` | Renames the current group or Discord channel | Telegram, Discord, WhatsApp |
-| `search_chat_history` | `query`, `sender`, `limit` | Finds recent messages by text and optional sender | All platforms |
+| `search_chat_history` | `query` or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or reads a retained message by ID | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand via the configured Whisper model | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
@@ -437,8 +437,8 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 
 | Context Type | Window / Scope | Purpose |
 |--------------|----------------|---------|
-| **Recent Context** | Up to 6,000 characters in the prompt | Shows recent speakers, reply links, mentions, text, and attachment types. |
-| **Reply Chain** | Up to four ancestors | Shows the immediate parent and earlier ancestors absent from the recent context. |
+| **Recent Context** | Up to 12,000 characters in the prompt | Keeps short excerpts from both ends of long turns and gives recent turns more room. |
+| **Reply Chain** | Up to ten ancestors and about 5,000 additional characters | Uses buffered reply links and makes up to four platform lookups for missing messages. |
 | **User Status** | Real-time | Detects usernames, mentions, roles, and platform permissions. |
 | **Long-term Memory** | Semantic database | Automatically retrieves past chat fragments related to the query. |
 | **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
@@ -459,6 +459,8 @@ change. Each command can apply one change to the current group or channel.
 
 `search_chat_history` matches words or phrases in the current chat's recent
 message buffer and returns message IDs, senders, timestamps, and snippets.
+Pass a message ID to read the retained text of a single message, including
+parts omitted from the prompt excerpt.
 The buffer holds messages observed by this bot process under
 `runtime.context` limits and clears when the process restarts. Use
 `memory_lookup_tool` for older exchanges recorded in long-term memory.

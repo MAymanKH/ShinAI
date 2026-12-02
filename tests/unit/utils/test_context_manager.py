@@ -89,7 +89,13 @@ def test_rendered_group_context_preserves_links_speakers_and_media_within_a_budg
     other_alex = UnifiedUser(11, None, "Alex", False)
     for message_id in range(1, 48):
         context_manager.add_message_to_context(
-            UnifiedMessage("discord", message_id, chat, first_alex, text="old message " * 330),
+            UnifiedMessage(
+                "discord",
+                message_id,
+                chat,
+                first_alex,
+                text="old message " * 330 + "Important suffix.",
+            ),
             coordination_scope="test",
         )
     context_manager.add_message_to_context(
@@ -111,7 +117,10 @@ def test_rendered_group_context_preserves_links_speakers_and_media_within_a_budg
     )
 
     rendered, ids = context_manager.get_recent_context("discord", 1, 50, coordination_scope="test")
-    assert len(rendered) <= 6_000
+    assert len(rendered) <= 12_000
+    assert rendered.count("(id:") == 49
+    assert "(id:1)" in rendered.splitlines()[0]
+    assert "Important suffix." in rendered.splitlines()[0]
     assert "Alex [u:10]" in rendered
     assert '(id:49) Alex [u:11] reply:48 mentions:10 [photo, audio] "This one"' in rendered
     assert {"48", "49"} <= ids
@@ -123,3 +132,21 @@ def test_rendered_group_context_preserves_links_speakers_and_media_within_a_budg
     assert (
         context_manager.get_recent_media_messages("discord", 1, coordination_scope="test")[0]["msg_id"] == 49
     )
+
+
+def test_preflight_keeps_six_turns_within_the_smaller_prompt_budget(monkeypatch):
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=50, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+    chat = UnifiedChat(1, "Group", "GROUP")
+    user = UnifiedUser(10, None, "Alex", False)
+    for number in range(1, 10):
+        context_manager.add_message_to_context(
+            UnifiedMessage("discord", number, chat, user, text='"quoted"\n' * 300),
+            coordination_scope="test",
+        )
+    rendered, _ = context_manager.get_recent_context(
+        "discord", 1, 10, coordination_scope="test", max_chars=2_000, max_messages=6
+    )
+    assert len(rendered) <= 2_000
+    assert len(rendered.splitlines()) == 6
+    assert "(id:4)" in rendered.splitlines()[0]

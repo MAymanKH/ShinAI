@@ -157,6 +157,10 @@ def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
     record(2, 20, "telegram:other", "Other account release notes")
     record(3, 21, platform.coordination_scope, "Other chat release notes")
     current = record(4, 20, platform.coordination_scope, "Find the release notes")
+    long_message = (
+        "First detail. " + "Filler. " * 190 + " Middle detail. " + "Filler. " * 190 + " Last detail."
+    )
+    record(5, 20, platform.coordination_scope, long_message)
     context = (platform, current)
     args = {"query": "RELEASE NOTES", "sender": "@nora", "limit": 1}
     openai = SimpleNamespace(function=SimpleNamespace(name="search_chat_history", arguments=json.dumps(args)))
@@ -168,5 +172,15 @@ def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
         assert openai_action is gemini_action is None
         assert openai_result == gemini_result
         assert [entry["message_id"] for entry in json.loads(openai_result)["matches"]] == ["1"]
+
+        result, _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "5"}, context
+        )
+        assert json.loads(result)["matches"][0]["text"] == long_message
+        for inaccessible in ("2", "3"):
+            result, _ = await chat_tools.dispatch_tool(
+                "test", "search_chat_history", {"message_id": inaccessible}, context
+            )
+            assert result == "No message with that ID in this chat's recent history."
 
     asyncio.run(scenario())

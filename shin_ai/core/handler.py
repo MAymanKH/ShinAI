@@ -308,14 +308,23 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
         return "skipped", "trivial_message"
 
-    recent_context_section, included_ids = get_recent_context(
+    prompt = extract_prompt(msg)
+    if _should_use_speculative_reply(msg):
+        preflight_context, _ = get_recent_context(
+            msg.platform,
+            msg.chat.id,
+            msg.id,
+            coordination_scope=platform.coordination_scope,
+            max_chars=2_000,
+            max_messages=6,
+        )
+        if not await _passes_speculative_preflight(msg, prompt, preflight_context):
+            return "skipped", "speculative_preflight"
+
+    recent_context_section, complete_ids = get_recent_context(
         msg.platform, msg.chat.id, msg.id, coordination_scope=platform.coordination_scope
     )
-
-    prompt = extract_prompt(msg)
-    if not await _passes_speculative_preflight(msg, prompt, recent_context_section):
-        return "skipped", "speculative_preflight"
-    reply_text = await _get_reply_chain_text(platform, msg, included_ids)
+    reply_text = await _get_reply_chain_text(platform, msg, complete_ids)
     return await _execute_frozen_message(
         platform=platform,
         msg=msg,
@@ -602,12 +611,6 @@ async def _get_reply_chain_text(
             )
     except Exception as e:
         logger.error("Error building reply chain: %s", e, exc_info=True)
-        if msg.reply_to_message and msg.reply_to_message.from_user:
-            return (
-                f"\n\nThe user's message is a reply to a previous message from "
-                f"{msg.reply_to_message.from_user.username}/{msg.reply_to_message.from_user.first_name} "
-                f"that said: {msg.reply_to_message.text}"
-            )
     return ""
 
 

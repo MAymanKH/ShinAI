@@ -10,7 +10,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
-from shin_ai.utils.context_manager import search_chat_history
+from shin_ai.utils.context_manager import get_chat_history_message, search_chat_history
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup import MEMORY_LOOKUP_TOOL_SCHEMA, memory_lookup_tool
 from shin_ai.utils.web_search import WEB_SEARCH_TOOL_SCHEMA, search_web_tool
@@ -60,15 +60,18 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "search_chat_history",
-        "description": "Find recent messages the bot has seen in this chat. Match a word or phrase in message text.",
+        "description": "Search recent messages in this chat by phrase, or read the retained text of one message by ID.",
         "parameters": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Word or phrase to find, ignoring case."},
+                "message_id": {
+                    "type": "string",
+                    "description": "Read a single recent message by ID instead of searching by query.",
+                },
                 "sender": {"type": "string", "description": "Optional sender name or username to match."},
                 "limit": {"type": "integer", "description": "Maximum results, 1 to 10. Defaults to 5."},
             },
-            "required": ["query"],
         },
     },
 }
@@ -224,6 +227,18 @@ async def dispatch_tool(
 
         if tool_name == "search_chat_history":
             query = args.get("query")
+            message_id = args.get("message_id")
+            if message_id is not None:
+                if query is not None:
+                    return "Provide either message_id or query.", None
+                if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
+                    return "Provide a message ID of 1 to 128 characters.", None
+                matches = get_chat_history_message(
+                    msg, message_id.strip(), coordination_scope=platform.coordination_scope
+                )
+                if not matches:
+                    return "No message with that ID in this chat's recent history.", None
+                return json.dumps({"matches": matches}, ensure_ascii=False), None
             sender = args.get("sender")
             limit = args.get("limit", 5)
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
