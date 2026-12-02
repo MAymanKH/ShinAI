@@ -85,12 +85,12 @@ async def save_memory(
         meta = {
             "platform": platform,
             "user_id": str(user_id),
-            "username": username or "Unknown",
             "timestamp": int(time.time()),
             "date_string": now_str,
             "type": "conversation",
         }
         if username:
+            meta["username"] = username
             meta["username_normalized"] = normalize_memory_name(username)
         if display_name:
             meta["display_name_normalized"] = normalize_memory_name(display_name)

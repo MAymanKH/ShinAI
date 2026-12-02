@@ -45,6 +45,14 @@ async def test_recall_uses_delivered_exchanges_and_respects_chat_scope(tmp_path,
     assert "weekly watch parties" in await recall("what do you think of this group?")
     assert await recall("what do you think of Another Club?") == ""
     assert await recall("who is Unknown Person?") == ""
+    assert await recall("who is Unknown?") == ""
+    collection.add(
+        ids=["legacy-missing-username"],
+        documents=["An exchange stored with the old username placeholder."],
+        embeddings=[[1.0, 0.0]],
+        metadatas=[{"platform": "telegram", "chat_id": "20", "user_id": "87", "username": "Unknown"}],
+    )
+    assert await recall("who is Unknown?") == ""
     other_chat = UnifiedChat(55, "Other club", "GROUP")
     assert "weekly watch parties" in await recall(
         "how do u like the chat group tuesday club?", current_chat=other_chat
@@ -72,3 +80,10 @@ async def test_recall_uses_delivered_exchanges_and_respects_chat_scope(tmp_path,
         "telegram", 7, "AnotherSam", "Another person", "ok", chat_id=20, display_name="Sam Rivera"
     )
     assert "More than one participant" in await recall("who is Sam Rivera?")
+
+    await memory.save_memory(
+        "telegram", 88, "Unknown", "I play guitar.", "Nice.", chat_id=20, display_name="Lina"
+    )
+    evidence = await recall("who is Unknown?")
+    assert "I play guitar." in evidence
+    assert "I bring snacks." not in evidence

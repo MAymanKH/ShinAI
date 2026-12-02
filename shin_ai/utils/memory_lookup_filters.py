@@ -22,8 +22,12 @@ def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...
     if not raw:
         return None
     normalized = {normalize_memory_name(value) for value in raw}
+    legacy = raw | normalized
+    if field == "username":
+        # Older records used this placeholder for an absent username.
+        legacy.discard("Unknown")
     choices = [
-        {field: {"$in": sorted(raw | normalized)}},
+        {field: {"$in": sorted(legacy)}},
         {f"{field}_normalized": {"$in": sorted(normalized)}},
         *({alias: {"$in": sorted(normalized)}} for alias in aliases),
     ]
