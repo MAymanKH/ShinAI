@@ -199,3 +199,50 @@ def test_discord_stream_stops_after_capped_chunks(monkeypatch):
     platform = DiscordPlatform.__new__(DiscordPlatform)
     assert asyncio.run(platform.download_media(media, max_bytes=64 * 1024)) == b""
     assert chunks_read == [0, 1]
+
+
+def test_discord_static_sticker_reaches_the_image_loader(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    import discord
+    import httpx
+
+    from shin_ai.platforms.discord import DiscordPlatform
+
+    sticker = discord.StickerItem(
+        state=None, data={"id": "5", "name": "wave", "format_type": discord.StickerFormatType.png.value}
+    )
+    platform = DiscordPlatform.__new__(DiscordPlatform)
+    platform.client = SimpleNamespace(user=None)
+    msg = platform.to_unified_message(
+        SimpleNamespace(
+            id=10,
+            channel=SimpleNamespace(id=1, name="group"),
+            author=SimpleNamespace(id=2, name="alice", display_name="Alice"),
+            content="",
+            created_at=datetime.now(UTC),
+            mentions=[],
+            reference=None,
+            attachments=[],
+            stickers=[sticker],
+        )
+    )
+
+    class StickerStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"image bytes"
+
+    def serve(request):
+        assert str(request.url) == sticker.url
+        return httpx.Response(200, stream=StickerStream())
+
+    transport = httpx.MockTransport(serve)
+    client = httpx.AsyncClient(transport=transport)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+
+    images = asyncio.run(load_chat_images(platform, msg, str(msg.id)))
+
+    assert images[0]["bytes"] == b"image bytes"
+    assert images[0]["media_type"] == "sticker"
+    assert images[0]["mime_type"] == "image/png"

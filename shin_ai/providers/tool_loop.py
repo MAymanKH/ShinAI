@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
+from shin_ai.providers.usage import log_generation_usage
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 
 
@@ -20,6 +21,7 @@ async def run_tool_calling_chat(
     tool_context: ChatToolContext | None = None,
     max_turns: int = 3,
     turn_timeout: float = 60.0,
+    preflight: bool = False,
     **completion_kwargs: Any,
 ) -> tuple[str, list[dict]]:
     """Run an OpenAI-compatible chat completion loop with supported tools.
@@ -33,19 +35,18 @@ async def run_tool_calling_chat(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
     ]
-    active_tools = tools_for_context(tool_context)
+    options = {} if preflight else {"tools": tools_for_context(tool_context), "tool_choice": "auto"}
 
     response = None
     pending_actions: list[dict] = []
 
-    for _ in range(max_turns):
+    for turn in range(1, (1 if preflight else max_turns) + 1):
         if inspect.iscoroutinefunction(create_completion):
             response = await asyncio.wait_for(
                 create_completion(
                     messages=messages,
                     model=model,
-                    tools=active_tools,
-                    tool_choice="auto",
+                    **options,
                     **completion_kwargs,
                 ),
                 timeout=turn_timeout,
@@ -56,8 +57,7 @@ async def run_tool_calling_chat(
                     create_completion,
                     messages=messages,
                     model=model,
-                    tools=active_tools,
-                    tool_choice="auto",
+                    **options,
                     **completion_kwargs,
                 ),
                 timeout=turn_timeout,
@@ -66,9 +66,21 @@ async def run_tool_calling_chat(
         if inspect.isawaitable(response):
             response = await response
 
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            details = getattr(usage, "prompt_tokens_details", None)
+            log_generation_usage(
+                provider_name,
+                model,
+                "preflight" if preflight else "chat",
+                turn,
+                getattr(usage, "prompt_tokens", None),
+                getattr(details, "cached_tokens", getattr(usage, "prompt_cache_hit_tokens", None)),
+                getattr(usage, "completion_tokens", None),
+            )
         response_message = response.choices[0].message
         tool_calls = getattr(response_message, "tool_calls", None)
-        if not tool_calls:
+        if preflight or not tool_calls:
             return response_message.content or "", pending_actions
 
         messages.append(response_message.model_dump(exclude_unset=True))

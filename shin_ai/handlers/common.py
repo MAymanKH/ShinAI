@@ -102,8 +102,9 @@ async def should_respond_to_message(
         msg,
         coordination_scope=coordination_scope,
     )
+    msg.replies_to_bot = is_bot_reply
 
-    if is_next and not msg.reply_to_message_id:
+    if is_next and not (msg.reply_to_message_id or msg.reply_to_message or msg.mentioned):
         msg.is_speculative_reply = True
         _debug("pass:speculative_next_message")
         return True

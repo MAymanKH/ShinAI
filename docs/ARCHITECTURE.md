@@ -25,8 +25,8 @@ is why the application is built inside `asyncio.run`, not at module scope.
    per-chat-ordered queue. Only the first event in a chat burst receives the
    human-like delay. The request tracker records whether the scheduler queued
    or rejected the attempt.
-5. Trivial messages (stickers, bare laughter, emoji) are rejected here, before
-   any download, transcription or vector query runs.
+5. The handler filters out trivial messages before downloads, transcription,
+   or retrieval. A sticker addressed directly to the bot can reach the model.
 6. The core handler builds the prompt from text, attachment labels, context,
    memory, style examples, social details, and the reply chain.
 7. `provider_router` checks the total time budget before retry and fallback attempts.
@@ -68,6 +68,12 @@ is why the application is built inside `asyncio.run`, not at module scope.
 Process-local state includes interaction queues, HTTP clients, platform object
 caches, short chat context, the embedding model, and the optional Whisper child.
 It is deliberately bounded and released during shutdown.
+
+The prompt sends up to 6,000 characters of recent chat activity and includes
+stable speaker and reply IDs. The chat history tool can search the full buffer.
+Speculative preflight uses a shorter transcript and has no tools. The
+`provider.usage` log event records input, cached input, and output tokens when
+the provider reports usage. It labels preflight, chat, and Gemini image calls.
 
 Shared SQLite state includes event claims, rate counters, reply markers,
 Gemini leases, rotation cursors, and pair health. Platform state is scoped by a

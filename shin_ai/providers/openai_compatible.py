@@ -85,6 +85,7 @@ async def openai_provider(
     tool_context: ChatToolContext | None = None,
     *,
     attempt_timeout_seconds: float | None = None,
+    preflight: bool = False,
 ) -> tuple[str, list[dict]]:
     """
     Call any OpenAI-compatible provider defined in config.yaml.
@@ -131,6 +132,7 @@ async def openai_provider(
             prompt=prompt,
             model=cfg.model,
             tool_context=tool_context,
+            preflight=preflight,
         )
 
     # The router no longer wraps provider calls in a deadline, so the timeout on

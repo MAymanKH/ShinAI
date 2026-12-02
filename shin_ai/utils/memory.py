@@ -5,8 +5,10 @@ from datetime import datetime
 
 from shin_ai.services.embeddings import get_embedding_service
 from shin_ai.settings import get_settings
+from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.db import get_chroma_client
 from shin_ai.utils.logger_config import logger
+from shin_ai.utils.memory_lookup_filters import memory_chat_filter, memory_name_filter, normalize_memory_name
 from shin_ai.utils.memory_time import detect_time_filter
 from shin_ai.utils.similarity import select_mmr_indices_async, within_distance
 
@@ -26,13 +28,14 @@ def _get_memory_collection():
 async def save_memory(
     platform: str,
     user_id: int | str,
-    username: str,
+    username: str | None,
     prompt: str,
     response: str,
     context: str = "",
     chat_id: int | str = 0,
     chat_title: str = "",
     *,
+    display_name: str | None = None,
     chat_type: str | None = None,
     guild_id: int | str | None = None,
     guild_name: str | None = None,
@@ -50,18 +53,25 @@ async def save_memory(
         now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
         # Format the memory text.
+        speaker = display_name or username or str(user_id)
+        if (
+            username
+            and display_name
+            and normalize_memory_name(username) != normalize_memory_name(display_name)
+        ):
+            speaker = f"{display_name} (@{username.lstrip('@')})"
         if context:
             # If there is context (previous reply), include it so the memory stands on its own
-            memory_text = f"Context: {context}\nUser ({username}) said: {prompt}\nBot replied: {response}"
+            memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}\nContext: {context}"
         else:
-            memory_text = f"User ({username}) said: {prompt}\nBot replied: {response}"
+            memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
 
         # Clean up reaction responses for better reading in future
         if response.startswith("react:"):
             reaction = response.split(":")[1]
-            memory_text = f"User ({username}) said: {prompt}\nBot reacted with: {reaction}"
+            memory_text = f"User ({speaker}) said: {prompt}\nBot reacted with: {reaction}"
         elif response.startswith("sticker:"):
-            memory_text = f"User ({username}) said: {prompt}\nBot sent a sticker."
+            memory_text = f"User ({speaker}) said: {prompt}\nBot sent a sticker."
 
         # Add timestamp and chat title to the readable memory text
         chat_prefix = (
@@ -80,12 +90,17 @@ async def save_memory(
             "date_string": now_str,
             "type": "conversation",
         }
+        if username:
+            meta["username_normalized"] = normalize_memory_name(username)
+        if display_name:
+            meta["display_name_normalized"] = normalize_memory_name(display_name)
         if chat_id:
-            meta["chat_id"] = str(chat_id)
+            meta["chat_id"] = normalize_chat_id(platform, chat_id)
         if chat_title:
             meta["chat_title"] = chat_title
+            meta["chat_title_normalized"] = normalize_memory_name(chat_title)
         if chat_type:
-            meta["chat_type"] = chat_type
+            meta["chat_type"] = chat_type.upper()
         if guild_id:
             meta["guild_id"] = str(guild_id)
         if guild_name:
@@ -104,7 +119,7 @@ async def save_memory(
         # toward each other and measurably flattens retrieval separation --
         # time and chat are filterable through metadata instead.
         # E5 requires the "passage: " prefix for stored documents.
-        searchable_text = f"passage: User ({username}) said: {prompt}\nBot replied: {response}"
+        searchable_text = f"passage: User ({speaker}) said: {prompt}\nBot replied: {response}"
         # Off-thread to avoid blocking event loop
         embedding_tensor = await get_embedding_service().encode(searchable_text)
         embedding = embedding_tensor.tolist()
@@ -122,6 +137,80 @@ async def save_memory(
 
 
 # Memory Retrieval
+
+
+async def _familiarity_samples(collection, where: dict) -> list[tuple[str, dict]]:
+    async def sample(filter_: dict):
+        return await asyncio.to_thread(
+            collection.get, where=filter_, limit=12, include=["documents", "metadatas"]
+        )
+
+    recent = {"$and": [where, {"timestamp": {"$gte": int(time.time()) - 30 * 86400}}]}
+    result = await sample(recent)
+    if not result["ids"]:
+        result = await sample(where)
+    pairs = list(zip(result["documents"] or [], result["metadatas"] or [], strict=True))
+    return sorted(pairs, key=lambda pair: pair[1].get("timestamp", 0), reverse=True)
+
+
+async def retrieve_familiarity(
+    platform: str,
+    chat_id: int | str,
+    *,
+    person: str | None = None,
+    user_id: int | str | None = None,
+) -> list[str]:
+    """Get a small sample of actual interactions for person or group questions."""
+    scope = memory_chat_filter(platform, chat_id)
+    where = scope
+    if user_id is not None:
+        where = {"$and": [scope, {"user_id": str(user_id)}]}
+    elif person is not None:
+        name_filter = memory_name_filter("username", [person], aliases=("display_name_normalized",))
+        if name_filter is None:
+            return []
+        where = {"$and": [scope, name_filter]}
+
+    collection = await asyncio.to_thread(_get_memory_collection)
+    pairs = await _familiarity_samples(collection, where)
+    if not pairs:
+        return []
+    if person is not None and user_id is None:
+        matched_id = pairs[0][1]["user_id"]
+        other = await asyncio.to_thread(
+            collection.get, where={"$and": [where, {"user_id": {"$ne": matched_id}}]}, limit=1, include=[]
+        )
+        if other["ids"]:
+            return [f"More than one participant has the name {person!r}. Ask which one they mean."]
+    return [document[:700] for document, _ in pairs[:3]]
+
+
+async def retrieve_named_group_familiarity(platform: str, title: str, user_id: int | str) -> list[str]:
+    """Recall a named group's exchanges with the person asking from another chat."""
+    title_filter = memory_name_filter("chat_title", [title])
+    if title_filter is None:
+        return []
+    where = {
+        "$and": [
+            title_filter,
+            {"platform": platform},
+            {"user_id": str(user_id)},
+            {"chat_type": {"$in": ["GROUP", "SUPERGROUP"]}},
+        ]
+    }
+    collection = await asyncio.to_thread(_get_memory_collection)
+    pairs = await _familiarity_samples(collection, where)
+    if not pairs:
+        return []
+    chat_id = pairs[0][1].get("chat_id")
+    if chat_id is None:
+        return []
+    other = await asyncio.to_thread(
+        collection.get, where={"$and": [where, {"chat_id": {"$ne": chat_id}}]}, limit=1, include=[]
+    )
+    if other["ids"]:
+        return ["More than one group matches the name and your past chats. Ask which group they mean."]
+    return [document[:700] for document, _ in pairs[:3]]
 
 
 def _filter_by_relevance(results: dict, max_cosine_distance: float) -> tuple[list, list]:
@@ -157,7 +246,7 @@ async def _rank_diverse(query_embedding: list, documents: list, embeddings: list
     return [documents[index] for index in indices]
 
 
-async def retrieve_memories(query: str, limit: int = 15):
+async def retrieve_memories(query: str, *, platform: str, chat_id: int | str, limit: int = 4):
     """
     Retrieves semantically relevant past interactions.
     If the query contains a time reference (e.g. "2 days ago", "قبل ساعة"),
@@ -171,10 +260,13 @@ async def retrieve_memories(query: str, limit: int = 15):
         # Check for time references in the query
         start_epoch, end_epoch = await detect_time_filter(query)
 
-        where_filter = None
-        if start_epoch is not None and end_epoch is not None:
+        chat_filter = memory_chat_filter(platform, chat_id)
+        where_filter = chat_filter
+        has_time_filter = start_epoch is not None and end_epoch is not None
+        if has_time_filter:
             where_filter = {
                 "$and": [
+                    chat_filter,
                     {"timestamp": {"$gte": start_epoch}},
                     {"timestamp": {"$lte": end_epoch}},
                 ]
@@ -185,45 +277,19 @@ async def retrieve_memories(query: str, limit: int = 15):
         results = await asyncio.to_thread(
             _get_memory_collection().query,
             query_embeddings=[query_emb],
-            n_results=40,
+            n_results=20,
             where=where_filter,
             include=["documents", "distances", "embeddings"],
         )
 
         # A time-filtered search has already narrowed candidates by metadata, so
         # relevance can be graded a little more loosely there.
-        max_distance = get_settings().retrieval.memory_max_distance * (1.25 if where_filter else 1.0)
+        max_distance = get_settings().retrieval.memory_max_distance * (1.25 if has_time_filter else 1.0)
         filtered_docs, filtered_embs = _filter_by_relevance(results, max_distance)
 
         final_memories = await _rank_diverse(query_emb, filtered_docs, filtered_embs, limit)
 
-        # If time filter was applied but returned nothing, fall back to unfiltered
-        if where_filter and not final_memories:
-            logger.debug("Time-filtered search returned no results — falling back to unfiltered")
-            return await _retrieve_memories_unfiltered(query_emb, limit)
-
-        return final_memories
+        return [memory[:700] for memory in final_memories]
     except Exception as e:
         logger.error("Failed to retrieve memories: %s", e, exc_info=True)
-        return []
-
-
-async def _retrieve_memories_unfiltered(query_emb: list, limit: int = 15):
-    """
-    Fallback: pure semantic retrieval without any time filter.
-    Accepts a pre-computed embedding to avoid re-encoding.
-    """
-    try:
-        results = await asyncio.to_thread(
-            _get_memory_collection().query,
-            query_embeddings=[query_emb],
-            n_results=40,
-            include=["documents", "distances", "embeddings"],
-        )
-        filtered_docs, filtered_embs = _filter_by_relevance(
-            results, get_settings().retrieval.memory_max_distance
-        )
-        return await _rank_diverse(query_emb, filtered_docs, filtered_embs, limit)
-    except Exception as e:
-        logger.error("Failed to retrieve memories (unfiltered fallback): %s", e, exc_info=True)
         return []

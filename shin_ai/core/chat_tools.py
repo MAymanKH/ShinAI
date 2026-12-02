@@ -25,7 +25,7 @@ MEDIA_RESULT_MAX_CHARS = 8_000
 
 _MESSAGE_ID = {
     "type": "string",
-    "description": "Optional message ID from this chat. Omit to check the current message, its replies, and recent chat history.",
+    "description": "Pass the ID of the intended attachment message when visible. Omit only if the attachment is unambiguous in the current message, reply chain or recent history.",
 }
 
 TRANSCRIBE_AUDIO_TOOL_SCHEMA = {
@@ -85,7 +85,7 @@ TOOLS = [
 
 def tools_for_context(tool_context: ChatToolContext | None) -> list[dict]:
     if tool_context is None:
-        return [WEB_SEARCH_TOOL_SCHEMA, MEMORY_LOOKUP_TOOL_SCHEMA]
+        return [WEB_SEARCH_TOOL_SCHEMA]
     platform, msg = tool_context
     group_actions = group_tools_for(platform, msg)
     return [
@@ -186,12 +186,15 @@ async def dispatch_tool(
     try:
         if tool_name == "search_web_tool":
             return await search_web_tool(args.get("query", "")), None
-        if tool_name == "memory_lookup_tool":
-            return await memory_lookup_tool(**args), None
-
         if tool_context is None:
             return "This tool requires a chat.", None
         platform, msg = tool_context
+        if tool_name == "memory_lookup_tool":
+            chat_scope = None
+            requested_platform = str(args.get("platform") or msg.platform).strip().lower()
+            if not args.get("chat_titles") and requested_platform == msg.platform:
+                chat_scope = (msg.platform, msg.chat.id)
+            return await memory_lookup_tool(**args, chat_scope=chat_scope), None
 
         if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
             message_id = args.get("message_id")

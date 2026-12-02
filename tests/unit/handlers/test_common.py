@@ -168,9 +168,13 @@ class TestGroupTriggers:
         assert triggers(_message(text="يالبوت مش يالبوتة"))[0] is True
 
     def test_responds_inside_a_reply_chain(self, triggers) -> None:
-        result, reason = triggers(_message(text="and then?"), is_bot_reply=True)
+        from shin_ai.core.handler import _direct_trigger
+
+        msg = _message(text="and then?", reply_to_message_id=90)
+        result, reason = triggers(msg, is_bot_reply=True)
         assert result is True
         assert reason == "pass:reply_chain"
+        assert _direct_trigger(msg) == "reply"
 
     def test_stays_quiet_for_unrelated_chatter(self, triggers) -> None:
         result, reason = triggers(_message(text="lunch anyone"))

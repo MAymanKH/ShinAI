@@ -450,9 +450,9 @@ async def _record_outgoing_context(
 ) -> None:
     try:
         bot_user = await platform.get_bot_user()
-        reply_to_user = None
+        reply_to_user_id = None
         if reply_to_id and msg.from_user and str(reply_to_id) == str(msg.id):
-            reply_to_user = msg.from_user.first_name
+            reply_to_user_id = msg.from_user.id
         add_bot_message_to_context(
             platform=platform.platform_name,
             chat_id=msg.chat.id,
@@ -460,7 +460,7 @@ async def _record_outgoing_context(
             text=text_content,
             bot_user=bot_user,
             reply_to_id=reply_to_id,
-            reply_to_user=reply_to_user,
+            reply_to_user_id=reply_to_user_id,
             media_type=media_type,
             coordination_scope=platform.coordination_scope,
         )
@@ -497,14 +497,7 @@ async def save_interaction_memory(
         if memory_saver is None:
             from shin_ai.utils.memory import save_memory as memory_saver
 
-        short_context = ""
-        if reply_text:
-            if "reply to a conversation chain" in reply_text:
-                short_context = (
-                    reply_text.split(":\n", 1)[-1].replace("\n- ", " > ").replace("\n", " ").strip()
-                )
-            else:
-                short_context = reply_text.strip()
+        short_context = reply_text.strip()
 
         mem_parts = list(messages)  # text messages first
         deliveries = {"text"} if any(messages) else set()
@@ -534,6 +527,7 @@ async def save_interaction_memory(
             platform=platform,
             user_id=msg.from_user.id,
             username=msg.from_user.username,
+            display_name=msg.from_user.full_name,
             prompt=original_prompt,
             response=final_memory,
             context=short_context,

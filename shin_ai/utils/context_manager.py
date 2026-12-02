@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
@@ -78,6 +79,7 @@ class ContextBuffer:
 
 
 _context_buffer: ContextBuffer | None = None
+RECENT_CONTEXT_MAX_CHARS = 6_000
 
 
 def _get_buffer() -> ContextBuffer:
@@ -104,6 +106,22 @@ def _get_chat_key(platform: str, chat_id: int | str, coordination_scope: str | N
     return chat_scope_key(coordination_scope or platform, platform, chat_id)
 
 
+def mentioned_users(msg: UnifiedMessage) -> list[str]:
+    return list(
+        dict.fromkeys(
+            str(entity.user.id)
+            for entity in msg.entities + msg.caption_entities
+            if entity.type in {"MENTION", "TEXT_MENTION"} and entity.user is not None
+        )
+    )
+
+
+def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
+    if msg.reply_to_message_id is not None:
+        return msg.reply_to_message_id
+    return msg.reply_to_message.id if msg.reply_to_message else None
+
+
 def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | None = None) -> None:
     if not msg.chat or not msg.from_user:
         return
@@ -112,29 +130,23 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
     if msg.from_user.username:
         user_name += f" (@{msg.from_user.username})"
 
-    replied_to_id = msg.reply_to_message.id if msg.reply_to_message else None
-    replied_to_user = (
-        msg.reply_to_message.from_user.first_name
-        if msg.reply_to_message and msg.reply_to_message.from_user
-        else None
+    sticker = f"sticker {msg.sticker.emoji or ''}".strip() if msg.sticker else None
+    media_types = tuple(
+        label
+        for label, present in (
+            ("photo", msg.photo),
+            (sticker, msg.sticker),
+            ("video", msg.video),
+            ("animation", msg.animation),
+            ("voice", msg.voice),
+            ("audio", msg.audio),
+            ("document", msg.document),
+        )
+        if present
     )
-
-    media_type = None
-    if msg.photo:
-        media_type, text_content = "photo", msg.caption or "[Photo]"
-    elif msg.sticker:
-        emoji = msg.sticker.emoji or ""
-        media_type, text_content = f"sticker {emoji}".strip(), f"[Sticker {emoji}]"
-    elif msg.video:
-        media_type, text_content = "video", msg.caption or "[Video]"
-    elif msg.animation:
-        media_type, text_content = "animation", msg.caption or "[GIF/Animation]"
-    elif msg.voice:
-        media_type, text_content = "voice", "[Voice Message]"
-    elif msg.audio:
-        media_type, text_content = "audio", "[Audio]"
-    else:
-        text_content = msg.text or msg.caption or "[Other Media]"
+    parent = msg.reply_to_message
+    parent_id = reply_parent_id(msg)
+    parent_author = parent.from_user if parent else None
 
     _get_buffer().append(
         _get_chat_key(msg.platform, msg.chat.id, coordination_scope),
@@ -143,10 +155,11 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
             "msg_id": msg.id,
             "user_id": msg.from_user.id,
             "user_name": user_name,
-            "text": text_content,
-            "media_type": media_type,
-            "reply_to_id": replied_to_id,
-            "reply_to_user": replied_to_user,
+            "text": msg.text or msg.caption or "",
+            "media_types": media_types,
+            "reply_to_id": parent_id,
+            "reply_to_user_id": parent_author.id if parent_author else None,
+            "mentioned_users": mentioned_users(msg),
             "timestamp": msg.date or time.time(),
         },
     )
@@ -160,7 +173,7 @@ def add_bot_message_to_context(
     text: str | None,
     bot_user: UnifiedUser,
     reply_to_id: int | str | None = None,
-    reply_to_user: str | None = None,
+    reply_to_user_id: int | str | None = None,
     media_type: str | None = None,
     timestamp: float | None = None,
     coordination_scope: str | None = None,
@@ -171,15 +184,6 @@ def add_bot_message_to_context(
     user_name = bot_user.first_name or "Bot"
     if bot_user.username:
         user_name += f" (@{bot_user.username})"
-    if media_type and not text:
-        text_content = (
-            "[Sticker]"
-            if media_type.startswith("sticker")
-            else ("[Photo]" if media_type == "photo" else "[Media]")
-        )
-    else:
-        text_content = text or ""
-
     _get_buffer().append(
         _get_chat_key(platform, chat_id, coordination_scope),
         {
@@ -187,36 +191,56 @@ def add_bot_message_to_context(
             "msg_id": msg_id,
             "user_id": bot_user.id,
             "user_name": user_name,
-            "text": text_content,
-            "media_type": media_type,
+            "text": text or "",
+            "media_types": (media_type,) if media_type else (),
+            "is_bot": True,
             "reply_to_id": reply_to_id,
-            "reply_to_user": reply_to_user,
+            "reply_to_user_id": reply_to_user_id,
             "timestamp": timestamp or time.time(),
         },
     )
 
 
-def get_recent_context_string(
+def get_recent_context(
     platform: str,
     chat_id: int | str,
     current_msg_id: int | str | None = None,
     *,
     coordination_scope: str | None = None,
-) -> str:
+) -> tuple[str, set[str]]:
     messages = _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))
     lines = []
-    for message in messages:
-        if current_msg_id is not None and str(message["msg_id"]) == str(current_msg_id):
+    seen = {str(current_msg_id)} if current_msg_id is not None else set()
+    included_ids = set()
+    remaining = RECENT_CONTEXT_MAX_CHARS
+    for message in reversed(messages):
+        message_id = str(message["msg_id"])
+        if message_id in seen:
             continue
+        seen.add(message_id)
         try:
-            time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+            time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
         except (OSError, OverflowError, TypeError, ValueError):
-            time_string = "Unknown Time"
-        user_label = message["user_name"]
-        if message["reply_to_user"]:
-            user_label += f" (replying to {message['reply_to_user']})"
-        lines.append(f"[{time_string}] [{user_label}] (id:{message['msg_id']}): {message['text']}")
-    return "\n".join(lines)
+            time_string = "?"
+        name = "you" if message.get("is_bot") else " ".join(message["user_name"].split())[:80]
+        fields = [time_string, f"(id:{message_id})", f"{name} [u:{message['user_id']}]"]
+        if message["reply_to_id"] is not None:
+            fields.append(f"reply:{message['reply_to_id']}")
+        if message.get("reply_to_user_id") is not None:
+            fields.append(f"to:u:{message['reply_to_user_id']}")
+        if mentions := message.get("mentioned_users"):
+            fields.append(f"mentions:{','.join(mentions[:8])}")
+        if media := message["media_types"]:
+            fields.append(f"[{', '.join(media)}]")
+        text = message["text"]
+        excerpt = text[:700] + ("…" if len(text) > 700 else "")
+        line = " ".join(fields) + (f" {json.dumps(excerpt, ensure_ascii=False)}" if text else "")
+        if len(line) + 1 > remaining:
+            break
+        lines.append(line)
+        included_ids.add(message_id)
+        remaining -= len(line) + 1
+    return "\n".join(reversed(lines)), included_ids
 
 
 def _recent_media(
@@ -229,12 +253,13 @@ def _recent_media(
 ) -> list[dict]:
     result = []
     for message in reversed(_get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope))):
-        if allowed(message.get("media_type")):
+        media_type = next((label for label in message["media_types"] if allowed(label)), None)
+        if media_type:
             result.append(
                 {
                     "msg_id": message["msg_id"],
                     "user_name": message["user_name"],
-                    "media_type": message["media_type"],
+                    "media_type": media_type,
                     "timestamp": message["timestamp"],
                 }
             )

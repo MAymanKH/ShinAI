@@ -95,6 +95,37 @@ def test_image_tool_does_not_expose_tools_on_vision_request(monkeypatch):
     assert gemini._build_gemini_config("system", "model", allow_tools=False).tools is None
 
 
+def test_preflight_has_no_tools_and_reports_zero_cached_tokens(caplog):
+    from shin_ai.providers import gemini, tool_loop
+
+    completion = AsyncMock(
+        return_value=SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="NO", tool_calls=[object()]))],
+            usage=SimpleNamespace(
+                prompt_tokens=400, completion_tokens=1, prompt_tokens_details=SimpleNamespace(cached_tokens=0)
+            ),
+        )
+    )
+    with caplog.at_level("INFO"):
+        result = asyncio.run(
+            tool_loop.run_tool_calling_chat(
+                provider_name="test",
+                create_completion=completion,
+                system_prompt="classifier",
+                prompt="message",
+                model="model",
+                preflight=True,
+            )
+        )
+    assert result == ("NO", [])
+    completion.assert_awaited_once()
+    assert "tools" not in completion.await_args.kwargs
+    assert "stage=preflight turn=1 input=400 cached=0 output=1" in caplog.text
+    config = gemini._build_gemini_config("classifier", "gemini-3-flash", allow_tools=False, preflight=True)
+    assert config.tools is None
+    assert config.thinking_config.thinking_level.value == "LOW"
+
+
 @pytest.mark.parametrize("schema", TOOLS)
 def test_schemas_are_well_formed(schema) -> None:
     assert schema["type"] == "function"

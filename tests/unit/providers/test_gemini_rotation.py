@@ -43,7 +43,7 @@ def stub_gemini(monkeypatch):
         monkeypatch.setattr(gemini_module, "_get_genai_client", lambda api_key: api_key)
         monkeypatch.setattr(gemini_module, "_build_gemini_config", lambda *args, **kwargs: None)
 
-        async def loop(genai_client, model, _contents, _config, _tool_context, *, allow_tools):
+        async def loop(genai_client, model, _contents, _config, _tool_context, **_options):
             attempts.append((model, genai_client))
             return await generation_loop(model)
 

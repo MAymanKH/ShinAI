@@ -1,6 +1,33 @@
 from datetime import datetime
 
+from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.logger_config import logger
+
+
+def normalize_memory_name(value: str) -> str:
+    return " ".join(value.strip().lstrip("@").casefold().split())
+
+
+def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
+    return {
+        "$and": [
+            {"platform": platform},
+            {"chat_id": {"$in": sorted({str(chat_id), normalize_chat_id(platform, chat_id)})}},
+        ]
+    }
+
+
+def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
+    raw = {value.strip().lstrip("@") for value in values if value.strip().lstrip("@").strip()}
+    if not raw:
+        return None
+    normalized = {normalize_memory_name(value) for value in raw}
+    choices = [
+        {field: {"$in": sorted(raw | normalized)}},
+        {f"{field}_normalized": {"$in": sorted(normalized)}},
+        *({alias: {"$in": sorted(normalized)}} for alias in aliases),
+    ]
+    return {"$or": choices}
 
 
 def parse_iso_to_epoch(iso_str: str) -> int | None:
@@ -32,20 +59,12 @@ def build_memory_where_filter(
     where_clauses: list[dict] = []
 
     if usernames:
-        cleaned = [u.strip().lstrip("@").lower() for u in usernames if u.strip()]
-        if cleaned:
-            if len(cleaned) == 1:
-                where_clauses.append({"username": {"$eq": cleaned[0]}})
-            else:
-                where_clauses.append({"$or": [{"username": {"$eq": u}} for u in cleaned]})
+        if names := memory_name_filter("username", usernames, aliases=("display_name_normalized",)):
+            where_clauses.append(names)
 
     if chat_titles:
-        cleaned = [t.strip() for t in chat_titles if t.strip()]
-        if cleaned:
-            if len(cleaned) == 1:
-                where_clauses.append({"chat_title": {"$eq": cleaned[0]}})
-            else:
-                where_clauses.append({"$or": [{"chat_title": {"$eq": t}} for t in cleaned]})
+        if titles := memory_name_filter("chat_title", chat_titles):
+            where_clauses.append(titles)
 
     if platform:
         where_clauses.append({"platform": {"$eq": platform.strip().lower()}})

@@ -17,8 +17,9 @@ from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.services.media import extract_prompt
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import chat_scope_key
+from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id
 from shin_ai.utils.logger_config import logger
 
 if TYPE_CHECKING:
@@ -287,13 +288,17 @@ async def check_reply_chain(
     return False
 
 
-async def get_reply_chain(msg: UnifiedMessage, platform: PlatformAdapter = None):
+async def get_reply_chain(
+    msg: UnifiedMessage, platform: PlatformAdapter | None = None, *, included_ids: set[str]
+) -> list[str]:
     # This walks the reply chain. If platform is provided, it tries to fetch
     # missing messages from the API to get deeper context.
     chain = []
     current_msg = msg
     depth = 0
-    max_depth = 10
+    max_depth = 4
+    visited = {str(msg.id)}
+    chat_id = normalize_chat_id(msg.platform, msg.chat.id)
 
     while depth < max_depth:
         # Move up the chain
@@ -313,15 +318,22 @@ async def get_reply_chain(msg: UnifiedMessage, platform: PlatformAdapter = None)
                 break
 
         # If we still don't have the parent message, we can't go deeper
-        if not parent:
+        if (
+            not parent
+            or parent.platform != msg.platform
+            or normalize_chat_id(msg.platform, parent.chat.id) != chat_id
+        ):
             break
 
-        sender_name = "Unknown"
-        if parent.from_user:
-            sender_name = f"{parent.from_user.username or 'NoUser'}/{parent.from_user.first_name}"
-
-        text = parent.text or parent.caption or "[Media]"
-        chain.append(f"Message from {sender_name}: {text}")
+        parent_key = str(parent.id)
+        if parent_key in visited:
+            break
+        visited.add(parent_key)
+        if depth == 0 or parent_key not in included_ids:
+            sender = parent.from_user
+            speaker = f"{sender.first_name} [u:{sender.id}]" if sender else "Unknown"
+            content = extract_prompt(parent).strip() or "[Media]"
+            chain.append(f"(id:{parent.id}) {speaker}: {content[:700]}")
 
         current_msg = parent
         depth += 1

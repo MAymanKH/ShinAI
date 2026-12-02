@@ -28,6 +28,7 @@ async def call_ai_provider(
     max_retries: int | None = None,
     attempt_timeout_seconds: float | None = None,
     global_timeout_seconds: float | None = None,
+    preflight: bool = False,
     clock: Callable[[], float] = time.monotonic,
 ) -> tuple[str | None, list[dict]]:
     """Try configured providers under one total deadline."""
@@ -77,6 +78,7 @@ async def call_ai_provider(
                     retry_prompt,
                     platform,
                     attempt_timeout_seconds=attempt_timeout_seconds,
+                    **({"preflight": True} if preflight else {}),
                 )
                 if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
                     raise RuntimeError("AI provider returned empty response")
@@ -134,6 +136,7 @@ async def execute_provider_once(
     platform: PlatformAdapter | None = None,
     *,
     attempt_timeout_seconds: float | None = None,
+    preflight: bool = False,
 ) -> tuple[str, list[dict]]:
     if not provider.is_available_for(msg.platform, msg.chat.id):
         raise ValueError(f"Provider '{provider.name}' is not assigned to this chat.")
@@ -149,6 +152,7 @@ async def execute_provider_once(
             attempt_timeout_seconds=attempt_timeout_seconds,
             provider=provider,
             msg=msg,
+            **({"allow_tools": False, "preflight": True} if preflight else {}),
         )
     if provider.type == "openai":
         from shin_ai.providers.openai_compatible import openai_provider
@@ -159,6 +163,7 @@ async def execute_provider_once(
             prompt,
             tool_context=tool_context,
             attempt_timeout_seconds=attempt_timeout_seconds,
+            **({"preflight": True} if preflight else {}),
         )
 
     logger.error("Unknown provider type '%s' for provider '%s'", provider.type, provider.name)

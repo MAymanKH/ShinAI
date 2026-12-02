@@ -213,7 +213,7 @@ async def get_social_context(msg: UnifiedMessage, reply_chain_text: str = "") ->
 
     # Build the output string
     context_lines = ["SOCIAL CONTEXT (RELEVANT MEMBERS PRESENT):"]
-    for key in active_keys:
+    for key in sorted(active_keys):
         if key not in MEMBERS:
             continue
         member = MEMBERS[key]
@@ -234,10 +234,8 @@ async def get_social_context(msg: UnifiedMessage, reply_chain_text: str = "") ->
     if sender_key and sender_key in MEMBERS:
         s_mem = MEMBERS[sender_key]
         context_lines.append(
-            f"THE USER TALKING TO YOU ({msg.from_user.first_name} / @{msg.from_user.username or 'NoUser'}) IS: {s_mem['preferred_name']}."
+            f"The triggering sender ({msg.from_user.first_name} / @{msg.from_user.username or 'NoUser'}) is {s_mem['preferred_name']}."
         )
-    else:
-        context_lines.append(f"THE USER TALKING TO YOU ({msg.from_user.first_name}) is Unknown (Guest).")
 
     if target_key and target_key in MEMBERS:
         t_mem = MEMBERS[target_key]

@@ -417,7 +417,7 @@ The bot features native moderation capabilities mapped across platforms:
 
 ### Memory & Retrieval System
 
-ShinAI saves every interaction and moderation action to a local vector database:
+ShinAI saves delivered replies and completed actions to a vector database.
 
 ```text
 [2026-01-30 14:30:00 UTC] [Platform: Discord] [Chat: General]
@@ -426,9 +426,10 @@ Bot replied: steins gate obviously, are you even asking?
 ```
 
 - **Vector Embeddings & ChromaDB**: Message and style text are converted into dense vector representations using `sentence-transformers` (defaulting to the multilingual `intfloat/multilingual-e5-large` model) and indexed inside a local ChromaDB instance.
-- **Cross-Platform Recall**: Retrieve memories across platforms (e.g., asking on Telegram *"What did you say on Discord yesterday?"*).
-- **Semantic Time Filtering**: The retrieval pipeline for the long-term memory retrieval (not the lookup tool call) parses relative time phrases (e.g., "yesterday", "three weeks ago") across dialects to isolate searches to exact chronological windows.
-- **Memory Lookup Tool**: A dedicated tool exposed directly to the AI for advanced retrieval. It accepts filters like `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, and `time_end`. Results are re-ranked semantically and filtered using a Maximal Marginal Relevance (MMR) selection pass to ensure diversity.
+- **People and groups**. Automatic recall matches usernames, display names, and group titles against previous exchanges. In another chat on the same platform, asking about a named group can recall the requester's own exchanges there.
+- **Topic and time**. Automatic semantic recall searches the current chat and uses relative time phrases such as "yesterday" to narrow the search.
+- **Lookup tool**. The model can search past exchanges by name, topic, chat title, platform, and time range. The tool defaults to the current chat and four results. The model can request nearby exchanges when it needs more context. Explicit title and platform filters support cross-platform recall.
+- **Older records**. Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 
 ### Context Awareness & RAG Engine
 
@@ -436,8 +437,8 @@ The bot maintains a rich, multi-layered context window to understand the chat st
 
 | Context Type | Window / Scope | Purpose |
 |--------------|----------------|---------|
-| **Recent Context** | Last chat messages | Standard chat history to maintain immediate flow. |
-| **Reply Chain** | Up to 10 levels deep | Deeply follows nested threaded discussions. |
+| **Recent Context** | Up to 6,000 characters in the prompt | Shows recent speakers, reply links, mentions, text, and attachment types. |
+| **Reply Chain** | Up to four ancestors | Shows the immediate parent and earlier ancestors absent from the recent context. |
 | **User Status** | Real-time | Detects usernames, mentions, roles, and platform permissions. |
 | **Long-term Memory** | Semantic database | Automatically retrieves past chat fragments related to the query. |
 | **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
@@ -466,8 +467,8 @@ The buffer holds messages observed by this bot process under
 
 Chat prompts contain captions and attachment labels. When an image matters, the
 model calls `ask_gemini_about_image`. The tool downloads photos or static
-stickers and sends them to a Gemini provider assigned to the chat or available
-to every chat. Gemini chat requests reuse their current key and model for
+stickers on Telegram, WhatsApp, and Discord. It sends them to a Gemini provider
+assigned to the chat or available to every chat. Gemini chat requests reuse their current key and model for
 vision. The main provider receives the tool's text answer.
 
 Pass a message ID to inspect a specific image or to transcribe audio on a

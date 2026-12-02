@@ -146,7 +146,13 @@ class DiscordPlatform(PlatformAdapter):
 
     async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
         attachment = media.native_obj
-        if not isinstance(attachment, discord.Attachment) or attachment.size > max_bytes:
+        if isinstance(attachment, discord.Attachment):
+            if attachment.size > max_bytes:
+                return b""
+        elif (
+            not isinstance(attachment, discord.StickerItem)
+            or attachment.format != discord.StickerFormatType.png
+        ):
             return b""
         timeout = get_settings().runtime.media_download_timeout_seconds
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -350,12 +356,20 @@ class DiscordPlatform(PlatformAdapter):
                         native_obj=att,
                     )
 
-        # Emulate entities for mentions
+        if msg.stickers:
+            sticker = msg.stickers[0]
+            unified_msg.sticker = UnifiedMedia(
+                type="STICKER",
+                id=str(sticker.id),
+                is_animated=sticker.format != discord.StickerFormatType.png,
+                mime_type="image/png" if sticker.format == discord.StickerFormatType.png else None,
+                native_obj=sticker,
+            )
+
+        # Native reply pings can appear in mentions without an explicit text mention.
         entities = []
         for user in msg.mentions:
-            # Just roughly creating mentions
-            mention_str = f"<@{user.id}>"
-            if mention_str in msg.content:
+            for mention_str in (f"<@{user.id}>", f"<@!{user.id}>"):
                 offset = msg.content.find(mention_str)
                 if offset != -1:
                     ent = UnifiedMessageEntity(
@@ -363,10 +377,14 @@ class DiscordPlatform(PlatformAdapter):
                         offset=offset,
                         length=len(mention_str),
                         user=UnifiedUser(
-                            id=user.id, username=user.name, first_name=user.display_name, is_self=False
+                            id=user.id,
+                            username=user.name,
+                            first_name=user.display_name,
+                            is_self=bool(self.client.user and user.id == self.client.user.id),
                         ),
                     )
                     entities.append(ent)
+                    break
 
         unified_msg.entities = entities
 

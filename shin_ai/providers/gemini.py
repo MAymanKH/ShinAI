@@ -30,6 +30,7 @@ from shin_ai.providers.gemini_keys import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
+from shin_ai.providers.usage import log_generation_usage
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
@@ -113,6 +114,7 @@ async def gemini_api(
     msg: UnifiedMessage | None = None,
     scheduler: GeminiScheduler | None = None,
     allow_tools: bool = True,
+    preflight: bool = False,
     attempt_timeout_seconds: float | None = None,
     rotation_budget_seconds: float | None = None,
 ) -> tuple[str, list[dict]]:
@@ -191,8 +193,10 @@ async def gemini_api(
                     tool_context,
                     allow_tools=allow_tools,
                     image_analysis=bool(media_list),
+                    preflight=preflight,
                 )
                 attempt_started = time.monotonic()
+                stage = "preflight" if preflight else ("image" if media_list else "chat")
                 try:
                     response, pending_actions = await asyncio.wait_for(
                         _run_gemini_generation_loop(
@@ -202,6 +206,8 @@ async def gemini_api(
                             config,
                             tool_context,
                             allow_tools=allow_tools,
+                            stage=stage,
+                            provider_name=provider.name if provider else "gemini",
                         ),
                         timeout=attempt_timeout,
                     )
@@ -211,22 +217,6 @@ async def gemini_api(
                 response_text = _extract_gemini_text(response)
                 if not response_text and not pending_actions:
                     raise RuntimeError("Gemini response contained neither text nor pending actions")
-
-                # Log cache hit stats — only when there is an actual cache hit
-                usage = getattr(response, "usage_metadata", None)
-                if usage:
-                    cached = getattr(usage, "cached_content_token_count", 0) or 0
-                    total_in = getattr(usage, "prompt_token_count", 0) or 0
-                    if cached > 0 and total_in:
-                        pct = cached / total_in * 100
-                        logger.debug(
-                            "Gemini cache hit: %d/%d input tokens cached (%.0f%%) — model=%s",
-                            cached,
-                            total_in,
-                            pct,
-                            model,
-                            extra={"event_name": "provider.cache"},
-                        )
 
                 await reservation.succeeded()
                 logger.debug(
@@ -310,6 +300,7 @@ def _build_gemini_config(
     *,
     allow_tools: bool = True,
     image_analysis: bool = False,
+    preflight: bool = False,
 ):
     gemini_tools = (
         [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
@@ -317,7 +308,7 @@ def _build_gemini_config(
         else None
     )
     thinking_config = (
-        genai.types.ThinkingConfig(thinking_level="high")
+        genai.types.ThinkingConfig(thinking_level="low" if preflight else "high")
         if "gemini-3" in model and not image_analysis
         else None
     )
@@ -381,6 +372,8 @@ async def _run_gemini_generation_loop(
     tool_context: ChatToolContext | None = None,
     *,
     allow_tools: bool = True,
+    stage: str = "chat",
+    provider_name: str = "gemini",
 ) -> tuple[object, list[dict]]:
     max_turns = 3
     current_turn = 0
@@ -399,6 +392,7 @@ async def _run_gemini_generation_loop(
                 image_analysis=True,
             ),
         )
+        _log_gemini_usage(result, provider_name, model, "image", 1)
         return _extract_gemini_text(result)
 
     while current_turn < max_turns:
@@ -407,6 +401,7 @@ async def _run_gemini_generation_loop(
             contents=contents,
             config=config,
         )
+        _log_gemini_usage(response, provider_name, model, stage, current_turn + 1)
 
         if not allow_tools or not response.function_calls:
             break
@@ -428,6 +423,22 @@ async def _run_gemini_generation_loop(
         current_turn += 1
 
     return response, pending_actions
+
+
+def _log_gemini_usage(response, provider: str, model: str, stage: str, turn: int) -> None:
+    usage = getattr(response, "usage_metadata", None)
+    if usage is not None:
+        output = getattr(usage, "candidates_token_count", None)
+        thoughts = getattr(usage, "thoughts_token_count", None)
+        log_generation_usage(
+            provider,
+            model,
+            stage,
+            turn,
+            getattr(usage, "prompt_token_count", None),
+            getattr(usage, "cached_content_token_count", None) or 0,
+            (output or 0) + (thoughts or 0) if output is not None or thoughts is not None else None,
+        )
 
 
 async def _dispatch_gemini_tool(

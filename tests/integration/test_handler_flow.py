@@ -205,7 +205,8 @@ def test_provider_failure_still_stops_typing(monkeypatch) -> None:
 
 
 @pytest.mark.integration
-def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch):
+@pytest.mark.parametrize("media", ["photo", "sticker"])
+def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch, media):
     from shin_ai.platforms.models import UnifiedMedia
 
     class Platform(_Platform):
@@ -214,8 +215,9 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch)
 
     msg = _message()
     msg.text = None
-    msg.photo = UnifiedMedia(type="PHOTO", id="photo")
-    msg.voice = UnifiedMedia(type="VOICE", id="voice")
+    setattr(msg, media, UnifiedMedia(type=media.upper(), id=media))
+    msg.reply_to_message_id = 8
+    msg.replies_to_bot = True
     platform = Platform()
     provider = AsyncMock(return_value=("[SKIP]", []))
     for fn in ("check_rate_limit_shared", "check_group_rate_limit_shared", "_passes_speculative_preflight"):
@@ -236,6 +238,8 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch)
     trace = handler.RequestTrace("rid", platform.platform_name, str(msg.chat.id), str(msg.id))
     asyncio.run(handler._process_admitted_interaction(handler._AdmittedInteraction(platform, msg, trace)))
 
-    assert "[User sent a photo]" in provider.await_args.kwargs["prompt"]
+    prompt = provider.await_args.kwargs["prompt"]
+    assert f"[User sent a {media}]" in prompt
+    assert "Trigger replies to (id:8)" in prompt
     platform.download_media.assert_not_awaited()
     platform.get_message.assert_not_awaited()

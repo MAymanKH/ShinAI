@@ -15,119 +15,13 @@ from shin_ai.utils.memory import _get_memory_collection
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
+    memory_chat_filter,
     sort_memory_results_by_timestamp,
 )
 from shin_ai.utils.similarity import (
     select_mmr_indices_async,
     within_distance,
 )
-
-
-async def _fetch_surrounding_interactions(
-    platform: str | None,
-    chat_id: str | None,
-    chat_title: str | None,
-    user_id: str | None,
-    target_timestamp: int,
-    window_seconds: int = 86400,
-    num_surrounding: int = 3,
-) -> list[dict]:
-    """
-    Fetch a few interactions that happened around target_timestamp in the same chat/platform context.
-    """
-    clauses = []
-
-    # 1. Platform is required
-    if platform and platform != "Unknown":
-        clauses.append({"platform": {"$eq": platform}})
-
-    # 2. Chat scoping (try chat_id, then chat_title, then user_id for DMs)
-    if chat_id and chat_id != "Unknown":
-        clauses.append({"chat_id": {"$eq": chat_id}})
-    elif chat_title and chat_title != "Unknown":
-        clauses.append({"chat_title": {"$eq": chat_title}})
-    elif user_id and user_id != "Unknown":
-        clauses.append({"user_id": {"$eq": user_id}})
-
-    # 3. Time window constraints
-    if target_timestamp:
-        clauses.append({"timestamp": {"$gte": target_timestamp - window_seconds}})
-        clauses.append({"timestamp": {"$lte": target_timestamp + window_seconds}})
-
-    if not clauses:
-        return []
-
-    where_filter = clauses[0] if len(clauses) == 1 else {"$and": clauses}
-
-    try:
-        # ChromaDB .get() is synchronous, run in thread to avoid blocking event loop
-        results = await asyncio.to_thread(
-            _get_memory_collection().get,
-            where=where_filter,
-            limit=150,
-            include=["documents", "metadatas"],
-        )
-
-        docs = results.get("documents") or []
-        metas = results.get("metadatas") or []
-
-        candidates = []
-        for doc, meta in zip(docs, metas, strict=False):
-            if not meta:
-                continue
-            candidates.append(
-                {
-                    "timestamp": meta.get("timestamp", 0),
-                    "date_string": meta.get("date_string", "Unknown"),
-                    "username": meta.get("username", "Unknown"),
-                    "text": doc,
-                }
-            )
-
-        if not candidates:
-            return []
-
-        # Sort by timestamp ascending
-        candidates.sort(key=lambda x: x["timestamp"])
-
-        # Find index closest to the target_timestamp
-        closest_idx = 0
-        min_diff = float("inf")
-        for i, cand in enumerate(candidates):
-            diff = abs(cand["timestamp"] - target_timestamp)
-            if diff < min_diff:
-                min_diff = diff
-                closest_idx = i
-
-        # Get surrounding items
-        start_idx = max(0, closest_idx - num_surrounding)
-        end_idx = min(len(candidates), closest_idx + num_surrounding + 1)
-
-        surrounding = []
-        for i in range(start_idx, end_idx):
-            cand = candidates[i]
-            surrounding.append(
-                {
-                    "timestamp": cand["date_string"],
-                    "username": cand["username"],
-                    "text": cand["text"],
-                    "is_result_interaction": (i == closest_idx),
-                }
-            )
-        return surrounding
-    except Exception as e:
-        logger.error("Failed to fetch surrounding interactions: %s", e, exc_info=True)
-        return []
-
-
-def _build_batch_key(r: dict) -> tuple:
-    """Build a grouping key for batching surrounding-context queries."""
-    return (
-        r.get("platform") or "",
-        r.get("chat_id") or r.get("chat_title") or "",
-        # Round timestamp to the nearest hour to group nearby results
-        (r.get("timestamp_epoch") or 0) // 3600,
-    )
 
 
 async def _batch_fetch_surrounding(
@@ -262,7 +156,10 @@ async def memory_lookup_tool(
     platform: str | None = None,
     time_start: str | None = None,
     time_end: str | None = None,
-    limit: int = 30,
+    limit: int = 4,
+    include_surrounding: bool = False,
+    *,
+    chat_scope: tuple[str, int | str] | None = None,
 ) -> str:
     """
     Search the bot's long-term memory with optional filters.
@@ -276,7 +173,7 @@ async def memory_lookup_tool(
     )
 
     # Validation
-    if not any([keywords, usernames, chat_titles, platform, time_start]):
+    if not any((keywords, usernames, chat_titles, platform, time_start, time_end, chat_scope)):
         return json.dumps(
             {
                 "error": "At least one filter parameter must be provided (keywords, usernames, chat_titles, platform, or time_start)."
@@ -285,7 +182,7 @@ async def memory_lookup_tool(
         )
 
     # Clamp limit
-    limit = max(1, min(limit, 200))
+    limit = max(1, min(limit, 8))
 
     try:
         where_filter = build_memory_where_filter(
@@ -295,11 +192,15 @@ async def memory_lookup_tool(
             time_start=time_start,
             time_end=time_end,
         )
+        if chat_scope:
+            scope = memory_chat_filter(*chat_scope)
+            where_filter = {"$and": [scope, where_filter]} if where_filter else scope
 
         # Two paths depending on whether keywords are provided
         if keywords:
-            # Path A: metadata filter first via get(), then semantic rank
-            results = await _lookup_with_keywords(keywords, where_filter, limit)
+            results = await _lookup_with_keywords(
+                keywords, where_filter, limit, fallback_metadata=bool(usernames or chat_titles)
+            )
         else:
             # Path B: metadata-only lookup
             results = await _lookup_metadata_only(where_filter, limit)
@@ -316,12 +217,20 @@ async def memory_lookup_tool(
                 ensure_ascii=False,
             )
 
-        # Batch-fetch surrounding interactions by chat grouping
-        await _batch_fetch_surrounding(results, num_surrounding=3)
+        if include_surrounding:
+            await _batch_fetch_surrounding(results[:2], num_surrounding=1)
+        seen_text = {r["text"] for r in results}
         for r in results:
-            r.setdefault("surrounding_interactions", [])
-            if "timestamp_epoch" in r:
-                del r["timestamp_epoch"]
+            r["text"] = r["text"][:700]
+            r.pop("timestamp_epoch", None)
+            if "surrounding_interactions" in r:
+                neighbors = []
+                for neighbor in r["surrounding_interactions"]:
+                    if neighbor["text"] not in seen_text:
+                        seen_text.add(neighbor["text"])
+                        neighbor["text"] = neighbor["text"][:500]
+                        neighbors.append(neighbor)
+                r["surrounding_interactions"] = neighbors
 
         return json.dumps(
             {
@@ -343,90 +252,36 @@ async def _lookup_with_keywords(
     keywords: str,
     where_filter: dict | None,
     limit: int,
+    *,
+    fallback_metadata: bool = False,
 ) -> list[dict]:
-    """
-    First fetch candidates via metadata filters using get(), then
-    re-rank those candidates semantically using the E5 embedder.
-    If no metadata filter is provided, fall back to a direct semantic query.
-    Results are sorted newest-to-oldest.
-    """
+    """Rank the best matches across the full filtered corpus."""
     import numpy as np
 
-    if where_filter is not None:
-        # Step 1: Get candidates matching metadata filters
-        pool_size = min(limit * 5, 500)
-        try:
-            candidates = await asyncio.to_thread(
-                _get_memory_collection().get,
-                where=where_filter,
-                limit=pool_size,
-                include=["documents", "embeddings", "metadatas"],
-            )
-        except Exception as e:
-            logger.error("ChromaDB get() failed: %s", e, exc_info=True)
-            return []
+    query_emb = await get_embedding_service().encode(f"query: {keywords}")
+    query_emb_list = query_emb.tolist()
+    results = await asyncio.to_thread(
+        _get_memory_collection().query,
+        query_embeddings=[query_emb_list],
+        where=where_filter,
+        n_results=limit * 3,
+        include=["documents", "distances", "embeddings", "metadatas"],
+    )
+    docs = results.get("documents", [[]])[0]
+    dists = results.get("distances", [[]])[0]
+    embs = results.get("embeddings", [[]])[0]
+    metadata = results.get("metadatas", [[]])[0]
+    filtered = [
+        (doc, emb, meta or {})
+        for doc, dist, emb, meta in zip(docs, dists, embs, metadata, strict=False)
+        if within_distance(dist, get_settings().retrieval.lookup_max_distance)
+    ]
+    if not filtered:
+        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
 
-        docs = candidates.get("documents") or []
-        embs = candidates.get("embeddings")
-        metas = candidates.get("metadatas") or [{}] * len(docs)
-        if embs is None or (hasattr(embs, "__len__") and len(embs) == 0):
-            embs = []
-
-        if not docs:
-            return []
-
-        # Step 2: Semantic re-rank with E5. Candidates came from a metadata
-        # filter rather than a vector query, so distances are computed here.
-        query_emb = await get_embedding_service().encode(f"query: {keywords}")
-        query_emb_list = query_emb.tolist()
-        embs_arr = np.asarray(embs, dtype=np.float64)
-        query_arr = np.asarray(query_emb_list, dtype=np.float64).reshape(-1)
-        distances = 1.0 - (embs_arr @ query_arr)
-
-        filtered: list[tuple[str, list, dict]] = []
-        for doc, emb, meta, distance in zip(docs, embs, metas, distances, strict=False):
-            if distance <= get_settings().retrieval.lookup_max_distance:
-                filtered.append((doc, emb, meta or {}))
-
-        if not filtered:
-            # Fall back: all metadata-matched docs, sorted by time
-            pairs = list(zip(docs[:limit], metas[:limit], strict=False))
-            return sort_memory_results_by_timestamp([(d, m or {}) for d, m in pairs])
-
-        f_docs, f_embs, f_metas = zip(*filtered, strict=False)
-        selected_indices = await select_mmr_indices_async(query_emb_list, np.array(f_embs), limit)
-        selected_pairs = [(f_docs[i], f_metas[i]) for i in selected_indices]
-        return sort_memory_results_by_timestamp(selected_pairs)
-
-    else:
-        # No metadata filter — pure semantic search
-        query_emb = await get_embedding_service().encode(f"query: {keywords}")
-        query_emb_list = query_emb.tolist()
-
-        results = await asyncio.to_thread(
-            _get_memory_collection().query,
-            query_embeddings=[query_emb_list],
-            n_results=min(limit * 3, 300),
-            include=["documents", "distances", "embeddings", "metadatas"],
-        )
-
-        docs = results.get("documents", [[]])[0]
-        dists = results.get("distances", [[]])[0]
-        embs = results.get("embeddings", [[]])[0]
-        metas_raw = results.get("metadatas", [[]])[0]
-
-        filtered: list[tuple[str, list, dict]] = []
-        for doc, dist, emb, meta in zip(docs, dists, embs, metas_raw, strict=False):
-            if within_distance(dist, get_settings().retrieval.lookup_max_distance):
-                filtered.append((doc, emb, meta or {}))
-
-        if not filtered:
-            return []
-
-        f_docs, f_embs, f_metas = zip(*filtered, strict=False)
-        selected_indices = await select_mmr_indices_async(query_emb_list, np.array(f_embs), limit)
-        selected_pairs = [(f_docs[i], f_metas[i]) for i in selected_indices]
-        return sort_memory_results_by_timestamp(selected_pairs)
+    f_docs, f_embs, f_metas = zip(*filtered, strict=False)
+    selected = await select_mmr_indices_async(query_emb_list, np.array(f_embs), limit)
+    return sort_memory_results_by_timestamp([(f_docs[i], f_metas[i]) for i in selected])
 
 
 async def _lookup_metadata_only(
@@ -483,7 +338,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                     "description": (
                         "Filter by usernames or WhatsApp phone numbers. "
                         "Examples: ['ahmed', 'john_doe'] or ['+201234567890']. "
-                        "Case-insensitive. Matches the username field of stored memories."
+                        "Matches stored usernames and display names. Older records may require the original case."
                     ),
                 },
                 "chat_titles": {
@@ -492,7 +347,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                     "description": (
                         "Filter by chat or group titles. "
                         "Examples: ['Dev Team', 'Family Group']. "
-                        "Must match the exact chat title as stored."
+                        "Older records may require the original case."
                     ),
                 },
                 "platform": {
@@ -516,7 +371,11 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of results to return. Defaults to 30. Max 200.",
+                    "description": "Maximum number of results to return. Defaults to 4. Max 8.",
+                },
+                "include_surrounding": {
+                    "type": "boolean",
+                    "description": "Include a few neighboring exchanges when needed to understand a match.",
                 },
             },
             "required": [],
