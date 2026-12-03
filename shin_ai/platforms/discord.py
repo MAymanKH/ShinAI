@@ -14,6 +14,13 @@ from shin_ai.platforms.models import (
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_IMAGE_FILENAME_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def _is_image_document(media: UnifiedMedia | None) -> bool:
+    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
+
 
 class DiscordPlatform(PlatformAdapter):
     def __init__(self, token: str):
@@ -178,6 +185,61 @@ class DiscordPlatform(PlatformAdapter):
             logger.error("Error getting Discord message: %s", e)
             return None
 
+    async def get_recent_messages_before(
+        self, message: UnifiedMessage, *, limit: int = 30
+    ) -> list[UnifiedMessage]:
+        try:
+            chat_id = int(message.chat.id)
+            before_id = int(message.id)
+        except (TypeError, ValueError):
+            return []
+        count = max(1, min(limit, 50))
+        try:
+            channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
+            if not channel or not hasattr(channel, "history"):
+                return []
+            raw_messages = [
+                native async for native in channel.history(limit=count, before=discord.Object(id=before_id))
+            ]
+        except Exception as error:
+            logger.warning("Discord recent history lookup failed (%s)", type(error).__name__)
+            return []
+
+        unified = [self.to_unified_message(native) for native in raw_messages if native is not None]
+        unified.sort(key=lambda target: int(target.id))
+        logger.info(
+            "Discord recent history lookup — requested=%d found=%d",
+            count,
+            len(unified),
+            extra={
+                "event_name": "discord.history_lookup",
+                "event_fields": {"requested": count, "found": len(unified)},
+            },
+        )
+        return unified
+
+    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
+        recent = await self.get_recent_messages_before(message, limit=30)
+        matches = [
+            target
+            for target in recent
+            if target.photo
+            or target.sticker
+            or target.voice
+            or target.audio
+            or _is_image_document(target.document)
+        ]
+        logger.info(
+            "Discord recent media lookup — checked=%d attachments=%d",
+            len(recent),
+            len(matches),
+            extra={
+                "event_name": "media.history_lookup",
+                "event_fields": {"checked": len(recent), "attachments": len(matches)},
+            },
+        )
+        return sorted(matches, key=lambda target: int(target.id), reverse=True)
+
     async def get_user_by_username(self, username: str) -> UnifiedUser | None:
         username = username.lstrip("@").lower()
         for guild in self.client.guilds:
@@ -315,20 +377,25 @@ class DiscordPlatform(PlatformAdapter):
             if msg.reference.resolved and isinstance(msg.reference.resolved, discord.Message):
                 unified_msg.reply_to_message = self.to_unified_message(msg.reference.resolved)
 
-        # Handle media by scanning attachments and keeping first hit per media slot.
+        # Handle media by scanning attachments and keeping all photos plus first hit per other slot.
         if msg.attachments:
             for att in msg.attachments:
                 content_type_str = str(att.content_type or "").lower()
                 filename_str = str(att.filename or "").lower()
 
-                if "image" in content_type_str and not unified_msg.photo:
-                    unified_msg.photo = UnifiedMedia(
+                is_image = "image" in content_type_str or filename_str.endswith(_IMAGE_FILENAME_EXTS)
+                if is_image:
+                    photo_media = UnifiedMedia(
                         type="PHOTO",
                         id=str(att.id),
                         native_obj=att,
                         mime_type=att.content_type,
                         size_bytes=getattr(att, "size", None),
                     )
+                    if not unified_msg.photo:
+                        unified_msg.photo = photo_media
+                    else:
+                        unified_msg.extra_photos.append(photo_media)
                     continue
 
                 if "video" in content_type_str and not unified_msg.video:
@@ -354,6 +421,7 @@ class DiscordPlatform(PlatformAdapter):
                         id=str(att.id),
                         mime_type=att.content_type,
                         native_obj=att,
+                        size_bytes=getattr(att, "size", None),
                     )
 
         if msg.stickers:

@@ -28,10 +28,17 @@ def register() -> DiscordPlatform | None:
         if message.author == discord_platform.client.user:
             return
 
-        unified_msg = discord_platform.to_unified_message(message)
+        try:
+            unified_msg = discord_platform.to_unified_message(message)
+        except Exception as e:
+            logger.error("Discord message conversion failed: %s", e, exc_info=True)
+            return
 
-        if should_record_context(unified_msg):
-            add_message_to_context(unified_msg, coordination_scope=discord_platform.coordination_scope)
+        try:
+            if should_record_context(unified_msg):
+                add_message_to_context(unified_msg, coordination_scope=discord_platform.coordination_scope)
+        except Exception as e:
+            logger.error("Discord context recorder failed: %s", e)
 
         try:
             should_respond = await should_respond_to_message(

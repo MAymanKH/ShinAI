@@ -65,6 +65,7 @@ class UnifiedMessage:
 
     # Media handles
     photo: UnifiedMedia | None = None
+    extra_photos: list[UnifiedMedia] = field(default_factory=list)
     sticker: UnifiedMedia | None = None
     video: UnifiedMedia | None = None
     animation: UnifiedMedia | None = None

@@ -20,6 +20,7 @@ def _load_neonize_symbols():
 
     try:
         from neonize import NewClient
+        from neonize.events import HistorySyncEv
         from neonize.proto import Neonize_pb2 as neonize_proto
         from neonize.proto.Neonize_pb2 import JID
         from neonize.proto.Neonize_pb2 import Message as MessageEvent
@@ -30,6 +31,7 @@ def _load_neonize_symbols():
 
         return (
             NewClient,
+            HistorySyncEv,
             neonize_proto,
             JID,
             MessageEvent,
@@ -48,6 +50,7 @@ def _load_neonize_symbols():
 
 (
     NewClient,
+    HistorySyncEv,
     neonize_proto,
     JID,
     MessageEvent,

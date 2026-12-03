@@ -151,6 +151,7 @@ def apply_media(
             id=media_id(media_msg_id, "document"),
             mime_type=mime,
             native_obj=native_payload,
+            size_bytes=message.documentMessage.fileLength or None,
         )
 
 

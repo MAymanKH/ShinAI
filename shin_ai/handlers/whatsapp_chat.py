@@ -20,6 +20,7 @@ def register():
 
     try:
         from shin_ai.platforms.whatsapp import MessageEventType, WhatsAppPlatform
+        from shin_ai.platforms.whatsapp_runtime import HistorySyncEv
 
         whatsapp_platform = WhatsAppPlatform("shin_ai_whatsapp")
     except Exception as e:
@@ -29,16 +30,28 @@ def register():
     async def _handle_whatsapp_message(event_msg: MessageEventType) -> None:
         unified_msg = await whatsapp_platform.ingest_event_message(event_msg)
 
-        if should_record_context(unified_msg):
-            add_message_to_context(unified_msg, coordination_scope=whatsapp_platform.coordination_scope)
+        try:
+            if should_record_context(unified_msg):
+                add_message_to_context(unified_msg, coordination_scope=whatsapp_platform.coordination_scope)
+        except Exception as e:
+            logger.error("WhatsApp context recorder failed: %s", e)
 
-        should_respond = await should_respond_to_message(
-            unified_msg,
-            coordination_scope=whatsapp_platform.coordination_scope,
-        )
+        try:
+            should_respond = await should_respond_to_message(
+                unified_msg,
+                coordination_scope=whatsapp_platform.coordination_scope,
+            )
+        except Exception as e:
+            logger.error("WhatsApp filter evaluation failed: %s", e, exc_info=True)
+            return
 
-        if should_respond:
+        if not should_respond:
+            return
+
+        try:
             await process_message(whatsapp_platform, unified_msg)
+        except Exception as e:
+            logger.error("WhatsApp process_message failed: %s", e, exc_info=True)
 
     @whatsapp_platform.client.event(MessageEventType)
     def on_whatsapp_message(_, event_msg: MessageEventType) -> None:
@@ -58,6 +71,13 @@ def register():
                 logger.error("Error processing WhatsApp message: %s", e, exc_info=True)
 
         future.add_done_callback(_log_failure)
+
+    @whatsapp_platform.client.event(HistorySyncEv)
+    def on_whatsapp_history_sync(_, event: Any) -> None:
+        try:
+            whatsapp_platform.ingest_history_sync(event)
+        except Exception as e:
+            logger.warning("WhatsApp history sync ingestion failed: %s", e)
 
     logger.info("WhatsApp handlers registered.")
     return whatsapp_platform

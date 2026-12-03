@@ -4,6 +4,7 @@ import asyncio
 from collections import OrderedDict
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
 from shin_ai.data.loader import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
@@ -17,6 +18,7 @@ from shin_ai.platforms.whatsapp_helpers import (
     collect_mentioned_identity_tokens,
     extract_local_user_id,
     find_cache_key,
+    is_same_chat_identity,
     jid_to_user_id,
     jid_to_username,
     normalize_jid_identity,
@@ -50,9 +52,15 @@ from shin_ai.platforms.whatsapp_runtime import (
 )
 from shin_ai.services.native_work import NativeWorkLimiter
 from shin_ai.settings import get_settings
+from shin_ai.utils.context_manager import seed_chat_history
 from shin_ai.utils.logger_config import logger
 
 WHATSAPP_STICKERS_DIR = DATA_DIR / "whatsapp_stickers"
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+def _is_image_document(media: UnifiedMedia | None) -> bool:
+    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
 
 
 class WhatsAppPlatform(PlatformAdapter):
@@ -318,6 +326,183 @@ class WhatsAppPlatform(PlatformAdapter):
         unified = await self.to_unified_message(event_msg)
         self._cache_message(unified, event_msg)
         return unified
+
+    def ingest_history_sync(self, event: Any, *, max_per_chat: int = 30) -> dict[str, int]:
+        """Warm in-memory participant mappings and recent chat buffers from WhatsApp HistorySyncEv."""
+        data = getattr(event, "Data", None)
+        if data is None:
+            return {"mappings": 0, "pushnames": 0, "chats": 0, "messages": 0}
+
+        directory = self._participants()
+        self._record_bot_identity()
+        mappings_count = 0
+        for mapping in getattr(data, "phoneNumberToLidMappings", ()) or ():
+            pn_jid = getattr(mapping, "pnJID", "") or None
+            lid_jid = getattr(mapping, "lidJID", "") or None
+            if pn_jid or lid_jid:
+                directory.record(pn_jid=pn_jid, lid_jid=lid_jid)
+                mappings_count += 1
+
+        pushnames_count = 0
+        for entry in getattr(data, "pushnames", ()) or ():
+            raw_id = getattr(entry, "ID", "") or ""
+            pushname = getattr(entry, "pushname", "") or ""
+            if raw_id and pushname:
+                directory.record(routing_jid=raw_id, display_name=pushname)
+                pushnames_count += 1
+
+        chats_seeded = 0
+        messages_seeded = 0
+        scope = self.coordination_scope
+        for conv in getattr(data, "conversations", ()) or ():
+            raw_chat_id = getattr(conv, "ID", "") or ""
+            chat_id = normalize_jid_identity(raw_chat_id) or raw_chat_id
+            if not chat_id or chat_id.lower() == "status@broadcast":
+                continue
+
+            is_group = chat_id.endswith("@g.us")
+            chat_type = "GROUP" if is_group else "PRIVATE"
+            chat_title = (getattr(conv, "name", "") or getattr(conv, "displayName", "") or "").strip() or None
+            if is_group and chat_title:
+                with self._cache_lock:
+                    self._group_title_cache[chat_id] = chat_title
+                    self._group_title_cache.move_to_end(chat_id)
+                self._trim_cache_if_needed()
+
+            chat = UnifiedChat(id=chat_id, title=chat_title, type=chat_type)
+            raw_items = list(getattr(conv, "messages", ()) or ())
+            if not raw_items:
+                continue
+
+            ordered: list[tuple[float, UnifiedMessage]] = []
+            for item in raw_items:
+                web_msg = getattr(item, "message", None)
+                if web_msg is None:
+                    continue
+                key = getattr(web_msg, "key", None)
+                msg_id = getattr(key, "ID", "") if key is not None else ""
+                wa_payload = getattr(web_msg, "message", None)
+                if not msg_id or wa_payload is None or not wa_payload.ListFields():
+                    continue
+
+                is_from_me = bool(getattr(key, "fromMe", False))
+                sender_raw = (
+                    (getattr(key, "participant", "") or getattr(web_msg, "participant", "") or "")
+                    if is_group
+                    else ("" if is_from_me else chat_id)
+                )
+                if (
+                    is_from_me
+                    and getattr(self, "client", None)
+                    and self.client.me
+                    and self.client.me.JID.ListFields()
+                ):
+                    sender_raw = Jid2String(self.client.me.JID)
+                push_name = getattr(web_msg, "pushName", "") or None
+
+                contact = (
+                    directory.record(
+                        chat_id=chat_id,
+                        routing_jid=sender_raw or None,
+                        display_name=push_name,
+                        is_self=is_from_me,
+                    )
+                    if sender_raw
+                    else None
+                )
+                if contact is not None:
+                    from_user = contact.to_unified_user(fallback_jid=sender_raw)
+                    from_user.is_self = is_from_me
+                elif sender_raw:
+                    norm_sender = normalize_jid_identity(sender_raw) or sender_raw
+                    local = extract_local_user_id(norm_sender)
+                    from_user = UnifiedUser(
+                        id=norm_sender,
+                        username=local or None,
+                        first_name=push_name or local or norm_sender,
+                        is_self=is_from_me,
+                    )
+                else:
+                    continue
+
+                body = unwrap_message(wa_payload)
+                text, caption = extract_text_and_caption(body)
+                context_info = extract_context_info(body)
+                entities = []
+                caption_entities = []
+                if context_info:
+
+                    def _resolve(jid: str, _cid: str = chat_id) -> UnifiedUser | None:
+                        return self._resolve_participant_user(jid, chat_id=_cid)
+
+                    if text:
+                        text, entities = resolve_mentions_and_text(context_info, text, resolve_user=_resolve)
+                    elif caption:
+                        caption, caption_entities = resolve_mentions_and_text(
+                            context_info, caption, resolve_user=_resolve
+                        )
+
+                ts = normalize_message_timestamp(getattr(web_msg, "messageTimestamp", 0))
+                unified = UnifiedMessage(
+                    platform=self.platform_name,
+                    id=str(msg_id),
+                    chat=chat,
+                    from_user=from_user,
+                    text=text,
+                    caption=caption,
+                    date=ts,
+                    entities=entities,
+                    caption_entities=caption_entities,
+                    reply_to_message_id=str(context_info.stanzaID)
+                    if context_info and context_info.stanzaID
+                    else None,
+                )
+                apply_media(unified, body, wa_payload, message_id=str(msg_id))
+                if not (
+                    unified.text
+                    or unified.caption
+                    or unified.photo
+                    or unified.sticker
+                    or unified.voice
+                    or unified.audio
+                    or unified.video
+                    or unified.document
+                ):
+                    continue
+                ordered.append((ts, unified))
+
+            if not ordered:
+                continue
+            ordered.sort(key=lambda pair: pair[0])
+            recent_msgs = [msg for _, msg in ordered[-max_per_chat:]]
+            with self._cache_lock:
+                for unified in recent_msgs:
+                    cache_key = (str(unified.chat.id), str(unified.id))
+                    self._unified_message_cache[cache_key] = unified
+                    self._unified_message_cache.move_to_end(cache_key)
+            self._trim_cache_if_needed()
+
+            seeded = seed_chat_history(self.platform_name, chat_id, recent_msgs, coordination_scope=scope)
+            if seeded:
+                chats_seeded += 1
+                messages_seeded += seeded
+
+        summary = {
+            "mappings": mappings_count,
+            "pushnames": pushnames_count,
+            "chats": chats_seeded,
+            "messages": messages_seeded,
+        }
+        if any(summary.values()):
+            logger.info(
+                "WhatsApp history synced — mappings=%d pushnames=%d chats=%d messages=%d",
+                mappings_count,
+                pushnames_count,
+                chats_seeded,
+                messages_seeded,
+                extra={"event_name": "whatsapp.history_synced", "event_fields": summary},
+            )
+        return summary
 
     def _collect_bot_identity_tokens(self) -> set[str]:
         """Build a set of ALL possible identity strings for the bot.
@@ -866,6 +1051,39 @@ class WhatsAppPlatform(PlatformAdapter):
                 continue
 
         return None
+
+    async def get_recent_messages_before(
+        self, message: UnifiedMessage, *, limit: int = 30
+    ) -> list[UnifiedMessage]:
+        """Return recent in-memory cached or history-synced messages for this WhatsApp chat."""
+        target_chat = str(message.chat.id)
+        target_id = str(message.id)
+        count = max(1, min(limit, 50))
+        with self._cache_lock:
+            cached = [
+                unified
+                for (cached_chat, cached_id), unified in self._unified_message_cache.items()
+                if cached_id != target_id and is_same_chat_identity(cached_chat, target_chat)
+            ]
+        if message.date > 0:
+            earlier = [item for item in cached if item.date <= 0 or item.date <= message.date]
+        else:
+            earlier = cached
+        earlier.sort(key=lambda item: item.date)
+        return earlier[-count:]
+
+    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
+        recent = await self.get_recent_messages_before(message, limit=30)
+        matches = [
+            target
+            for target in recent
+            if target.photo
+            or target.sticker
+            or target.voice
+            or target.audio
+            or _is_image_document(target.document)
+        ]
+        return list(reversed(matches))
 
     async def get_user_by_username(self, username: str) -> UnifiedUser | None:
         # WhatsApp doesn't expose a public @username. We interpret this as phone number.

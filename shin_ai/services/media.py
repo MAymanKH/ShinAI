@@ -91,9 +91,9 @@ async def _recent_candidates(
         target_id = entry["msg_id"]
         if str(target_id) in seen:
             continue
-        seen.add(str(target_id))
         target = await platform.get_message(msg.chat.id, target_id)
         if target and _same_chat(target, msg):
+            seen.add(str(target_id))
             yield target
 
     fetcher = getattr(platform, "get_recent_media_before", None)
@@ -112,14 +112,19 @@ async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) 
 _IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 
 
-def _image_handle(msg: UnifiedMessage) -> UnifiedMedia | None:
+def _image_handles(msg: UnifiedMessage) -> list[UnifiedMedia]:
     if msg.photo:
-        return msg.photo
+        return [msg.photo, *msg.extra_photos]
     if msg.sticker and not msg.sticker.is_animated and not msg.sticker.is_video:
-        return msg.sticker
+        return [msg.sticker]
     if msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES:
-        return msg.document
-    return None
+        return [msg.document]
+    return []
+
+
+def _image_handle(msg: UnifiedMessage) -> UnifiedMedia | None:
+    handles = _image_handles(msg)
+    return handles[0] if handles else None
 
 
 def _is_same_image_burst(anchor: UnifiedMessage, candidate: UnifiedMessage) -> bool:
@@ -146,35 +151,45 @@ async def load_chat_images(
     images = []
     retained_bytes = 0
 
-    async def append_image(target: UnifiedMessage) -> bool:
+    async def append_images(target: UnifiedMessage) -> bool:
         nonlocal retained_bytes
-        handle = _image_handle(target)
-        if handle is None:
+        handles = _image_handles(target)
+        if not handles:
             return False
-        max_bytes = min(limits.media_max_file_bytes, limits.media_max_total_bytes - retained_bytes)
-        if max_bytes <= 0 or (handle.size_bytes is not None and handle.size_bytes > max_bytes):
-            return False
-        try:
-            content = await _download(platform, handle, max_bytes)
-        except Exception:
-            logger.exception("Image download failed", extra={"event_name": "media.download_failed"})
-            return False
-        if not content or len(content) > max_bytes:
-            return False
-
+        added_any = False
         sender = target.from_user
         is_photo = bool(target.photo or target.document)
-        images.append(
-            {
-                "bytes": content,
-                "mime_type": handle.mime_type or ("image/jpeg" if is_photo else "image/webp"),
-                "sender": (sender.username or sender.first_name) if sender else "Unknown",
-                "position": f"Message ID {target.id}",
-                "media_type": "photo" if is_photo else "sticker",
-            }
-        )
-        retained_bytes += len(content)
-        return True
+        for index, handle in enumerate(handles, start=1):
+            if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
+                break
+            max_bytes = min(limits.media_max_file_bytes, limits.media_max_total_bytes - retained_bytes)
+            if max_bytes <= 0 or (handle.size_bytes is not None and handle.size_bytes > max_bytes):
+                continue
+            try:
+                content = await _download(platform, handle, max_bytes)
+            except Exception:
+                logger.exception("Image download failed", extra={"event_name": "media.download_failed"})
+                continue
+            if not content or len(content) > max_bytes:
+                continue
+
+            position = (
+                f"Message ID {target.id}"
+                if len(handles) == 1
+                else f"Message ID {target.id} ({index}/{len(handles)})"
+            )
+            images.append(
+                {
+                    "bytes": content,
+                    "mime_type": handle.mime_type or ("image/jpeg" if is_photo else "image/webp"),
+                    "sender": (sender.username or sender.first_name) if sender else "Unknown",
+                    "position": position,
+                    "media_type": "photo" if is_photo else "sticker",
+                }
+            )
+            retained_bytes += len(content)
+            added_any = True
+        return added_any
 
     # If the model passed the triggering message's own ID, treat it like an omitted ID
     # so a text trigger right below a photo still falls back to recent attachments.
@@ -185,14 +200,14 @@ async def load_chat_images(
         target = await _explicit_message(platform, msg, message_id)
         if target:
             async for candidate in _reply_chain(platform, target, set()):
-                if _image_handle(candidate) is not None:
-                    await append_image(candidate)
+                if _image_handles(candidate):
+                    await append_images(candidate)
                     break
         return images
 
     seen: set[str] = set()
     async for target in _reply_chain(platform, msg, seen):
-        await append_image(target)
+        await append_images(target)
         if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
             break
     if not images:
@@ -200,11 +215,11 @@ async def load_chat_images(
         async for target in _recent_candidates(platform, msg, seen):
             if anchor is not None and not _is_same_image_burst(anchor, target):
                 break
-            if await append_image(target) and anchor is None:
+            if await append_images(target) and anchor is None:
                 anchor = target
             if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
                 break
-        if len(images) > 1:
+        if len(images) > 1 and anchor is not None and len(_image_handles(anchor)) == 1:
             images.reverse()
     return images
 
