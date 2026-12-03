@@ -1,7 +1,36 @@
+import asyncio
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.logger_config import logger
+
+
+async def fetch_newest_memories(collection, where: dict | None, limit: int) -> list[tuple[str, dict]]:
+    """Fetch up to `limit` newest matching memories ordered by timestamp descending."""
+    if where is None or limit <= 0:
+        return []
+    index = await asyncio.to_thread(collection.get, where=where, include=["metadatas"])
+    ids = index.get("ids") or []
+    metas = index.get("metadatas") or []
+    if not ids:
+        return []
+    ranked = sorted(
+        zip(ids, metas, strict=False),
+        key=lambda item: (item[1] or {}).get("timestamp", 0),
+        reverse=True,
+    )
+    selected_ids = [item_id for item_id, _ in ranked[:limit]]
+    result = await asyncio.to_thread(collection.get, ids=selected_ids, include=["documents", "metadatas"])
+    docs_by_id = {
+        item_id: (doc, meta or {})
+        for item_id, doc, meta in zip(
+            result.get("ids") or [],
+            result.get("documents") or [],
+            result.get("metadatas") or [],
+            strict=False,
+        )
+    }
+    return [docs_by_id[item_id] for item_id in selected_ids if item_id in docs_by_id]
 
 
 def normalize_memory_name(value: str) -> str:
@@ -63,7 +92,9 @@ def build_memory_where_filter(
     where_clauses: list[dict] = []
 
     if usernames:
-        if names := memory_name_filter("username", usernames, aliases=("display_name_normalized",)):
+        if names := memory_name_filter(
+            "username", usernames, aliases=("display_name_normalized", "first_name_normalized")
+        ):
             where_clauses.append(names)
 
     if chat_titles:

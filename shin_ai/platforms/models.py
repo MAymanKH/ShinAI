@@ -8,9 +8,12 @@ class UnifiedUser:
     username: str | None
     first_name: str
     is_self: bool
+    last_name: str | None = None
 
     @property
     def full_name(self) -> str:
+        if self.last_name:
+            return f"{self.first_name} {self.last_name}".strip()
         return self.first_name
 
 

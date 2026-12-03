@@ -7,6 +7,7 @@ with fine-grained filters
 
 import asyncio
 import json
+import time
 
 from shin_ai.services.embeddings import get_embedding_service
 from shin_ai.settings import get_settings
@@ -15,6 +16,7 @@ from shin_ai.utils.memory import _get_memory_collection
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
+    fetch_newest_memories,
     memory_chat_filter,
     sort_memory_results_by_timestamp,
 )
@@ -158,6 +160,7 @@ async def memory_lookup_tool(
     time_end: str | None = None,
     limit: int = 4,
     include_surrounding: bool = False,
+    all_chats: bool = False,
     *,
     chat_scope: tuple[str, int | str] | None = None,
 ) -> str:
@@ -167,10 +170,7 @@ async def memory_lookup_tool(
     At least one filter parameter must be provided.
     Returns a JSON string with the matching memories or an error object.
     """
-    logger.debug(
-        "Memory lookup requested",
-        extra={"event_name": "memory.lookup"},
-    )
+    started = time.monotonic()
 
     # Validation
     if not any((keywords, usernames, chat_titles, platform, time_start, time_end, chat_scope)):
@@ -183,29 +183,64 @@ async def memory_lookup_tool(
 
     # Clamp limit
     limit = max(1, min(limit, 8))
+    effective_scope = None if all_chats else chat_scope
 
     try:
-        where_filter = build_memory_where_filter(
+        base_filter = build_memory_where_filter(
             usernames=usernames,
             chat_titles=chat_titles,
             platform=platform,
             time_start=time_start,
             time_end=time_end,
         )
-        if chat_scope:
-            scope = memory_chat_filter(*chat_scope)
-            where_filter = {"$and": [scope, where_filter]} if where_filter else scope
+        where_filter = base_filter
+        if effective_scope:
+            scope = memory_chat_filter(*effective_scope)
+            where_filter = {"$and": [scope, base_filter]} if base_filter else scope
 
-        # Two paths depending on whether keywords are provided
-        if keywords:
-            results = await _lookup_with_keywords(
-                keywords, where_filter, limit, fallback_metadata=bool(usernames or chat_titles)
-            )
-        else:
-            # Path B: metadata-only lookup
-            results = await _lookup_metadata_only(where_filter, limit)
+        used_cross_chat_fallback = False
+
+        async def _run_lookup(active_filter: dict | None) -> list[dict]:
+            if keywords:
+                return await _lookup_with_keywords(
+                    keywords, active_filter, limit, fallback_metadata=bool(usernames or chat_titles)
+                )
+            return await _lookup_metadata_only(active_filter, limit)
+
+        results = await _run_lookup(where_filter)
+        if not results and effective_scope and (keywords or usernames):
+            used_cross_chat_fallback = True
+            results = await _run_lookup(base_filter)
+
+        scope_label = (
+            "cross_chat_fallback"
+            if used_cross_chat_fallback
+            else ("current_chat" if effective_scope else "cross_chat")
+        )
+        active_filters = sorted(
+            build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
+        )
 
         if not results:
+            duration_ms = round((time.monotonic() - started) * 1_000)
+            logger.info(
+                "Memory lookup finished — mode=%s scope=%s results=0 duration_ms=%d filters=%s",
+                "keywords" if keywords else "metadata_only",
+                scope_label,
+                duration_ms,
+                ",".join(active_filters) or "none",
+                extra={
+                    "event_name": "memory.lookup",
+                    "event_fields": {
+                        "mode": "keywords" if keywords else "metadata_only",
+                        "scope": scope_label,
+                        "filters": active_filters,
+                        "result_count": 0,
+                        "surrounding_count": 0,
+                        "duration_ms": duration_ms,
+                    },
+                },
+            )
             return json.dumps(
                 {
                     "query_filters": build_filter_summary(
@@ -220,6 +255,7 @@ async def memory_lookup_tool(
         if include_surrounding:
             await _batch_fetch_surrounding(results[:2], num_surrounding=1)
         seen_text = {r["text"] for r in results}
+        surrounding_count = 0
         for r in results:
             r["text"] = r["text"][:700]
             r.pop("timestamp_epoch", None)
@@ -231,8 +267,9 @@ async def memory_lookup_tool(
                         neighbor["text"] = neighbor["text"][:500]
                         neighbors.append(neighbor)
                 r["surrounding_interactions"] = neighbors
+                surrounding_count += len(neighbors)
 
-        return json.dumps(
+        payload = json.dumps(
             {
                 "query_filters": build_filter_summary(
                     keywords, usernames, chat_titles, platform, time_start, time_end
@@ -242,6 +279,30 @@ async def memory_lookup_tool(
             },
             ensure_ascii=False,
         )
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        logger.info(
+            "Memory lookup finished — mode=%s scope=%s results=%d neighbors=%d chars=%d duration_ms=%d filters=%s",
+            "keywords" if keywords else "metadata_only",
+            scope_label,
+            len(results),
+            surrounding_count,
+            len(payload),
+            duration_ms,
+            ",".join(active_filters) or "none",
+            extra={
+                "event_name": "memory.lookup",
+                "event_fields": {
+                    "mode": "keywords" if keywords else "metadata_only",
+                    "scope": scope_label,
+                    "filters": active_filters,
+                    "result_count": len(results),
+                    "surrounding_count": surrounding_count,
+                    "response_chars": len(payload),
+                    "duration_ms": duration_ms,
+                },
+            },
+        )
+        return payload
 
     except Exception as e:
         logger.error("Memory lookup tool failed: %s", e, exc_info=True)
@@ -288,20 +349,12 @@ async def _lookup_metadata_only(
     where_filter: dict | None,
     limit: int,
 ) -> list[dict]:
-    """Retrieve memories using only metadata filters, sorted newest-to-oldest."""
+    """Retrieve the newest memories matching metadata filters, sorted newest-to-oldest."""
     if where_filter is None:
         return []
 
     try:
-        results = await asyncio.to_thread(
-            _get_memory_collection().get,
-            where=where_filter,
-            limit=limit,
-            include=["documents", "metadatas"],
-        )
-        docs = results.get("documents") or []
-        metas = results.get("metadatas") or [{}] * len(docs)
-        pairs = [(doc, meta or {}) for doc, meta in zip(docs, metas, strict=False)]
+        pairs = await fetch_newest_memories(_get_memory_collection(), where_filter, limit)
         return sort_memory_results_by_timestamp(pairs)
     except Exception as e:
         logger.error("ChromaDB metadata-only get() failed: %s", e, exc_info=True)
@@ -376,6 +429,10 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                 "include_surrounding": {
                     "type": "boolean",
                     "description": "Include a few neighboring exchanges when needed to understand a match.",
+                },
+                "all_chats": {
+                    "type": "boolean",
+                    "description": "Set true to search across all chats and platforms instead of preferring the current chat first.",
                 },
             },
             "required": [],

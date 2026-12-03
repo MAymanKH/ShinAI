@@ -426,9 +426,9 @@ Bot replied: steins gate obviously, are you even asking?
 ```
 
 - **Vector Embeddings & ChromaDB**: Message and style text are converted into dense vector representations using `sentence-transformers` (defaulting to the multilingual `intfloat/multilingual-e5-large` model) and indexed inside a local ChromaDB instance.
-- **People and groups**. Automatic recall matches usernames, display names, and group titles against previous exchanges. In another chat on the same platform, asking about a named group can recall the requester's own exchanges there.
+- **People and groups**. Automatic recall matches usernames, full or first names, and group titles against the newest stored exchanges. It prefers the current chat first and falls back across chats and platforms when needed.
 - **Topic and time**. Automatic semantic recall searches the current chat and uses relative time phrases such as "yesterday" to narrow the search.
-- **Lookup tool**. The model can search past exchanges by name, topic, chat title, platform, and time range. The tool defaults to the current chat and four results. The model can request nearby exchanges when it needs more context. Explicit title and platform filters support cross-platform recall.
+- **Lookup tool**. The model can search past exchanges by name, topic, chat title, platform, and time range. The tool prefers the current chat first with four newest results, falls back across chats when nothing matches locally, and accepts `all_chats: true`, titles, or platform filters for direct cross-chat recall. The model can request nearby exchanges when it needs more context.
 - **Older records**. Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 
 ### Context Awareness & RAG Engine

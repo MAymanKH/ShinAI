@@ -165,6 +165,21 @@ async def ask_gemini_about_image(
     return answer[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."
 
 
+_MEMORY_LOOKUP_ALLOWED_KEYS = frozenset(
+    {
+        "keywords",
+        "usernames",
+        "chat_titles",
+        "platform",
+        "time_start",
+        "time_end",
+        "limit",
+        "include_surrounding",
+        "all_chats",
+    }
+)
+
+
 async def dispatch_tool(
     provider_name: str,
     tool_name: str,
@@ -193,11 +208,16 @@ async def dispatch_tool(
             return "This tool requires a chat.", None
         platform, msg = tool_context
         if tool_name == "memory_lookup_tool":
+            lookup_args = {key: value for key, value in args.items() if key in _MEMORY_LOOKUP_ALLOWED_KEYS}
             chat_scope = None
-            requested_platform = str(args.get("platform") or msg.platform).strip().lower()
-            if not args.get("chat_titles") and requested_platform == msg.platform:
+            requested_platform = str(lookup_args.get("platform") or msg.platform).strip().lower()
+            if (
+                not lookup_args.get("all_chats")
+                and not lookup_args.get("chat_titles")
+                and requested_platform == msg.platform
+            ):
                 chat_scope = (msg.platform, msg.chat.id)
-            return await memory_lookup_tool(**args, chat_scope=chat_scope), None
+            return await memory_lookup_tool(**lookup_args, chat_scope=chat_scope), None
 
         if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
             message_id = args.get("message_id")

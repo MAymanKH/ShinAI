@@ -236,6 +236,7 @@ class TelegramPlatform(PlatformAdapter):
                 username=msg.from_user.username,
                 first_name=msg.from_user.first_name or "",
                 is_self=msg.from_user.is_self,
+                last_name=getattr(msg.from_user, "last_name", None),
             )
 
         unified_msg = UnifiedMessage(
@@ -304,6 +305,7 @@ class TelegramPlatform(PlatformAdapter):
                         username=e.user.username,
                         first_name=e.user.first_name or "",
                         is_self=e.user.is_self,
+                        last_name=getattr(e.user, "last_name", None),
                     )
                 res.append(ent)
             return res

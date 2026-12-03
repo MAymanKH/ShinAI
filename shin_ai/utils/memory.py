@@ -8,7 +8,12 @@ from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.db import get_chroma_client
 from shin_ai.utils.logger_config import logger
-from shin_ai.utils.memory_lookup_filters import memory_chat_filter, memory_name_filter, normalize_memory_name
+from shin_ai.utils.memory_lookup_filters import (
+    fetch_newest_memories,
+    memory_chat_filter,
+    memory_name_filter,
+    normalize_memory_name,
+)
 from shin_ai.utils.memory_time import detect_time_filter
 from shin_ai.utils.similarity import select_mmr_indices_async, within_distance
 
@@ -93,7 +98,11 @@ async def save_memory(
             meta["username"] = username
             meta["username_normalized"] = normalize_memory_name(username)
         if display_name:
-            meta["display_name_normalized"] = normalize_memory_name(display_name)
+            display_norm = normalize_memory_name(display_name)
+            meta["display_name_normalized"] = display_norm
+            parts = display_norm.split()
+            if len(parts) > 1:
+                meta["first_name_normalized"] = parts[0]
         if chat_id:
             meta["chat_id"] = normalize_chat_id(platform, chat_id)
         if chat_title:
@@ -139,18 +148,12 @@ async def save_memory(
 # Memory Retrieval
 
 
-async def _familiarity_samples(collection, where: dict) -> list[tuple[str, dict]]:
-    async def sample(filter_: dict):
-        return await asyncio.to_thread(
-            collection.get, where=filter_, limit=12, include=["documents", "metadatas"]
-        )
-
+async def _familiarity_samples(collection, where: dict, *, limit: int = 12) -> list[tuple[str, dict]]:
     recent = {"$and": [where, {"timestamp": {"$gte": int(time.time()) - 30 * 86400}}]}
-    result = await sample(recent)
-    if not result["ids"]:
-        result = await sample(where)
-    pairs = list(zip(result["documents"] or [], result["metadatas"] or [], strict=True))
-    return sorted(pairs, key=lambda pair: pair[1].get("timestamp", 0), reverse=True)
+    pairs = await fetch_newest_memories(collection, recent, limit)
+    if not pairs:
+        pairs = await fetch_newest_memories(collection, where, limit)
+    return pairs
 
 
 async def retrieve_familiarity(
@@ -162,54 +165,81 @@ async def retrieve_familiarity(
 ) -> list[str]:
     """Get a small sample of actual interactions for person or group questions."""
     scope = memory_chat_filter(platform, chat_id)
+    name_filter = None
     where = scope
     if user_id is not None:
         where = {"$and": [scope, {"user_id": str(user_id)}]}
     elif person is not None:
-        name_filter = memory_name_filter("username", [person], aliases=("display_name_normalized",))
+        name_filter = memory_name_filter(
+            "username", [person], aliases=("display_name_normalized", "first_name_normalized")
+        )
         if name_filter is None:
             return []
         where = {"$and": [scope, name_filter]}
 
     collection = await asyncio.to_thread(_get_memory_collection)
-    pairs = await _familiarity_samples(collection, where)
+    active_where = where
+    check_user_collision = person is not None and user_id is None
+    pairs = await _familiarity_samples(collection, active_where)
+
+    if not pairs and name_filter is not None:
+        same_platform = {"$and": [{"platform": platform}, name_filter]}
+        pairs = await _familiarity_samples(collection, same_platform)
+        if pairs:
+            active_where = same_platform
+        else:
+            pairs = await _familiarity_samples(collection, name_filter)
+            if pairs:
+                active_where = name_filter
+                check_user_collision = False
+    elif not pairs and user_id is not None:
+        same_platform_user = {"$and": [{"platform": platform}, {"user_id": str(user_id)}]}
+        pairs = await _familiarity_samples(collection, same_platform_user)
+
     if not pairs:
         return []
-    if person is not None and user_id is None:
-        matched_id = pairs[0][1]["user_id"]
-        other = await asyncio.to_thread(
-            collection.get, where={"$and": [where, {"user_id": {"$ne": matched_id}}]}, limit=1, include=[]
-        )
-        if other["ids"]:
-            return [f"More than one participant has the name {person!r}. Ask which one they mean."]
+    if check_user_collision:
+        matched_id = pairs[0][1].get("user_id")
+        if matched_id is not None:
+            other = await asyncio.to_thread(
+                collection.get,
+                where={"$and": [active_where, {"user_id": {"$ne": matched_id}}]},
+                limit=1,
+                include=[],
+            )
+            if other["ids"]:
+                return [f"More than one participant has the name {person!r}. Ask which one they mean."]
     return [document[:700] for document, _ in pairs[:3]]
 
 
-async def retrieve_named_group_familiarity(platform: str, title: str, user_id: int | str) -> list[str]:
-    """Recall a named group's exchanges with the person asking from another chat."""
+async def retrieve_named_group_familiarity(
+    platform: str, title: str, user_id: int | str | None = None
+) -> list[str]:
+    """Recall a named group's exchanges from any chat or platform."""
+    _ = user_id
     title_filter = memory_name_filter("chat_title", [title])
     if title_filter is None:
         return []
-    where = {
-        "$and": [
-            title_filter,
-            {"platform": platform},
-            {"user_id": str(user_id)},
-            {"chat_type": {"$in": ["GROUP", "SUPERGROUP"]}},
-        ]
-    }
+    group_types = {"chat_type": {"$in": ["GROUP", "SUPERGROUP"]}}
+    same_platform = {"$and": [title_filter, {"platform": platform}, group_types]}
     collection = await asyncio.to_thread(_get_memory_collection)
-    pairs = await _familiarity_samples(collection, where)
+    active_where = same_platform
+    pairs = await _familiarity_samples(collection, active_where)
+    if not pairs:
+        cross_platform = {"$and": [title_filter, group_types]}
+        pairs = await _familiarity_samples(collection, cross_platform)
+        if pairs:
+            active_where = cross_platform
     if not pairs:
         return []
     chat_id = pairs[0][1].get("chat_id")
     if chat_id is None:
         return []
     other = await asyncio.to_thread(
-        collection.get, where={"$and": [where, {"chat_id": {"$ne": chat_id}}]}, limit=1, include=[]
+        collection.get, where={"$and": [active_where, {"chat_id": {"$ne": chat_id}}]}, limit=1, include=[]
     )
     if other["ids"]:
-        return ["More than one group matches the name and your past chats. Ask which group they mean."]
+        return ["More than one group matches that name. Ask which group they mean."]
     return [document[:700] for document, _ in pairs[:3]]
 
 

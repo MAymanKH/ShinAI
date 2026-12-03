@@ -391,7 +391,7 @@ async def _build_runtime_context(platform: PlatformAdapter, msg: UnifiedMessage)
     user_status, reply_target_status = await _get_member_statuses(platform, msg)
     runtime_context = build_runtime_context(
         username=msg.from_user.username if msg.from_user else None,
-        full_name=msg.from_user.first_name if msg.from_user else "Unknown",
+        full_name=msg.from_user.full_name if msg.from_user else "Unknown",
         user_id=msg.from_user.id if msg.from_user else 0,
         user_status=user_status,
         reply_target_status=reply_target_status,
@@ -661,6 +661,10 @@ _MEMORY_RECALL_PATTERN = _re.compile(
     _re.IGNORECASE,
 )
 
+_LEADING_BOT_ADDRESS = _re.compile(
+    r"^(?:(?:<@!?\d+>|@\S+|يالبوت)[,:،]?\s+)+",
+    _re.IGNORECASE,
+)
 _PERSON_QUESTION = _re.compile(
     r"(?:^|\s)(?:who\s+is|who['’]s|(?:do\s+(?:you|u)\s+)?know|مين|تعرف)\s+(.+?)\s*[?؟!.]*$",
     _re.IGNORECASE,
@@ -671,6 +675,19 @@ _GROUP_OPINION = _re.compile(
     _re.IGNORECASE,
 )
 _GROUP_PREFIX = _re.compile(r"^(?:the\s+)?(?:chat\s+group|group|chat|جروب|الجروب)\s+", _re.IGNORECASE)
+_TRAILING_RECALL_FILLER = _re.compile(
+    r"(?:\s+(?:in\s+(?:this|the)\s+(?:group|chat)|from\s+(?:here|this\s+(?:group|chat))|"
+    r"here|btw|please|pls|again|though|tho|في\s+الجروب\s*(?:ده|دا)?|هنا|ده|دا|دي|دول|"
+    r"يعني|اصلا|أصلا|يا\s*بوت|يالبوت|لو\s+سمحت))+$",
+    _re.IGNORECASE,
+)
+
+
+def _clean_recall_subject(raw: str) -> str:
+    cleaned = raw.strip(" \"'«»؟?!.,،")
+    cleaned = _TRAILING_RECALL_FILLER.sub("", cleaned).strip(" \"'«»؟?!.,،")
+    return cleaned
+
 
 _ARABIC_MEMORY_RECALL_TERMS = (
     "فاكر",
@@ -721,35 +738,81 @@ def _should_retrieve_memory(prompt: str, msg: UnifiedMessage) -> bool:
 
 
 async def _get_memory_section(prompt: str, msg: UnifiedMessage) -> str:
+    started = time.monotonic()
+    strategy = "none"
+    target_label = ""
     try:
-        text = (msg.text or msg.caption or prompt).strip()
-        retrieved_mems = []
+        raw_text = (msg.text or msg.caption or prompt).strip()
+        text = _LEADING_BOT_ADDRESS.sub("", raw_text).strip() or raw_text
+        retrieved_mems: list[str] = []
         if msg.from_user and _re.search(r"\b(who am i|do (?:you|u) know me)\b|مين انا|تعرفني", text.lower()):
+            strategy = "self"
             retrieved_mems = await retrieve_familiarity(msg.platform, msg.chat.id, user_id=msg.from_user.id)
         elif match := _PERSON_QUESTION.search(text):
-            person = match[1].strip(" \"'«»")
+            person = _clean_recall_subject(match[1])
             if 0 < len(person) <= 96:
+                strategy = "person"
+                target_label = normalize_memory_name(person)
                 mention_id = _re.fullmatch(r"<@!?(\d+)>", person)
                 user_id = mention_id[1] if mention_id and mention_id[1] in mentioned_users(msg) else None
                 retrieved_mems = await retrieve_familiarity(
                     msg.platform, msg.chat.id, person=person, user_id=user_id
                 )
         elif match := _GROUP_OPINION.search(text):
-            subject = match[1].strip(" \"'«»")
+            subject = _clean_recall_subject(match[1])
             name = normalize_memory_name(subject)
             title = normalize_memory_name(msg.chat.title or "")
+            stripped_group = _GROUP_PREFIX.sub("", subject).strip()
+            has_group_prefix = stripped_group != subject
             if msg.chat.type != "PRIVATE" and (
                 name in {"this chat", "this group", "our group", "our chat", "الجروب ده", "الجروب دا"}
                 or (title and title in {name, _GROUP_PREFIX.sub("", name)})
             ):
+                strategy = "current_group"
+                target_label = title or name
                 retrieved_mems = await retrieve_familiarity(msg.platform, msg.chat.id)
-            elif msg.from_user and (group_name := _GROUP_PREFIX.sub("", subject)) != subject:
+            elif 0 < len(stripped_group) <= 96:
+                strategy = "named_group"
+                target_label = normalize_memory_name(stripped_group)
                 retrieved_mems = await retrieve_named_group_familiarity(
-                    msg.platform, group_name, msg.from_user.id
+                    msg.platform,
+                    stripped_group,
+                    msg.from_user.id if msg.from_user else None,
                 )
+                if not retrieved_mems and not has_group_prefix and 0 < len(subject) <= 96:
+                    strategy = "opinion_person"
+                    target_label = name
+                    mention_id = _re.fullmatch(r"<@!?(\d+)>", subject)
+                    user_id = mention_id[1] if mention_id and mention_id[1] in mentioned_users(msg) else None
+                    retrieved_mems = await retrieve_familiarity(
+                        msg.platform, msg.chat.id, person=subject, user_id=user_id
+                    )
 
         if not retrieved_mems and _should_retrieve_memory(prompt, msg):
+            strategy = "semantic"
             retrieved_mems = await retrieve_memories(prompt, platform=msg.platform, chat_id=msg.chat.id)
+
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        ambiguous = any(entry.startswith("More than one ") for entry in retrieved_mems)
+        if strategy != "none" or retrieved_mems:
+            logger.info(
+                "Memory recall — strategy=%s target=%s hits=%d ambiguous=%s duration_ms=%d",
+                strategy,
+                target_label or "-",
+                len(retrieved_mems),
+                ambiguous,
+                duration_ms,
+                extra={
+                    "event_name": "memory.recall",
+                    "event_fields": {
+                        "strategy": strategy,
+                        "target": target_label or None,
+                        "hit_count": len(retrieved_mems),
+                        "ambiguous": ambiguous,
+                        "duration_ms": duration_ms,
+                    },
+                },
+            )
         if retrieved_mems:
             return "\n".join(f"- {memory}" for memory in retrieved_mems)
     except Exception as error:
