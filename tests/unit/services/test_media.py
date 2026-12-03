@@ -53,6 +53,19 @@ def test_image_loader_uses_explicit_id_in_current_chat() -> None:
     assert media[0]["position"] == "Message ID 1"
 
 
+def test_image_loader_finds_photo_behind_a_selected_text_reply() -> None:
+    platform = _Platform()
+    photo = _message(1, photo=UnifiedMedia(type="PHOTO", id="photo"))
+    middle = _message(2, text="Here's the screenshot", reply_to_message_id=1)
+    trigger = _message(3, text="Which option should I use?", reply_to_message=middle)
+    platform.get_message.side_effect = lambda chat_id, message_id: {1: photo, 2: middle}[message_id]
+
+    images = asyncio.run(load_chat_images(platform, trigger, "2"))
+
+    assert [image["position"] for image in images] == ["Message ID 1"]
+    platform.download_media.assert_awaited_once()
+
+
 def test_audio_tool_resolves_reply_and_transcribes_inside_whisper_slot(monkeypatch) -> None:
     platform = _Platform()
     voice = UnifiedMedia(type="VOICE", id="voice", mime_type="audio/ogg")

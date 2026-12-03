@@ -142,7 +142,10 @@ async def load_chat_images(
     if message_id is not None:
         target = await _explicit_message(platform, msg, message_id)
         if target:
-            await append_image(target)
+            async for candidate in _reply_chain(platform, target, set()):
+                if _image_handle(candidate) is not None:
+                    await append_image(candidate)
+                    break
         return images
 
     seen: set[str] = set()

@@ -49,7 +49,10 @@ ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "ask_gemini_about_image",
-        "description": "Download a photo or static sticker in this chat and ask Gemini what is visible.",
+        "description": (
+            "Download a photo or static sticker in this chat and ask Gemini what is visible. "
+            "If the selected message has no image, check the messages it replies to."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
