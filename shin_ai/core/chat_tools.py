@@ -28,9 +28,11 @@ IMAGE_ANALYSIS_INSTRUCTION = (
 )
 MEDIA_RESULT_MAX_CHARS = 8_000
 
+_HISTORY_MEDIA_TYPES = ("photo", "sticker", "voice", "audio")
+
 _MESSAGE_ID = {
     "type": "string",
-    "description": "Pass the ID of the intended attachment message when visible. Omit only if the attachment is unambiguous in the current message, reply chain or recent history.",
+    "description": "Use the ID of the intended attachment from chat history, reply chain, or search_chat_history. Omit only when the intended attachment is unambiguous.",
 }
 
 TRANSCRIBE_AUDIO_TOOL_SCHEMA = {
@@ -68,7 +70,7 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "search_chat_history",
-        "description": "Search recent messages in this chat by phrase, or read the retained text of one message by ID.",
+        "description": "Search retained messages in this chat by phrase or attachment type, or read one message by ID.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -78,6 +80,7 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
                     "description": "Read a single recent message by ID instead of searching by query.",
                 },
                 "sender": {"type": "string", "description": "Optional sender name or username to match."},
+                "media_type": {"type": "string", "enum": list(_HISTORY_MEDIA_TYPES)},
                 "limit": {"type": "integer", "description": "Maximum results, 1 to 10. Defaults to 5."},
             },
         },
@@ -246,12 +249,15 @@ async def _dispatch_tool_inner(
     if tool_name == "search_chat_history":
         query = args.get("query")
         message_id = args.get("message_id")
+        media_type = args.get("media_type")
         buffered_count = len(
             buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=platform.coordination_scope)
         )
         if message_id is not None:
             if query is not None:
                 return "Provide either message_id or query.", None, "invalid_args"
+            if media_type is not None:
+                return "Use media_type with a history search, not with message_id.", None, "invalid_args"
             if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
                 return "Provide a message ID of 1 to 128 characters.", None, "invalid_args"
             matches = get_chat_history_message(
@@ -275,7 +281,11 @@ async def _dispatch_tool_inner(
             return json.dumps({"matches": matches}, ensure_ascii=False), None, "ok"
         sender = args.get("sender")
         limit = args.get("limit", 5)
-        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+        if media_type is not None and media_type not in _HISTORY_MEDIA_TYPES:
+            return "media_type must be photo, sticker, voice, or audio.", None, "invalid_args"
+        if (query is None and media_type is None) or (
+            query is not None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 200)
+        ):
             return "Provide a search query of 1 to 200 characters.", None, "invalid_args"
         if sender is not None and (not isinstance(sender, str) or not 1 <= len(sender.strip()) <= 100):
             return "Provide a sender of 1 to 100 characters.", None, "invalid_args"
@@ -283,9 +293,10 @@ async def _dispatch_tool_inner(
             return "Limit must be an integer from 1 to 10.", None, "invalid_args"
         matches = search_chat_history(
             msg,
-            query.strip(),
+            query.strip() if query else "",
             coordination_scope=platform.coordination_scope,
             sender=sender.strip() if sender else None,
+            media_type=media_type,
             limit=limit,
         )
         logger.info(
@@ -295,7 +306,7 @@ async def _dispatch_tool_inner(
             extra={
                 "event_name": "history.search",
                 "event_fields": {
-                    "mode": "query",
+                    "mode": "media" if media_type else "query",
                     "match_count": len(matches),
                     "buffered_count": buffered_count,
                 },

@@ -48,8 +48,17 @@ async def _explicit_message(
         target_id = int(message_id)
     else:
         target_id = message_id
-    target = msg if str(target_id) == str(msg.id) else await platform.get_message(msg.chat.id, target_id)
-    return target if target and _same_chat(target, msg) else None
+    candidate = msg
+    for _ in range(11):
+        if candidate is None or not _same_chat(candidate, msg):
+            break
+        if str(candidate.id) == str(target_id):
+            return candidate
+        candidate = candidate.reply_to_message
+    target = await platform.get_message(msg.chat.id, target_id)
+    if target and str(target.id) == str(target_id) and _same_chat(target, msg):
+        return target
+    return None
 
 
 async def _reply_chain(

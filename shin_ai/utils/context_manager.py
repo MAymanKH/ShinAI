@@ -496,15 +496,17 @@ def _history_match(entry: dict, text: str) -> dict:
         "sender": entry["user_name"],
         "timestamp": datetime.fromtimestamp(entry["timestamp"]).astimezone().isoformat(),
         "text": text,
+        "media_types": list(entry["media_types"]),
     }
 
 
 def search_chat_history(
     msg: UnifiedMessage,
-    query: str,
+    query: str = "",
     *,
     coordination_scope: str,
     sender: str | None = None,
+    media_type: str | None = None,
     limit: int = 5,
 ) -> list[dict]:
     """Find recent literal matches within the triggering chat's context."""
@@ -518,6 +520,8 @@ def search_chat_history(
         if message_id in seen:
             continue
         seen.add(message_id)
+        if media_type and not any(label.split(" ", 1)[0] == media_type for label in entry["media_types"]):
+            continue
         text = entry["text"]
         position = text.casefold().find(query)
         if position == -1:

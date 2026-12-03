@@ -1,9 +1,12 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
+from shin_ai.core.chat_tools import dispatch_tool
 from shin_ai.platforms.models import UnifiedChat, UnifiedMedia, UnifiedMessage, UnifiedUser
 from shin_ai.services import media as media_module
 from shin_ai.services.media import extract_prompt, load_chat_images, transcribe_chat_audio
+from shin_ai.utils import context_manager
 
 
 def _message(message_id: int, **kwargs) -> UnifiedMessage:
@@ -64,6 +67,67 @@ def test_image_loader_finds_photo_behind_a_selected_text_reply() -> None:
 
     assert [image["position"] for image in images] == ["Message ID 1"]
     platform.download_media.assert_awaited_once()
+
+
+def test_image_loader_uses_attachment_from_inline_quote_without_platform_fetch() -> None:
+    platform = _Platform()
+    sticker = _message(1, sticker=UnifiedMedia("STICKER", "sticker"))
+    trigger = _message(2, reply_to_message=sticker)
+
+    images = asyncio.run(load_chat_images(platform, trigger, "1"))
+
+    assert [image["bytes"] for image in images] == [b"content-sticker"]
+    platform.get_message.assert_not_awaited()
+
+
+def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> None:
+    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    platform = _Platform()
+    photo = _message(1, photo=UnifiedMedia("PHOTO", "photo"))
+    voice = _message(2, voice=UnifiedMedia("VOICE", "voice"))
+    recent = _message(3, sticker=UnifiedMedia("STICKER", "sticker", emoji="👍"))
+    unrelated = _message(4, photo=UnifiedMedia("PHOTO", "other"))
+    unrelated.chat.id = 99
+    trigger = _message(5, text="What was in the earlier photo and voice message?")
+    for message in (photo, voice, recent, unrelated):
+        context_manager.add_message_to_context(message, coordination_scope=platform.coordination_scope)
+    history, _ = context_manager.get_recent_context(
+        "telegram",
+        trigger.chat.id,
+        trigger.id,
+        coordination_scope=platform.coordination_scope,
+        max_messages=1,
+    )
+    assert "(id:3)" in history and "[sticker 👍]" in history
+    assert "(id:1)" not in history and "(id:2)" not in history
+    platform.get_message.side_effect = lambda chat_id, message_id: {1: photo, 2: voice, 3: recent}[message_id]
+    analyzer = AsyncMock(return_value="image description")
+    transcriber = AsyncMock(return_value="voice transcript")
+    monkeypatch.setattr(media_module, "transcribe_audio_source", transcriber)
+
+    async def scenario():
+        context = (platform, trigger)
+        for kind, expected_id in (("photo", "1"), ("voice", "2"), ("sticker", "3")):
+            result, _ = await dispatch_tool("test", "search_chat_history", {"media_type": kind}, context)
+            matches = json.loads(result)["matches"]
+            assert [match["message_id"] for match in matches] == [expected_id]
+            assert matches[0]["media_types"][0].split()[0] == kind
+        platform.download_media.assert_not_awaited()
+
+        for message_id in ("3", "1"):
+            result, _ = await dispatch_tool(
+                "test",
+                "ask_gemini_about_image",
+                {"message_id": message_id, "question": "What does this show?"},
+                context,
+                analyze_image=analyzer,
+            )
+            assert result == "image description"
+            assert analyzer.await_args.args[1][0]["position"] == f"Message ID {message_id}"
+        result, _ = await dispatch_tool("test", "transcribe_audio", {"message_id": "2"}, context)
+        assert "voice transcript" in result
+
+    asyncio.run(scenario())
 
 
 def test_audio_tool_resolves_reply_and_transcribes_inside_whisper_slot(monkeypatch) -> None:
