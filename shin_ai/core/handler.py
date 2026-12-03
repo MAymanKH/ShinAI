@@ -43,7 +43,9 @@ from shin_ai.settings import get_settings
 from shin_ai.stylers.style_retriever import get_style_examples
 from shin_ai.utils.context_manager import (
     RecentContextStats,
+    compact_user_id,
     get_recent_context_with_stats,
+    mentioned_user_labels,
     mentioned_users,
     reply_parent_id,
 )
@@ -473,7 +475,7 @@ def _build_target_instructions(msg: UnifiedMessage) -> str:
         sender_id=msg.from_user.id if msg.from_user else None,
         reply_msg=msg.reply_to_message,
         reply_id=reply_parent_id(msg),
-        mentions=mentioned_users(msg),
+        mentions=mentioned_user_labels(msg),
     )
 
 
@@ -769,6 +771,32 @@ _TRAILING_RECALL_FILLER = _re.compile(
 )
 
 
+def _resolve_mentioned_person_id(subject: str, msg: UnifiedMessage) -> str | None:
+    """Resolve a Discord <@id> or WhatsApp/platform @id mention to the entity's stored user ID."""
+    mention_id = _re.fullmatch(r"<@!?(\d+)>", subject)
+    if mention_id:
+        target = mention_id[1]
+        if target in mentioned_users(msg):
+            return target
+        return None
+    if not subject.startswith("@"):
+        return None
+    raw_token = subject[1:].strip()
+    compact_token = compact_user_id(raw_token).casefold()
+    for entity in msg.entities + msg.caption_entities:
+        if entity.type not in {"MENTION", "TEXT_MENTION"} or entity.user is None:
+            continue
+        uid_str = str(entity.user.id)
+        candidates = {
+            uid_str.casefold(),
+            compact_user_id(uid_str).casefold(),
+            (entity.user.username or "").lstrip("@").casefold(),
+        }
+        if compact_token in candidates or raw_token.casefold() in candidates:
+            return uid_str
+    return None
+
+
 def _clean_recall_subject(raw: str) -> str:
     cleaned = raw.strip(" \"'«»؟?!.,،")
     cleaned = _TRAILING_RECALL_FILLER.sub("", cleaned).strip(" \"'«»؟?!.,،")
@@ -839,8 +867,7 @@ async def _get_memory_section(prompt: str, msg: UnifiedMessage) -> str:
             if 0 < len(person) <= 96:
                 strategy = "person"
                 target_label = normalize_memory_name(person)
-                mention_id = _re.fullmatch(r"<@!?(\d+)>", person)
-                user_id = mention_id[1] if mention_id and mention_id[1] in mentioned_users(msg) else None
+                user_id = _resolve_mentioned_person_id(person, msg)
                 retrieved_mems = await retrieve_familiarity(
                     msg.platform, msg.chat.id, person=person, user_id=user_id
                 )
@@ -868,8 +895,7 @@ async def _get_memory_section(prompt: str, msg: UnifiedMessage) -> str:
                 if not retrieved_mems and not has_group_prefix and 0 < len(subject) <= 96:
                     strategy = "opinion_person"
                     target_label = name
-                    mention_id = _re.fullmatch(r"<@!?(\d+)>", subject)
-                    user_id = mention_id[1] if mention_id and mention_id[1] in mentioned_users(msg) else None
+                    user_id = _resolve_mentioned_person_id(subject, msg)
                     retrieved_mems = await retrieve_familiarity(
                         msg.platform, msg.chat.id, person=subject, user_id=user_id
                     )

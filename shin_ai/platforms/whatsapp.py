@@ -22,11 +22,16 @@ from shin_ai.platforms.whatsapp_helpers import (
     normalize_jid_identity,
     normalize_message_timestamp,
 )
+from shin_ai.platforms.whatsapp_mentions import (
+    WhatsAppParticipantDirectory,
+    contains_bot_text_mention,
+    prepare_outgoing_mentions,
+)
 from shin_ai.platforms.whatsapp_message import (
     apply_media,
-    build_text_caption_entities,
     extract_context_info,
     extract_text_and_caption,
+    resolve_mentions_and_text,
     unwrap_message,
 )
 from shin_ai.platforms.whatsapp_runtime import (
@@ -62,7 +67,101 @@ class WhatsAppPlatform(PlatformAdapter):
         self._unified_message_cache: OrderedDict[tuple[str, str], UnifiedMessage] = OrderedDict()
         self._cache_limit = get_settings().runtime.platform_message_cache_size
         self._group_title_cache: OrderedDict[str, str] = OrderedDict()
+        self._participant_directory = WhatsAppParticipantDirectory()
         self._media_downloads = NativeWorkLimiter(1, task_name="shinai-whatsapp-media")
+
+    def _participants(self) -> WhatsAppParticipantDirectory:
+        directory = getattr(self, "_participant_directory", None)
+        if directory is None:
+            directory = WhatsAppParticipantDirectory()
+            self._participant_directory = directory
+        return directory
+
+    def _record_bot_identity(self, *, chat_id: str | None = None) -> None:
+        client = getattr(self, "client", None)
+        me = getattr(client, "me", None) if client else None
+        if not me:
+            return
+        pn_jid = Jid2String(me.JID) if me.JID.ListFields() else None
+        lid_obj = getattr(me, "LID", None)
+        lid_jid = Jid2String(lid_obj) if lid_obj and lid_obj.ListFields() else None
+        push_name = getattr(me, "PushName", None) or None
+        if pn_jid or lid_jid:
+            self._participants().record(
+                chat_id=chat_id,
+                pn_jid=pn_jid,
+                lid_jid=lid_jid,
+                display_name=push_name,
+                is_self=True,
+            )
+
+    def _index_group_info(self, chat_id: str, group_info) -> str | None:
+        if not group_info:
+            return None
+        title = None
+        if getattr(group_info, "GroupName", None) and group_info.GroupName.Name:
+            title = group_info.GroupName.Name
+            cache = getattr(self, "_group_title_cache", None)
+            if cache is not None:
+                with self._cache_lock:
+                    cache[chat_id] = title
+                    cache.move_to_end(chat_id)
+                self._trim_cache_if_needed()
+
+        directory = self._participants()
+        bot_tokens = self._collect_bot_identity_tokens()
+        for participant in getattr(group_info, "Participants", ()) or ():
+            jid_str = Jid2String(participant.JID) if participant.JID.ListFields() else None
+            lid_str = Jid2String(participant.LID) if participant.LID.ListFields() else None
+            pn_str = Jid2String(participant.PhoneNumber) if participant.PhoneNumber.ListFields() else None
+            display_name = getattr(participant, "DisplayName", None) or None
+            candidate_tokens = collect_mentioned_identity_tokens(
+                [val for val in (jid_str, lid_str, pn_str) if val]
+            )
+            directory.record(
+                chat_id=chat_id,
+                routing_jid=jid_str,
+                pn_jid=pn_str,
+                lid_jid=lid_str,
+                display_name=display_name,
+                is_self=bool(bot_tokens & candidate_tokens),
+            )
+        directory.mark_group_indexed(chat_id)
+        return title
+
+    async def _ensure_group_participants(
+        self, chat_jid: JIDType, chat_id: str, *, force: bool = False
+    ) -> str | None:
+        directory = self._participants()
+        if not force and directory.is_group_indexed(chat_id):
+            cache = getattr(self, "_group_title_cache", None)
+            if cache is not None and chat_id in cache:
+                cache.move_to_end(chat_id)
+                return cache[chat_id]
+            return None
+        client = getattr(self, "client", None)
+        get_info = getattr(client, "get_group_info", None) if client else None
+        if not callable(get_info):
+            return None
+        try:
+            group_info = await self._run_sync(get_info, chat_jid)
+            return self._index_group_info(chat_id, group_info)
+        except Exception as e:
+            logger.debug("Failed to fetch group info for %s: %s", chat_id, e)
+            return None
+
+    def _resolve_participant_user(self, raw_jid: str, *, chat_id: str | None = None) -> UnifiedUser | None:
+        self._record_bot_identity(chat_id=chat_id)
+        contact = self._participants().lookup(raw_jid, chat_id=chat_id)
+        if contact is not None:
+            return contact.to_unified_user(fallback_jid=raw_jid)
+        bot_tokens = self._collect_bot_identity_tokens()
+        raw_tokens = collect_mentioned_identity_tokens([raw_jid]) if raw_jid else set()
+        if bot_tokens & raw_tokens:
+            norm = normalize_jid_identity(raw_jid) or raw_jid
+            local = extract_local_user_id(norm)
+            return UnifiedUser(id=norm, username=local or None, first_name=local or norm, is_self=True)
+        return None
 
     @property
     def platform_name(self) -> str:
@@ -149,19 +248,25 @@ class WhatsAppPlatform(PlatformAdapter):
             return None
 
         participant = context_info.participant or ""
-        participant_id = normalize_jid_identity(participant)
-        participant_user = extract_local_user_id(participant)
-        display_name = participant_user or participant_id or "unknown"
-
-        bot_tokens = self._collect_bot_identity_tokens()
-        participant_tokens = collect_mentioned_identity_tokens([participant]) if participant else set()
-
-        quoted_user = UnifiedUser(
-            id=participant_id or display_name,
-            username=participant_user if participant_user != "unknown" else None,
-            first_name=display_name,
-            is_self=bool(bot_tokens & participant_tokens),
+        resolved_user = (
+            self._resolve_participant_user(participant, chat_id=str(chat.id)) if participant else None
         )
+        if resolved_user is not None:
+            quoted_user = resolved_user
+        else:
+            participant_id = normalize_jid_identity(participant)
+            participant_user = extract_local_user_id(participant)
+            display_name = participant_user or participant_id or "unknown"
+
+            bot_tokens = self._collect_bot_identity_tokens()
+            participant_tokens = collect_mentioned_identity_tokens([participant]) if participant else set()
+
+            quoted_user = UnifiedUser(
+                id=participant_id or display_name,
+                username=participant_user if participant_user != "unknown" else None,
+                first_name=display_name,
+                is_self=bool(bot_tokens & participant_tokens),
+            )
 
         quoted_body = unwrap_message(context_info.quotedMessage)
         quoted_text, quoted_caption = extract_text_and_caption(quoted_body)
@@ -278,29 +383,21 @@ class WhatsAppPlatform(PlatformAdapter):
     async def to_unified_message(self, event_msg: MessageEventType) -> UnifiedMessage:
         source = event_msg.Info.MessageSource
         chat_jid = source.Chat
-        sender_jid = source.Sender
-        if source.SenderAlt.ListFields():
-            sender_jid = source.SenderAlt
-        if source.IsFromMe and self.client.me and self.client.me.JID.ListFields():
-            sender_jid = self.client.me.JID
-
         raw_chat_id = Jid2String(chat_jid)
         chat_id = normalize_jid_identity(raw_chat_id) or raw_chat_id
         chat_type = "GROUP" if (chat_jid.Server == "g.us" or bool(source.IsGroup)) else "PRIVATE"
 
+        self._record_bot_identity(chat_id=chat_id)
+
         chat_title = None
         if chat_type == "GROUP":
-            if chat_id in self._group_title_cache:
-                chat_title = self._group_title_cache[chat_id]
-                self._group_title_cache.move_to_end(chat_id)
+            cache = getattr(self, "_group_title_cache", None)
+            if cache is not None and chat_id in cache and self._participants().is_group_indexed(chat_id):
+                chat_title = cache[chat_id]
+                cache.move_to_end(chat_id)
             else:
-                try:
-                    group_info = await self._run_sync(self.client.get_group_info, chat_jid)
-                    if group_info and group_info.GroupName and group_info.GroupName.Name:
-                        chat_title = self._group_title_cache.setdefault(chat_id, group_info.GroupName.Name)
-                        self._trim_cache_if_needed()
-                except Exception as e:
-                    logger.debug("Failed to fetch group info for %s: %s", chat_id, e)
+                fetched_title = await self._ensure_group_participants(chat_jid, chat_id)
+                chat_title = fetched_title or (cache.get(chat_id) if cache is not None else None)
 
         chat = UnifiedChat(
             id=chat_id,
@@ -308,19 +405,95 @@ class WhatsAppPlatform(PlatformAdapter):
             type=chat_type,
         )
 
-        sender_id = jid_to_user_id(sender_jid)
-        sender_username = jid_to_username(sender_jid)
-        sender_name = event_msg.Info.Pushname or sender_username or sender_id
+        raw_sender_jid = Jid2String(source.Sender) if source.Sender.ListFields() else None
+        raw_alt_jid = Jid2String(source.SenderAlt) if source.SenderAlt.ListFields() else None
+        if source.IsFromMe and self.client.me and self.client.me.JID.ListFields():
+            me_pn = Jid2String(self.client.me.JID)
+            raw_alt_jid = raw_alt_jid or me_pn
 
-        from_user = UnifiedUser(
-            id=sender_id,
-            username=sender_username,
-            first_name=sender_name,
+        push_name = event_msg.Info.Pushname or None
+        sender_contact = self._participants().record(
+            chat_id=chat_id,
+            routing_jid=raw_sender_jid,
+            alt_jid=raw_alt_jid,
+            display_name=push_name,
             is_self=bool(source.IsFromMe),
         )
 
+        if sender_contact is not None:
+            from_user = sender_contact.to_unified_user(fallback_jid=raw_alt_jid or raw_sender_jid or "")
+            from_user.is_self = bool(source.IsFromMe)
+        else:
+            sender_jid = source.SenderAlt if source.SenderAlt.ListFields() else source.Sender
+            if source.IsFromMe and self.client.me and self.client.me.JID.ListFields():
+                sender_jid = self.client.me.JID
+            sender_id = jid_to_user_id(sender_jid)
+            sender_username = jid_to_username(sender_jid)
+            sender_name = push_name or sender_username or sender_id
+            from_user = UnifiedUser(
+                id=sender_id,
+                username=sender_username,
+                first_name=sender_name,
+                is_self=bool(source.IsFromMe),
+            )
+
         body = unwrap_message(event_msg.Message)
         text, caption = extract_text_and_caption(body)
+        context_info = extract_context_info(body)
+
+        entities = []
+        caption_entities = []
+        mentioned = False
+
+        if context_info:
+            raw_mentioned = list(context_info.mentionedJID)
+            if raw_mentioned and chat_type == "GROUP":
+                if any(self._participants().lookup(jid, chat_id=chat_id) is None for jid in raw_mentioned):
+                    await self._ensure_group_participants(chat_jid, chat_id, force=True)
+
+            def _resolve(jid: str) -> UnifiedUser | None:
+                return self._resolve_participant_user(jid, chat_id=chat_id)
+
+            if text:
+                text, entities = resolve_mentions_and_text(context_info, text, resolve_user=_resolve)
+            elif caption:
+                caption, caption_entities = resolve_mentions_and_text(
+                    context_info, caption, resolve_user=_resolve
+                )
+            else:
+                _, entities = resolve_mentions_and_text(context_info, "", resolve_user=_resolve)
+
+            if raw_mentioned:
+                bot_tokens = self._collect_bot_identity_tokens()
+                mention_tokens = collect_mentioned_identity_tokens(raw_mentioned)
+                if (bot_tokens & mention_tokens) or any(
+                    ent.user and ent.user.is_self for ent in entities + caption_entities
+                ):
+                    mentioned = True
+                logger.debug(
+                    "WhatsApp mentions resolved — chat=%s raw=%s resolved=%s bot_mentioned=%s",
+                    chat_id,
+                    raw_mentioned,
+                    [
+                        f"{ent.user.first_name}[{ent.user.id}]"
+                        for ent in entities + caption_entities
+                        if ent.user is not None
+                    ],
+                    mentioned,
+                    extra={
+                        "event_name": "whatsapp.mentions_resolved",
+                        "event_fields": {
+                            "raw_count": len(raw_mentioned),
+                            "bot_mentioned": mentioned,
+                        },
+                    },
+                )
+
+        source_text = text or caption or ""
+        if not mentioned and source_text and getattr(self, "client", None) and self.client.me:
+            bot_tokens = self._collect_bot_identity_tokens()
+            if contains_bot_text_mention(source_text, bot_tokens):
+                mentioned = True
 
         unified_msg = UnifiedMessage(
             platform=self.platform_name,
@@ -330,6 +503,9 @@ class WhatsAppPlatform(PlatformAdapter):
             text=text,
             caption=caption,
             date=normalize_message_timestamp(event_msg.Info.Timestamp),
+            entities=entities,
+            caption_entities=caption_entities,
+            mentioned=mentioned,
             native_msg=event_msg,
         )
 
@@ -340,9 +516,6 @@ class WhatsAppPlatform(PlatformAdapter):
             message_id=str(event_msg.Info.ID),
         )
 
-        context_info = extract_context_info(body)
-        source_text = text or caption or ""
-
         if context_info and context_info.stanzaID:
             unified_msg.reply_to_message_id = str(context_info.stanzaID)
 
@@ -351,30 +524,6 @@ class WhatsAppPlatform(PlatformAdapter):
                 unified_msg.reply_to_message = cached_parent
             else:
                 unified_msg.reply_to_message = self._build_quoted_message(context_info, chat)
-
-        # --- Mention detection (rewritten for robustness) ---
-        if context_info:
-            (
-                unified_msg.entities,
-                unified_msg.caption_entities,
-            ) = build_text_caption_entities(context_info, text, caption)
-
-            raw_mentioned = list(context_info.mentionedJID)
-
-            if raw_mentioned:
-                bot_tokens = self._collect_bot_identity_tokens()
-                mention_tokens = collect_mentioned_identity_tokens(raw_mentioned)
-                overlap = bot_tokens & mention_tokens
-                if overlap:
-                    unified_msg.mentioned = True
-
-        # Text-based mention fallback: scan the message text for @<bot_id>.
-        if not unified_msg.mentioned and source_text and self.client.me and self.client.me.JID.User:
-            bot_tokens = self._collect_bot_identity_tokens()
-            for token in bot_tokens:
-                if token and f"@{token}" in source_text.lower():
-                    unified_msg.mentioned = True
-                    break
 
         return unified_msg
 
@@ -436,6 +585,7 @@ class WhatsAppPlatform(PlatformAdapter):
             self._raw_message_cache.clear()
             self._unified_message_cache.clear()
             self._group_title_cache.clear()
+        self._participants().clear()
         self._bot_user_cache = None
 
         logger.info("WhatsApp Platform stopped.")
@@ -461,6 +611,36 @@ class WhatsAppPlatform(PlatformAdapter):
         unified = await self.to_unified_message(outgoing)
         self._cache_message(unified, outgoing)
 
+    async def _prepare_outgoing_mentions(self, chat_jid: JIDType, text: str) -> tuple[str, list[str]]:
+        if not text or "@" not in text:
+            return text, []
+        raw_chat_id = Jid2String(chat_jid)
+        chat_id = normalize_jid_identity(raw_chat_id) or raw_chat_id
+        if chat_jid.Server == "g.us" and not self._participants().is_group_indexed(chat_id):
+            await self._ensure_group_participants(chat_jid, chat_id)
+        formatted_text, mentioned_jids = prepare_outgoing_mentions(
+            text,
+            chat_id=chat_id,
+            directory=self._participants(),
+        )
+        if mentioned_jids:
+            logger.info(
+                "WhatsApp outgoing mentions prepared — chat=%s mode=%s count=%d jids=%s",
+                chat_id,
+                self._participants().get_chat_mode(chat_id) or "default",
+                len(mentioned_jids),
+                mentioned_jids,
+                extra={
+                    "event_name": "whatsapp.mentions_outgoing",
+                    "event_fields": {
+                        "chat_id": chat_id,
+                        "group_mode": self._participants().get_chat_mode(chat_id),
+                        "mention_count": len(mentioned_jids),
+                    },
+                },
+            )
+        return formatted_text, mentioned_jids
+
     async def _send_quoted_message(self, raw_quoted: MessageEventType, text: str) -> int | str:
         source = raw_quoted.Info.MessageSource
         sender_jid = source.Sender
@@ -471,12 +651,15 @@ class WhatsAppPlatform(PlatformAdapter):
         if not raw_quoted.Info.ID or not participant or not raw_quoted.Message.ListFields():
             raise ValueError("WhatsApp quoted message is missing its ID, sender, or payload")
 
+        formatted_text, mentioned_jids = await self._prepare_outgoing_mentions(source.Chat, text)
         outgoing = WaMessage()
-        outgoing.extendedTextMessage.text = text
+        outgoing.extendedTextMessage.text = formatted_text
         context = outgoing.extendedTextMessage.contextInfo
         context.stanzaID = raw_quoted.Info.ID
         context.participant = participant
         context.quotedMessage.CopyFrom(raw_quoted.Message)
+        if mentioned_jids:
+            context.mentionedJID.extend(mentioned_jids)
 
         # Preserve the exact event addressing. In particular, do not replace
         # an incoming LID sender with SenderAlt: WhatsApp validates the quote
@@ -502,7 +685,14 @@ class WhatsAppPlatform(PlatformAdapter):
         if raw_quoted:
             return await self._send_quoted_message(raw_quoted, text)
 
-        response = await self._run_sync(self.client.send_message, chat_jid, text)
+        formatted_text, mentioned_jids = await self._prepare_outgoing_mentions(chat_jid, text)
+        if mentioned_jids:
+            outgoing = WaMessage()
+            outgoing.extendedTextMessage.text = formatted_text
+            outgoing.extendedTextMessage.contextInfo.mentionedJID.extend(mentioned_jids)
+            response = await self._run_sync(self.client.send_message, chat_jid, outgoing)
+        else:
+            response = await self._run_sync(self.client.send_message, chat_jid, formatted_text)
         await self._cache_outgoing_message(chat_jid, response)
         return response.ID
 

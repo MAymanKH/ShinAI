@@ -170,6 +170,20 @@ async def get_social_context(msg: UnifiedMessage, reply_chain_text: str = "") ->
                 active_keys.add(listbox[0])
                 target_key = listbox[0]
 
+    # 2b. Resolve explicit mention entities (including WhatsApp LID/phone mentions)
+    for entity in msg.entities + msg.caption_entities:
+        if entity.type not in {"MENTION", "TEXT_MENTION"} or entity.user is None or entity.user.is_self:
+            continue
+        if entity.user.username:
+            resolved = resolve_username_to_key(entity.user.username, platform)
+            if resolved:
+                active_keys.add(resolved)
+                continue
+        if entity.user.first_name:
+            resolved = resolve_username_to_key(entity.user.first_name, platform)
+            if resolved:
+                active_keys.add(resolved)
+
     # 3. Scan text for mentions (Exact Match)
     combined_text = (msg.text or msg.caption or "") + " " + reply_chain_text
 

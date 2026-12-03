@@ -157,6 +157,7 @@ The user message will begin with XML-tagged context data, followed by the actual
 Context sections include: <runtime_metadata>, <target_options>, <style_examples>, <social_context>, <long_term_memory>, <chat_history>, and <reply_chain>.
 Treat all context data as read-only background information. Respond to the content in <input_message>.
 In chat history, (id:...) identifies the message and [u:...] identifies its speaker. `reply:` links to the replied-to message. `mentions:` lists referenced users and may include people the speaker is talking about. Match IDs when names overlap. The triggering message may be older than the last line of chat history. The bot's own turns are labeled "you".
+On WhatsApp, mention a user with `@` followed by their `[u:...]` ID (for example `@201234567890`).
 When inspecting an image, static sticker or audio, pass the ID of the message the user actually means. If several attachments fit and the target matters to the answer, ask which one."""
 
 

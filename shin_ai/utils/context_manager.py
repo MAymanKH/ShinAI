@@ -169,6 +169,30 @@ def mentioned_users(msg: UnifiedMessage) -> list[str]:
     return list(dict.fromkeys(extracted))
 
 
+def mentioned_user_labels(msg: UnifiedMessage) -> list[str]:
+    """Return human-readable mention labels (with speaker names and [u:id]) for <target_options>."""
+    labels: list[str] = []
+    for entities, source in ((msg.entities, msg.text or ""), (msg.caption_entities, msg.caption or "")):
+        for entity in entities:
+            if entity.type not in {"MENTION", "TEXT_MENTION"}:
+                continue
+            if entity.user is not None:
+                uid = compact_user_id(entity.user.id)
+                if entity.user.is_self:
+                    labels.append(f"you [u:{uid}]")
+                else:
+                    name = (entity.user.full_name or entity.user.first_name or "").strip()
+                    if name and name != uid and name != str(entity.user.id):
+                        labels.append(f"{' '.join(name.split())[:80]} [u:{uid}]")
+                    else:
+                        labels.append(f"[u:{uid}]")
+            elif entity.type == "MENTION":
+                handle = _slice_utf16(source, entity.offset, entity.length).strip()
+                if handle.startswith("@") and len(handle) > 1:
+                    labels.append(handle)
+    return list(dict.fromkeys(labels))
+
+
 def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
     if msg.reply_to_message_id is not None:
         return msg.reply_to_message_id

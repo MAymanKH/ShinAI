@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedMessageEntity, UnifiedUser
 from shin_ai.platforms.whatsapp_helpers import extract_local_user_id, media_id, normalize_jid_identity
+from shin_ai.platforms.whatsapp_mentions import replace_mention_token
 from shin_ai.platforms.whatsapp_runtime import ContextInfoType, WaMessageType
 
 
@@ -151,34 +154,59 @@ def apply_media(
         )
 
 
-def build_entities_from_context(
+def resolve_mentions_and_text(
     context_info: ContextInfoType | None,
     source_text: str,
-) -> list[UnifiedMessageEntity]:
+    *,
+    resolve_user: Callable[[str], UnifiedUser | None] | None = None,
+) -> tuple[str, list[UnifiedMessageEntity]]:
+    """Normalize raw LID/JID mention tokens in text and build resolved mention entities."""
     entities: list[UnifiedMessageEntity] = []
     if not context_info:
-        return entities
+        return source_text, entities
 
+    updated_text = source_text
     for mentioned_jid in context_info.mentionedJID:
-        normalized_id = normalize_jid_identity(mentioned_jid)
-        user_name = extract_local_user_id(mentioned_jid)
-        mention_token = user_name or normalized_id
+        raw_norm = normalize_jid_identity(mentioned_jid)
+        raw_local = extract_local_user_id(mentioned_jid)
+        resolved = resolve_user(mentioned_jid) if resolve_user else None
+
+        if resolved is not None:
+            user = resolved
+            canonical_local = resolved.username or extract_local_user_id(str(resolved.id))
+            if raw_local and canonical_local and raw_local != canonical_local and updated_text:
+                updated_text = replace_mention_token(updated_text, raw_local, canonical_local)
+            mention_token = canonical_local or raw_local or str(resolved.id)
+        else:
+            mention_token = raw_local or raw_norm
+            user = UnifiedUser(
+                id=raw_norm or raw_local or mentioned_jid,
+                username=raw_local or None,
+                first_name=raw_local or raw_norm or mentioned_jid,
+                is_self=False,
+            )
+
         token = f"@{mention_token}" if mention_token else ""
-        offset = source_text.find(token)
+        offset = updated_text.find(token) if token else -1
         length = len(token) if offset >= 0 else 0
         entities.append(
             UnifiedMessageEntity(
                 type="MENTION",
                 offset=max(offset, 0),
                 length=length,
-                user=UnifiedUser(
-                    id=normalized_id or user_name or mentioned_jid,
-                    username=user_name or None,
-                    first_name=user_name or normalized_id or mentioned_jid,
-                    is_self=False,
-                ),
+                user=user,
             )
         )
+    return updated_text, entities
+
+
+def build_entities_from_context(
+    context_info: ContextInfoType | None,
+    source_text: str,
+    *,
+    resolve_user: Callable[[str], UnifiedUser | None] | None = None,
+) -> list[UnifiedMessageEntity]:
+    _, entities = resolve_mentions_and_text(context_info, source_text, resolve_user=resolve_user)
     return entities
 
 
@@ -186,9 +214,11 @@ def build_text_caption_entities(
     context_info: ContextInfoType | None,
     text: str | None,
     caption: str | None,
+    *,
+    resolve_user: Callable[[str], UnifiedUser | None] | None = None,
 ) -> tuple[list[UnifiedMessageEntity], list[UnifiedMessageEntity]]:
-    text_entities = build_entities_from_context(context_info, text or "")
-    caption_entities = build_entities_from_context(context_info, caption or "")
+    text_entities = build_entities_from_context(context_info, text or "", resolve_user=resolve_user)
+    caption_entities = build_entities_from_context(context_info, caption or "", resolve_user=resolve_user)
 
     # Keep Telegram-like separation: entities map to text, caption_entities map to captions.
     if text:
