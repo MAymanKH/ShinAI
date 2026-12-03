@@ -170,7 +170,15 @@ async def ask_gemini_about_image(
 
     images = await load_chat_images(platform, msg, message_id)
     if not images:
-        return "No downloadable photo or static sticker found for that target in this chat."
+        logger.info(
+            "No downloadable image found (trigger_id=%s target_id=%s)",
+            msg.id,
+            message_id,
+            extra={"event_name": "media.image_unavailable"},
+        )
+        if message_id is None:
+            return "No downloadable image found in this chat. Ask the user to reply directly to the image or resend it."
+        return "No downloadable image found for that message. Use a known attachment ID, or ask the user to reply to the image or resend it."
 
     answer = await analyze(question, images)
     return answer[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."

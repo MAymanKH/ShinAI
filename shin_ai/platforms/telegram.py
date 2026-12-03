@@ -160,6 +160,35 @@ class TelegramPlatform(PlatformAdapter):
             logger.error("Error getting message on Telegram: %s", e)
         return None
 
+    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
+        if message.chat.type != "SUPERGROUP":
+            return []
+        chat_id = int(message.chat.id)
+        before_id = int(message.id)
+        ids = list(range(before_id - 1, max(0, before_id - 31), -1))
+        if not ids:
+            return []
+        try:
+            messages = await self.client.get_messages(chat_id, ids, replies=0)
+        except Exception as error:
+            logger.warning("Telegram recent media lookup failed (%s)", type(error).__name__)
+            return []
+        matches = [
+            self.to_unified_message(native)
+            for native in messages
+            if native.chat
+            and native.chat.id == chat_id
+            and native.id in ids
+            and (native.photo or native.sticker or native.voice or native.audio)
+        ]
+        logger.info(
+            "Telegram recent media lookup — checked=%d attachments=%d",
+            len(ids),
+            len(matches),
+            extra={"event_name": "media.history_lookup"},
+        )
+        return sorted(matches, key=lambda target: int(target.id), reverse=True)
+
     async def get_user_by_username(self, username: str) -> UnifiedUser | None:
         try:
             user = await self.client.get_users(username)

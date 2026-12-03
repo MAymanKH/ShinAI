@@ -152,6 +152,10 @@ class PlatformAdapter(ABC):
         """Download media into memory. Return empty bytes if it exceeds max_bytes."""
         pass
 
+    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
+        """Return recent media metadata the platform can fetch for this chat."""
+        return []
+
     @abstractmethod
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
         """Fetches a specific message."""

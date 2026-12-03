@@ -1,5 +1,6 @@
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from shin_ai.core.chat_tools import dispatch_tool
@@ -26,6 +27,7 @@ class _Platform:
 
     def __init__(self):
         self.get_message = AsyncMock(return_value=None)
+        self.get_recent_media_before = AsyncMock(return_value=[])
         self.download_media = AsyncMock(
             side_effect=lambda media, *, max_bytes: f"content-{media.id}".encode()
         )
@@ -78,6 +80,31 @@ def test_image_loader_uses_attachment_from_inline_quote_without_platform_fetch()
 
     assert [image["bytes"] for image in images] == [b"content-sticker"]
     platform.get_message.assert_not_awaited()
+
+
+def test_telegram_finds_photo_when_only_trigger_is_buffered(monkeypatch) -> None:
+    from shin_ai.platforms.telegram import TelegramPlatform
+
+    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    trigger = _message(100, text="Read the photo")
+    trigger.chat.type = "SUPERGROUP"
+    photo = _message(97, photo=UnifiedMedia("PHOTO", "photo"))
+    photo.chat.type = "SUPERGROUP"
+    foreign_photo = _message(99, photo=UnifiedMedia("PHOTO", "other"))
+    foreign_photo.chat.id = 2
+    empty = SimpleNamespace(chat=None)
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[foreign_photo, empty, photo]))
+    platform = TelegramPlatform(client)
+    monkeypatch.setattr(platform, "to_unified_message", lambda message: message)
+    download = AsyncMock(return_value=b"photo contents")
+    monkeypatch.setattr(platform, "download_media", download)
+    context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
+
+    images = asyncio.run(load_chat_images(platform, trigger))
+
+    client.get_messages.assert_awaited_once_with(1, list(range(99, 69, -1)), replies=0)
+    assert [image["position"] for image in images] == ["Message ID 97"]
+    assert download.await_args.args == (photo.photo,)
 
 
 def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> None:

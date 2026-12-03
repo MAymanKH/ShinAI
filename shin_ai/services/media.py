@@ -96,6 +96,10 @@ async def _recent_candidates(
         if target and _same_chat(target, msg):
             yield target
 
+    for target in await platform.get_recent_media_before(msg):
+        if str(target.id) not in seen and _same_chat(target, msg):
+            yield target
+
 
 async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) -> bytes:
     async with asyncio.timeout(get_settings().runtime.media_download_timeout_seconds):
