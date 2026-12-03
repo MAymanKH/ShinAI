@@ -43,11 +43,15 @@ from shin_ai.settings import get_settings
 from shin_ai.stylers.style_retriever import get_style_examples
 from shin_ai.utils.context_manager import (
     RecentContextStats,
+    buffered_chat_messages,
     compact_user_id,
     get_recent_context_with_stats,
+    is_chat_history_hydrated,
+    mark_chat_history_hydrated,
     mentioned_user_labels,
     mentioned_users,
     reply_parent_id,
+    seed_chat_history,
 )
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 from shin_ai.utils.memory import retrieve_familiarity, retrieve_memories, retrieve_named_group_familiarity
@@ -316,6 +320,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         return "skipped", "trivial_message"
 
     prompt = extract_prompt(msg)
+    await _hydrate_cold_context(platform, msg)
     if _should_use_speculative_reply(msg):
         preflight_stats = _safe_recent_context(platform, msg, max_chars=2_000, max_messages=6)
         if not await _passes_speculative_preflight(msg, prompt, preflight_stats.rendered):
@@ -336,6 +341,39 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         target_instructions=_build_target_instructions(msg),
         context_stats=context_stats,
     )
+
+
+async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
+    """Backfill recent messages once after startup when a chat buffer has no prior turns."""
+    scope = getattr(platform, "coordination_scope", None)
+    try:
+        if is_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope):
+            return
+        buffered = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=scope)
+        prior_count = sum(1 for entry in buffered if str(entry.get("msg_id")) != str(msg.id))
+        if prior_count > 0:
+            mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
+            return
+        fetcher = getattr(platform, "get_recent_messages_before", None)
+        if not callable(fetcher):
+            mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
+            return
+        fetched = await fetcher(msg, limit=30)
+        mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
+        seeded = seed_chat_history(
+            msg.platform,
+            msg.chat.id,
+            [item for item in fetched if str(item.id) != str(msg.id)],
+            coordination_scope=scope,
+        )
+        if seeded:
+            logger.info(
+                "Cold context hydrated — seeded=%d",
+                seeded,
+                extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
+            )
+    except Exception as error:
+        logger.warning("Cold context hydration skipped: %s", error)
 
 
 def _safe_recent_context(

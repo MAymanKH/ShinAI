@@ -107,6 +107,88 @@ def test_telegram_finds_photo_when_only_trigger_is_buffered(monkeypatch) -> None
     assert download.await_args.args == (photo.photo,)
 
 
+def test_trigger_message_id_still_falls_back_to_recent_album_and_image_documents(monkeypatch) -> None:
+    from shin_ai.platforms.telegram import TelegramPlatform
+
+    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    trigger = _message(105, text="Read the photos")
+    trigger.chat.type = "GROUP"
+    older = _message(90, photo=UnifiedMedia("PHOTO", "old"), media_group_id="album-old")
+    older.chat.type = "GROUP"
+    pic1 = _message(101, photo=UnifiedMedia("PHOTO", "p1"), media_group_id="album-1")
+    pic1.chat.type = "GROUP"
+    pic2 = _message(102, photo=UnifiedMedia("PHOTO", "p2"), media_group_id="album-1")
+    pic2.chat.type = "GROUP"
+    pic3 = _message(
+        103,
+        document=UnifiedMedia("DOCUMENT", "doc-img", mime_type="image/png", size_bytes=1024),
+        media_group_id="album-1",
+    )
+    pic3.chat.type = "GROUP"
+
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[older, pic1, pic2, pic3]))
+    platform = TelegramPlatform(client)
+    monkeypatch.setattr(platform, "to_unified_message", lambda message: message)
+    monkeypatch.setattr(
+        platform, "download_media", AsyncMock(side_effect=lambda m, **_: f"bytes-{m.id}".encode())
+    )
+
+    # Passing the trigger message's own ID ("105") falls back to the recent album (chronological order).
+    images = asyncio.run(load_chat_images(platform, trigger, message_id="105"))
+    assert [image["position"] for image in images] == [
+        "Message ID 101",
+        "Message ID 102",
+        "Message ID 103",
+    ]
+    assert [image["bytes"] for image in images] == [b"bytes-p1", b"bytes-p2", b"bytes-doc-img"]
+    assert images[2]["mime_type"] == "image/png"
+
+
+def test_cold_context_hydrates_once_and_preserves_anonymous_sender_and_image_docs(monkeypatch) -> None:
+    from shin_ai.core import handler
+    from shin_ai.platforms.telegram import TelegramPlatform
+
+    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    raw_anon_photo = SimpleNamespace(
+        id=98,
+        chat=SimpleNamespace(id=1, title="Giga Chat", type="ChatType.SUPERGROUP"),
+        from_user=None,
+        sender_chat=SimpleNamespace(id=-1001, username="gigachat", title="Giga Chat"),
+        text=None,
+        caption=None,
+        date=None,
+        mentioned=False,
+        reply_to_message_id=None,
+        reply_to_message=None,
+        photo=None,
+        sticker=None,
+        video=None,
+        animation=None,
+        voice=None,
+        audio=None,
+        document=SimpleNamespace(file_id="doc-1", mime_type="image/png", file_size=512),
+        media_group_id="grp-9",
+        entities=None,
+        caption_entities=None,
+    )
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[raw_anon_photo]))
+    platform = TelegramPlatform(client)
+    trigger = _message(100, text="Read the photo above")
+    trigger.chat.type = "SUPERGROUP"
+    context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
+
+    asyncio.run(handler._hydrate_cold_context(platform, trigger))
+    rendered, _ = context_manager.get_recent_context(
+        "telegram", trigger.chat.id, trigger.id, coordination_scope=platform.coordination_scope
+    )
+    assert "(id:98) Giga Chat (@gigachat) [u:-1001] [photo]" in rendered
+    assert client.get_messages.await_count == 1
+
+    # Second call for the same chat does not re-query Telegram.
+    asyncio.run(handler._hydrate_cold_context(platform, trigger))
+    assert client.get_messages.await_count == 1
+
+
 def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> None:
     monkeypatch.setattr(context_manager, "_context_buffer", None)
     platform = _Platform()

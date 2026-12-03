@@ -96,9 +96,12 @@ async def _recent_candidates(
         if target and _same_chat(target, msg):
             yield target
 
-    for target in await platform.get_recent_media_before(msg):
-        if str(target.id) not in seen and _same_chat(target, msg):
-            yield target
+    fetcher = getattr(platform, "get_recent_media_before", None)
+    if callable(fetcher):
+        for target in await fetcher(msg):
+            if str(target.id) not in seen and _same_chat(target, msg):
+                seen.add(str(target.id))
+                yield target
 
 
 async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) -> bytes:
@@ -106,12 +109,31 @@ async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) 
         return await platform.download_media(media, max_bytes=limit)
 
 
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
 def _image_handle(msg: UnifiedMessage) -> UnifiedMedia | None:
     if msg.photo:
         return msg.photo
     if msg.sticker and not msg.sticker.is_animated and not msg.sticker.is_video:
         return msg.sticker
+    if msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES:
+        return msg.document
     return None
+
+
+def _is_same_image_burst(anchor: UnifiedMessage, candidate: UnifiedMessage) -> bool:
+    if anchor.media_group_id is not None:
+        return candidate.media_group_id == anchor.media_group_id
+    if candidate.media_group_id is not None:
+        return False
+    anchor_sender = anchor.from_user.id if anchor.from_user else None
+    candidate_sender = candidate.from_user.id if candidate.from_user else None
+    if anchor_sender is None or anchor_sender != candidate_sender:
+        return False
+    if anchor.date > 0 and candidate.date > 0:
+        return abs(anchor.date - candidate.date) <= 60
+    return False
 
 
 async def load_chat_images(
@@ -119,38 +141,45 @@ async def load_chat_images(
     msg: UnifiedMessage,
     message_id: str | None = None,
 ) -> list[dict]:
-    """Load images from the selected message, reply chain, or most recent image."""
+    """Load images from the selected message, reply chain, or most recent image/album."""
     limits = get_settings().runtime
     images = []
     retained_bytes = 0
 
-    async def append_image(target: UnifiedMessage) -> None:
+    async def append_image(target: UnifiedMessage) -> bool:
         nonlocal retained_bytes
         handle = _image_handle(target)
         if handle is None:
-            return
+            return False
         max_bytes = min(limits.media_max_file_bytes, limits.media_max_total_bytes - retained_bytes)
-        if handle.size_bytes is not None and handle.size_bytes > max_bytes:
-            return
+        if max_bytes <= 0 or (handle.size_bytes is not None and handle.size_bytes > max_bytes):
+            return False
         try:
             content = await _download(platform, handle, max_bytes)
         except Exception:
             logger.exception("Image download failed", extra={"event_name": "media.download_failed"})
-            return
+            return False
         if not content or len(content) > max_bytes:
-            return
+            return False
 
         sender = target.from_user
+        is_photo = bool(target.photo or target.document)
         images.append(
             {
                 "bytes": content,
-                "mime_type": handle.mime_type or ("image/jpeg" if target.photo else "image/webp"),
+                "mime_type": handle.mime_type or ("image/jpeg" if is_photo else "image/webp"),
                 "sender": (sender.username or sender.first_name) if sender else "Unknown",
                 "position": f"Message ID {target.id}",
-                "media_type": "photo" if target.photo else "sticker",
+                "media_type": "photo" if is_photo else "sticker",
             }
         )
         retained_bytes += len(content)
+        return True
+
+    # If the model passed the triggering message's own ID, treat it like an omitted ID
+    # so a text trigger right below a photo still falls back to recent attachments.
+    if message_id is not None and str(message_id) == str(msg.id):
+        message_id = None
 
     if message_id is not None:
         target = await _explicit_message(platform, msg, message_id)
@@ -167,16 +196,24 @@ async def load_chat_images(
         if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
             break
     if not images:
+        anchor: UnifiedMessage | None = None
         async for target in _recent_candidates(platform, msg, seen):
-            await append_image(target)
-            if images:
+            if anchor is not None and not _is_same_image_burst(anchor, target):
                 break
+            if await append_image(target) and anchor is None:
+                anchor = target
+            if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
+                break
+        if len(images) > 1:
+            images.reverse()
     return images
 
 
 async def _audio_target(
     platform: PlatformAdapter, msg: UnifiedMessage, message_id: str | None
 ) -> UnifiedMessage | None:
+    if message_id is not None and str(message_id) == str(msg.id):
+        message_id = None
     start = msg if message_id is None else await _explicit_message(platform, msg, message_id)
     if start is None:
         return None

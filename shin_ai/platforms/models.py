@@ -71,6 +71,7 @@ class UnifiedMessage:
     voice: UnifiedMedia | None = None
     audio: UnifiedMedia | None = None
     document: UnifiedMedia | None = None
+    media_group_id: str | None = None
 
     # Entities
     entities: list[UnifiedMessageEntity] = field(default_factory=list)

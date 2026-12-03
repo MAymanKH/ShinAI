@@ -15,6 +15,12 @@ from shin_ai.platforms.models import (
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+def _is_image_document(media: UnifiedMedia | None) -> bool:
+    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
+
 
 class TelegramPlatform(PlatformAdapter):
     def __init__(self, client: Client):
@@ -160,32 +166,69 @@ class TelegramPlatform(PlatformAdapter):
             logger.error("Error getting message on Telegram: %s", e)
         return None
 
-    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
-        if message.chat.type != "SUPERGROUP":
+    async def get_recent_messages_before(
+        self, message: UnifiedMessage, *, limit: int = 30
+    ) -> list[UnifiedMessage]:
+        if str(message.chat.type).upper() not in {"SUPERGROUP", "GROUP", "PRIVATE"}:
             return []
-        chat_id = int(message.chat.id)
-        before_id = int(message.id)
-        ids = list(range(before_id - 1, max(0, before_id - 31), -1))
+        try:
+            chat_id = int(message.chat.id)
+            before_id = int(message.id)
+        except (TypeError, ValueError):
+            return []
+        count = max(1, min(limit, 50))
+        ids = list(range(before_id - 1, max(0, before_id - 1 - count), -1))
         if not ids:
             return []
         try:
-            messages = await self.client.get_messages(chat_id, ids, replies=0)
+            raw_messages = await self.client.get_messages(chat_id, ids, replies=0)
         except Exception as error:
-            logger.warning("Telegram recent media lookup failed (%s)", type(error).__name__)
+            logger.warning("Telegram recent history lookup failed (%s)", type(error).__name__)
             return []
-        matches = [
+        if raw_messages is None:
+            return []
+        messages = raw_messages if isinstance(raw_messages, (list, tuple)) else [raw_messages]
+        id_set = set(ids)
+        unified = [
             self.to_unified_message(native)
             for native in messages
-            if native.chat
+            if native
+            and not getattr(native, "empty", False)
+            and getattr(native, "chat", None)
             and native.chat.id == chat_id
-            and native.id in ids
-            and (native.photo or native.sticker or native.voice or native.audio)
+            and native.id in id_set
+        ]
+        unified.sort(key=lambda target: int(target.id))
+        logger.info(
+            "Telegram recent history lookup — checked=%d found=%d",
+            len(ids),
+            len(unified),
+            extra={
+                "event_name": "telegram.history_lookup",
+                "event_fields": {"checked": len(ids), "found": len(unified)},
+            },
+        )
+        return unified
+
+    async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
+        recent = await self.get_recent_messages_before(message, limit=30)
+        matches = [
+            target
+            for target in recent
+            if target.photo
+            or target.sticker
+            or target.voice
+            or target.audio
+            or _is_image_document(target.document)
         ]
         logger.info(
             "Telegram recent media lookup — checked=%d attachments=%d",
-            len(ids),
+            len(recent),
             len(matches),
-            extra={"event_name": "media.history_lookup"},
+            extra={
+                "event_name": "media.history_lookup",
+                "event_fields": {"checked": len(recent), "attachments": len(matches)},
+            },
         )
         return sorted(matches, key=lambda target: int(target.id), reverse=True)
 
@@ -267,7 +310,16 @@ class TelegramPlatform(PlatformAdapter):
                 is_self=msg.from_user.is_self,
                 last_name=getattr(msg.from_user, "last_name", None),
             )
+        elif getattr(msg, "sender_chat", None):
+            sender_chat = msg.sender_chat
+            from_user = UnifiedUser(
+                id=sender_chat.id,
+                username=getattr(sender_chat, "username", None),
+                first_name=getattr(sender_chat, "title", None) or "Channel",
+                is_self=False,
+            )
 
+        media_group_id = getattr(msg, "media_group_id", None)
         unified_msg = UnifiedMessage(
             platform=self.platform_name,
             id=msg.id,
@@ -276,6 +328,7 @@ class TelegramPlatform(PlatformAdapter):
             text=msg.text,
             caption=msg.caption,
             date=msg.date.timestamp() if msg.date else 0.0,
+            media_group_id=str(media_group_id) if media_group_id is not None else None,
             native_msg=msg,
         )
 
@@ -318,7 +371,11 @@ class TelegramPlatform(PlatformAdapter):
             )
         if msg.document:
             unified_msg.document = UnifiedMedia(
-                type="DOCUMENT", id=msg.document.file_id, native_obj=msg.document
+                type="DOCUMENT",
+                id=msg.document.file_id,
+                mime_type=getattr(msg.document, "mime_type", None),
+                native_obj=msg.document,
+                size_bytes=getattr(msg.document, "file_size", None),
             )
 
         # Handle entities

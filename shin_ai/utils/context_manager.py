@@ -20,6 +20,7 @@ class _ChatContext:
     last_access: float
     next_seq: int = 0
     render_anchor: int = 0
+    hydrated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +107,66 @@ class ContextBuffer:
         context = self._chats.get(chat_key)
         if context is not None:
             context.render_anchor = anchor
+
+    def is_hydrated(self, chat_key: str) -> bool:
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        return bool(context and context.hydrated)
+
+    def mark_hydrated(self, chat_key: str) -> None:
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        if context is None:
+            context = _ChatContext(deque(maxlen=self.messages_per_chat), now, hydrated=True)
+            self._chats[chat_key] = context
+        else:
+            context.hydrated = True
+            context.last_access = now
+        self._chats.move_to_end(chat_key)
+        self._prune(now)
+
+    def prepend_missing(self, chat_key: str, entries: list[dict]) -> int:
+        if not entries:
+            return 0
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        if context is None:
+            context = _ChatContext(deque(maxlen=self.messages_per_chat), now)
+            self._chats[chat_key] = context
+
+        existing_items = [entry for _, entry in context.messages]
+        existing_ids = {
+            str(entry.get("msg_id")) for entry in existing_items if entry.get("msg_id") is not None
+        }
+        to_prepend: list[dict] = []
+        for entry in entries:
+            msg_id = entry.get("msg_id")
+            if msg_id is not None and str(msg_id) in existing_ids:
+                continue
+            stored = dict(entry)
+            text = stored.get("text")
+            if isinstance(text, str) and len(text) > self.max_text_chars:
+                stored["text"] = text[: self.max_text_chars]
+            if msg_id is not None:
+                existing_ids.add(str(msg_id))
+            to_prepend.append(stored)
+
+        if not to_prepend:
+            return 0
+
+        combined = (to_prepend + existing_items)[-self.messages_per_chat :]
+        context.messages = deque(
+            ((idx, item) for idx, item in enumerate(combined)), maxlen=self.messages_per_chat
+        )
+        context.next_seq = len(combined)
+        context.render_anchor = 0
+        context.last_access = now
+        self._chats.move_to_end(chat_key)
+        self._prune(now)
+        return len(to_prepend)
 
 
 _context_buffer: ContextBuffer | None = None
@@ -199,26 +260,30 @@ def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
     return msg.reply_to_message.id if msg.reply_to_message else None
 
 
-def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | None = None) -> None:
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+def _build_message_entry(msg: UnifiedMessage) -> dict | None:
     if not msg.chat or not msg.from_user:
-        return
+        return None
 
     compact_uid = compact_user_id(msg.from_user.id)
     user_name = msg.from_user.full_name or msg.from_user.first_name
     if msg.from_user.username and msg.from_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{msg.from_user.username})"
 
+    is_image_doc = bool(msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
     sticker = f"sticker {msg.sticker.emoji or ''}".strip() if msg.sticker else None
     media_types = tuple(
         label
         for label, present in (
-            ("photo", msg.photo),
+            ("photo", msg.photo or is_image_doc),
             (sticker, msg.sticker),
             ("video", msg.video),
             ("animation", msg.animation),
             ("voice", msg.voice),
             ("audio", msg.audio),
-            ("document", msg.document),
+            ("document", msg.document and not is_image_doc),
         )
         if present
     )
@@ -226,21 +291,52 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
     parent_id = reply_parent_id(msg)
     parent_author = parent.from_user if parent else None
 
-    _get_buffer().append(
-        _get_chat_key(msg.platform, msg.chat.id, coordination_scope),
-        {
-            "platform": msg.platform,
-            "msg_id": msg.id,
-            "user_id": msg.from_user.id,
-            "user_name": user_name,
-            "text": msg.text or msg.caption or "",
-            "media_types": media_types,
-            "reply_to_id": parent_id,
-            "reply_to_user_id": parent_author.id if parent_author else None,
-            "mentioned_users": mentioned_users(msg),
-            "timestamp": msg.date or time.time(),
-        },
-    )
+    entry = {
+        "platform": msg.platform,
+        "msg_id": msg.id,
+        "user_id": msg.from_user.id,
+        "user_name": user_name,
+        "text": msg.text or msg.caption or "",
+        "media_types": media_types,
+        "reply_to_id": parent_id,
+        "reply_to_user_id": parent_author.id if parent_author else None,
+        "mentioned_users": mentioned_users(msg),
+        "timestamp": msg.date or time.time(),
+    }
+    if msg.from_user.is_self:
+        entry["is_bot"] = True
+    return entry
+
+
+def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | None = None) -> None:
+    entry = _build_message_entry(msg)
+    if entry is None:
+        return
+    _get_buffer().append(_get_chat_key(msg.platform, msg.chat.id, coordination_scope), entry)
+
+
+def is_chat_history_hydrated(
+    platform: str, chat_id: int | str, *, coordination_scope: str | None = None
+) -> bool:
+    return _get_buffer().is_hydrated(_get_chat_key(platform, chat_id, coordination_scope))
+
+
+def mark_chat_history_hydrated(
+    platform: str, chat_id: int | str, *, coordination_scope: str | None = None
+) -> None:
+    _get_buffer().mark_hydrated(_get_chat_key(platform, chat_id, coordination_scope))
+
+
+def seed_chat_history(
+    platform: str,
+    chat_id: int | str,
+    messages: list[UnifiedMessage],
+    *,
+    coordination_scope: str | None = None,
+) -> int:
+    """Prepend backfilled chronological messages into a cold chat buffer."""
+    entries = [entry for item in messages if (entry := _build_message_entry(item)) is not None]
+    return _get_buffer().prepend_missing(_get_chat_key(platform, chat_id, coordination_scope), entries)
 
 
 def add_bot_message_to_context(

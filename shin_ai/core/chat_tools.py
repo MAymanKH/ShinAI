@@ -350,13 +350,24 @@ async def dispatch_tool(
         return "Invalid tool arguments. Expected an object.", None
 
     started = time.monotonic()
+    arg_summary = {
+        key: args[key]
+        for key in ("message_id", "media_type", "all_chats", "limit")
+        if key in args and args[key] is not None
+    }
     logger.info(
-        "Tool requested (provider=%s tool=%s)",
+        "Tool requested (provider=%s tool=%s args=%s)",
         provider_name,
         tool_name,
+        sorted(args),
         extra={
             "event_name": "tool.requested",
-            "event_fields": {"provider": provider_name, "tool": tool_name},
+            "event_fields": {
+                "provider": provider_name,
+                "tool": tool_name,
+                "arg_keys": sorted(args),
+                **arg_summary,
+            },
         },
     )
     try:
