@@ -16,8 +16,21 @@ from shin_ai.utils.chat_identity import chat_scope_key
 
 @dataclass(slots=True)
 class _ChatContext:
-    messages: deque[dict]
+    messages: deque[tuple[int, dict]]
     last_access: float
+    next_seq: int = 0
+    render_anchor: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RecentContextStats:
+    rendered: str
+    complete_ids: set[str]
+    included_messages: int
+    buffered_messages: int
+    excerpted_messages: int
+    render_anchor: int
+    chars: int
 
 
 class ContextBuffer:
@@ -62,7 +75,9 @@ class ContextBuffer:
         text = stored_entry.get("text")
         if isinstance(text, str) and len(text) > self.max_text_chars:
             stored_entry["text"] = text[: self.max_text_chars]
-        context.messages.append(stored_entry)
+        seq = context.next_seq
+        context.next_seq += 1
+        context.messages.append((seq, stored_entry))
         context.last_access = now
         self._chats.move_to_end(chat_key)
         self._prune(now)
@@ -75,11 +90,28 @@ class ContextBuffer:
             return []
         context.last_access = now
         self._chats.move_to_end(chat_key)
-        return list(context.messages)
+        return [entry for _, entry in context.messages]
+
+    def snapshot_for_render(self, chat_key: str) -> tuple[list[tuple[int, dict]], int]:
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        if context is None:
+            return [], 0
+        context.last_access = now
+        self._chats.move_to_end(chat_key)
+        return list(context.messages), context.render_anchor
+
+    def set_render_anchor(self, chat_key: str, anchor: int) -> None:
+        context = self._chats.get(chat_key)
+        if context is not None:
+            context.render_anchor = anchor
 
 
 _context_buffer: ContextBuffer | None = None
 RECENT_CONTEXT_MAX_CHARS = 12_000
+_OLDER_EXCERPT_CHARS = 140
+_RECENT_EXPAND_COUNT = 6
 
 
 def _get_buffer() -> ContextBuffer:
@@ -106,14 +138,35 @@ def _get_chat_key(platform: str, chat_id: int | str, coordination_scope: str | N
     return chat_scope_key(coordination_scope or platform, platform, chat_id)
 
 
+def compact_user_id(user_id: int | str) -> str:
+    """Shorten standard WhatsApp JIDs while preserving unique user identity."""
+    raw = str(user_id)
+    if raw.endswith("@s.whatsapp.net"):
+        return raw.removesuffix("@s.whatsapp.net")
+    return raw
+
+
+def _slice_utf16(text: str, offset: int, length: int) -> str:
+    if not text or offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    chunk = encoded[offset * 2 : (offset + length) * 2]
+    return chunk.decode("utf-16-le", errors="ignore")
+
+
 def mentioned_users(msg: UnifiedMessage) -> list[str]:
-    return list(
-        dict.fromkeys(
-            str(entity.user.id)
-            for entity in msg.entities + msg.caption_entities
-            if entity.type in {"MENTION", "TEXT_MENTION"} and entity.user is not None
-        )
-    )
+    extracted: list[str] = []
+    for entities, source in ((msg.entities, msg.text or ""), (msg.caption_entities, msg.caption or "")):
+        for entity in entities:
+            if entity.type not in {"MENTION", "TEXT_MENTION"}:
+                continue
+            if entity.user is not None:
+                extracted.append(compact_user_id(entity.user.id))
+            elif entity.type == "MENTION":
+                handle = _slice_utf16(source, entity.offset, entity.length).strip()
+                if handle.startswith("@") and len(handle) > 1:
+                    extracted.append(handle)
+    return list(dict.fromkeys(extracted))
 
 
 def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
@@ -126,8 +179,9 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
     if not msg.chat or not msg.from_user:
         return
 
-    user_name = msg.from_user.first_name
-    if msg.from_user.username:
+    compact_uid = compact_user_id(msg.from_user.id)
+    user_name = msg.from_user.full_name or msg.from_user.first_name
+    if msg.from_user.username and msg.from_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{msg.from_user.username})"
 
     sticker = f"sticker {msg.sticker.emoji or ''}".strip() if msg.sticker else None
@@ -181,8 +235,9 @@ def add_bot_message_to_context(
     if not bot_user:
         return
 
-    user_name = bot_user.first_name or "Bot"
-    if bot_user.username:
+    compact_uid = compact_user_id(bot_user.id)
+    user_name = bot_user.full_name or bot_user.first_name or "Bot"
+    if bot_user.username and bot_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{bot_user.username})"
     _get_buffer().append(
         _get_chat_key(platform, chat_id, coordination_scope),
@@ -224,13 +279,14 @@ def _history_header(message: dict) -> str:
     except (OSError, OverflowError, TypeError, ValueError):
         time_string = "?"
     name = "you" if message.get("is_bot") else " ".join(message["user_name"].split())[:80]
-    fields = [time_string, f"(id:{message['msg_id']})", f"{name} [u:{message['user_id']}]"]
+    uid = compact_user_id(message["user_id"])
+    fields = [time_string, f"(id:{message['msg_id']})", f"{name} [u:{uid}]"]
     if message["reply_to_id"] is not None:
         fields.append(f"reply:{message['reply_to_id']}")
     if message.get("reply_to_user_id") is not None:
-        fields.append(f"to:u:{message['reply_to_user_id']}")
+        fields.append(f"to:u:{compact_user_id(message['reply_to_user_id'])}")
     if mentions := message.get("mentioned_users"):
-        fields.append(f"mentions:{','.join(mentions[:8])}")
+        fields.append(f"mentions:{','.join(compact_user_id(item) for item in mentions[:8])}")
     if media := message["media_types"]:
         fields.append(f"[{', '.join(media)}]")
     return " ".join(fields)
@@ -240,7 +296,7 @@ def _history_line(header: str, text: str, limit: int) -> str:
     return f"{header} {json.dumps(text_excerpt(text, limit), ensure_ascii=False)}" if text else header
 
 
-def get_recent_context(
+def get_recent_context_with_stats(
     platform: str,
     chat_id: int | str,
     current_msg_id: int | str | None = None,
@@ -248,9 +304,28 @@ def get_recent_context(
     coordination_scope: str | None = None,
     max_chars: int = RECENT_CONTEXT_MAX_CHARS,
     max_messages: int | None = None,
-) -> tuple[str, set[str]]:
-    """Render chronological history and return the IDs whose text appears in full."""
-    messages = buffered_chat_messages(platform, chat_id, coordination_scope=coordination_scope)
+) -> RecentContextStats:
+    """Render chronological history with cache-stable windowing and return render stats."""
+    buffer = _get_buffer()
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope)
+    sequenced, anchor = buffer.snapshot_for_render(chat_key)
+    buffered_count = len(sequenced)
+
+    if max_messages is None and sequenced:
+        oldest_seq = sequenced[0][0]
+        if oldest_seq > anchor:
+            # Advance the rendered window in fixed strides so consecutive turns share
+            # a stable prefix instead of shifting line 1 on every rollover message.
+            stride = max(1, min(16, buffer.messages_per_chat // 3))
+            anchor = ((oldest_seq + stride - 1) // stride) * stride
+            max_anchor = sequenced[-1][0]
+            if anchor > max_anchor:
+                anchor = oldest_seq
+            buffer.set_render_anchor(chat_key, anchor)
+        messages = [entry for seq, entry in sequenced if seq >= anchor]
+    else:
+        messages = [entry for _, entry in sequenced]
+
     rows = []
     seen = {str(current_msg_id)} if current_msg_id is not None else set()
     remaining = max_chars
@@ -263,7 +338,8 @@ def get_recent_context(
         seen.add(message_id)
         header = _history_header(message)
         text = message["text"]
-        limit = min(len(text), 120)
+        base_limit = 120 if len(rows) < _RECENT_EXPAND_COUNT else _OLDER_EXCERPT_CHARS
+        limit = min(len(text), base_limit)
         line = _history_line(header, text, limit)
         if len(line) + 1 > remaining:
             break
@@ -274,28 +350,69 @@ def get_recent_context(
         full_lines = [_history_line(header, text, len(text)) for _, header, text, _, _ in reversed(rows)]
         full_history = "\n".join(full_lines)
         if len(full_history) <= max_chars:
-            return full_history, {message_id for message_id, *_ in rows}
+            return RecentContextStats(
+                rendered=full_history,
+                complete_ids={message_id for message_id, *_ in rows},
+                included_messages=len(rows),
+                buffered_messages=buffered_count,
+                excerpted_messages=0,
+                render_anchor=anchor,
+                chars=len(full_history),
+            )
 
     lines = []
     complete_ids = set()
-    recent_count = min(6, len(rows))
+    recent_count = min(_RECENT_EXPAND_COUNT, len(rows))
     for index, (message_id, header, text, limit, line) in enumerate(rows):
-        # Reserve a place for older turns before giving more room to recent ones.
-        allowance = remaining // max(1, recent_count - index)
-        target = min(len(text), 1_200 if index < recent_count else 400, limit + allowance)
-        if target > limit:
-            expanded = _history_line(header, text, target)
-            growth = len(expanded) - len(line)
-            if growth > allowance:
-                target = limit + (target - limit) * allowance // growth
+        # Keep older turns at a fixed deterministic excerpt so their bytes stay
+        # identical across turns; spend remaining budget on the newest turns only.
+        if index < recent_count:
+            allowance = remaining // max(1, recent_count - index)
+            target = min(len(text), 1_200, limit + allowance)
+            if target > limit:
                 expanded = _history_line(header, text, target)
-            if len(expanded) - len(line) <= allowance:
-                remaining -= len(expanded) - len(line)
-                limit, line = target, expanded
+                growth = len(expanded) - len(line)
+                if growth > allowance:
+                    target = limit + (target - limit) * allowance // growth
+                    expanded = _history_line(header, text, target)
+                if len(expanded) - len(line) <= allowance:
+                    remaining -= len(expanded) - len(line)
+                    limit, line = target, expanded
         if limit == len(text):
             complete_ids.add(message_id)
         lines.append(line)
-    return "\n".join(reversed(lines)), complete_ids
+
+    rendered = "\n".join(reversed(lines))
+    return RecentContextStats(
+        rendered=rendered,
+        complete_ids=complete_ids,
+        included_messages=len(rows),
+        buffered_messages=buffered_count,
+        excerpted_messages=len(rows) - len(complete_ids),
+        render_anchor=anchor,
+        chars=len(rendered),
+    )
+
+
+def get_recent_context(
+    platform: str,
+    chat_id: int | str,
+    current_msg_id: int | str | None = None,
+    *,
+    coordination_scope: str | None = None,
+    max_chars: int = RECENT_CONTEXT_MAX_CHARS,
+    max_messages: int | None = None,
+) -> tuple[str, set[str]]:
+    """Render chronological history and return the IDs whose text appears in full."""
+    stats = get_recent_context_with_stats(
+        platform,
+        chat_id,
+        current_msg_id,
+        coordination_scope=coordination_scope,
+        max_chars=max_chars,
+        max_messages=max_messages,
+    )
+    return stats.rendered, stats.complete_ids
 
 
 def _recent_media(
@@ -381,8 +498,10 @@ def search_chat_history(
         position = text.casefold().find(query)
         if position == -1:
             continue
-        if sender_filter and sender_filter not in entry["user_name"].casefold():
-            continue
+        if sender_filter:
+            sender_text = f"{entry['user_name']} {compact_user_id(entry['user_id'])}".casefold()
+            if sender_filter not in sender_text:
+                continue
         snippet_start = max(0, min(position - 80, len(text) - 600))
         results.append(_history_match(entry, text[snippet_start : snippet_start + 600]))
         if len(results) == limit:

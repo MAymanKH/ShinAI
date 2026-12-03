@@ -150,3 +150,121 @@ def test_preflight_keeps_six_turns_within_the_smaller_prompt_budget(monkeypatch)
     assert len(rendered) <= 2_000
     assert len(rendered.splitlines()) == 6
     assert "(id:4)" in rendered.splitlines()[0]
+
+
+def test_rollover_window_preserves_stable_prefix_across_consecutive_turns(monkeypatch):
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=50, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+    chat = UnifiedChat(1, "Group", "GROUP")
+    user = UnifiedUser(10, "alex", "Alex", False)
+
+    for message_id in range(1, 52):
+        context_manager.add_message_to_context(
+            UnifiedMessage("telegram", message_id, chat, user, text=f"Short message {message_id}"),
+            coordination_scope="test",
+        )
+
+    first, _ = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")
+    first_lines = first.splitlines()
+    # After rollover at message 51, stride-aligned anchor drops the oldest stride once.
+    assert len(first_lines) == 35
+
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 52, chat, user, text="Short message 52"),
+        coordination_scope="test",
+    )
+    second, _ = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")
+    assert second.startswith(first + "\n")
+    assert len(second.splitlines()) == 36
+
+    # Earlier messages evicted from the anchored window remain searchable while in the buffer.
+    trigger = UnifiedMessage("telegram", 999, chat, user, text="find old")
+    matches = context_manager.search_chat_history(trigger, "Short message 8", coordination_scope="test")
+    assert [m["message_id"] for m in matches] == ["8"]
+    assert context_manager.get_chat_history_message(trigger, "8", coordination_scope="test")[0]["text"] == (
+        "Short message 8"
+    )
+
+
+def test_over_budget_older_lines_stay_byte_identical_across_turns(monkeypatch):
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=50, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+    chat = UnifiedChat(1, "Group", "GROUP")
+    user = UnifiedUser(10, "alex", "Alex", False)
+
+    for message_id in range(1, 35):
+        context_manager.add_message_to_context(
+            UnifiedMessage("telegram", message_id, chat, user, text=f"Msg {message_id}: " + "word " * 120),
+            coordination_scope="test",
+        )
+
+    first_lines = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")[
+        0
+    ].splitlines()
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 35, chat, user, text="Msg 35: " + "word " * 120),
+        coordination_scope="test",
+    )
+    second_lines = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")[
+        0
+    ].splitlines()
+    # Everything before the 6-message expansion tail stays identical across consecutive turns.
+    assert first_lines[:-6] == second_lines[: len(first_lines) - 6]
+
+
+def test_whatsapp_headers_compact_jids_and_keep_phone_searchable(monkeypatch):
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=50, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+    chat = UnifiedChat("120363000@g.us", "Friends", "GROUP")
+    nora = UnifiedUser("12025550111@s.whatsapp.net", "12025550111", "Nora", False)
+    omar = UnifiedUser("12025550122@s.whatsapp.net", "12025550122", "Omar", False)
+    lid_user = UnifiedUser("999888@lid", None, "Sam", False)
+
+    msg1 = UnifiedMessage("whatsapp", "WA1", chat, nora, text="Where are we meeting?")
+    msg2 = UnifiedMessage(
+        "whatsapp",
+        "WA2",
+        chat,
+        omar,
+        text="East gate",
+        reply_to_message_id="WA1",
+        reply_to_message=msg1,
+        entities=[UnifiedMessageEntity("MENTION", 0, 12, nora)],
+    )
+    msg3 = UnifiedMessage("whatsapp", "WA3", chat, lid_user, text="On my way")
+    for item in (msg1, msg2, msg3):
+        context_manager.add_message_to_context(item, coordination_scope="wa")
+
+    rendered, _ = context_manager.get_recent_context("whatsapp", chat.id, "WA4", coordination_scope="wa")
+    assert "@s.whatsapp.net" not in rendered
+    assert "(@12025550111)" not in rendered
+    assert "(id:WA2) Omar [u:12025550122] reply:WA1 to:u:12025550111 mentions:12025550111" in rendered
+    assert "Sam [u:999888@lid]" in rendered
+
+    trigger = UnifiedMessage("whatsapp", "WA4", chat, nora, text="check")
+    matches = context_manager.search_chat_history(
+        trigger, "East gate", coordination_scope="wa", sender="12025550122"
+    )
+    assert [m["message_id"] for m in matches] == ["WA2"]
+
+
+def test_telegram_username_mentions_extracted_with_utf16_offsets(monkeypatch):
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=50, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+    chat = UnifiedChat(1, "Group", "GROUP")
+    nora = UnifiedUser(15, "nora", "Nora", False)
+    # Leading surrogate-pair emoji takes 2 UTF-16 code units, so "@alex" starts at UTF-16 offset 3.
+    text = "🔥 @alex check this"
+    msg = UnifiedMessage(
+        "telegram",
+        10,
+        chat,
+        nora,
+        text=text,
+        entities=[UnifiedMessageEntity("MENTION", 3, 5, None)],
+    )
+    context_manager.add_message_to_context(msg, coordination_scope="tg")
+    assert context_manager.mentioned_users(msg) == ["@alex"]
+
+    rendered, _ = context_manager.get_recent_context("telegram", 1, 11, coordination_scope="tg")
+    assert "mentions:@alex" in rendered

@@ -20,7 +20,12 @@ from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import extract_prompt
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id
-from shin_ai.utils.context_manager import buffered_chat_messages, reply_parent_id, text_excerpt
+from shin_ai.utils.context_manager import (
+    buffered_chat_messages,
+    compact_user_id,
+    reply_parent_id,
+    text_excerpt,
+)
 from shin_ai.utils.logger_config import logger
 
 if TYPE_CHECKING:
@@ -317,7 +322,7 @@ async def get_reply_chain(
         entry = buffered.get(parent_key) if parent is None else None
         if entry is not None:
             name = "you" if entry.get("is_bot") else entry["user_name"]
-            speaker_id = f" [u:{entry['user_id']}]"
+            speaker_id = f" [u:{compact_user_id(entry['user_id'])}]"
             content = entry["text"]
             if media := entry["media_types"]:
                 content = f"[{', '.join(media)}] {content}".rstrip()
@@ -338,8 +343,12 @@ async def get_reply_chain(
             ):
                 break
             sender = parent.from_user
-            name = ("you" if sender.is_self else sender.first_name) if sender else "Unknown"
-            speaker_id = f" [u:{sender.id}]" if sender else ""
+            name = (
+                ("you" if sender.is_self else (sender.full_name or sender.first_name))
+                if sender
+                else "Unknown"
+            )
+            speaker_id = f" [u:{compact_user_id(sender.id)}]" if sender else ""
             content = extract_prompt(parent).strip()
             parent_id = reply_parent_id(parent)
             if parent_id is None and parent_key in buffered:

@@ -41,7 +41,12 @@ from shin_ai.services.social import get_social_context
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.stylers.style_retriever import get_style_examples
-from shin_ai.utils.context_manager import get_recent_context, mentioned_users, reply_parent_id
+from shin_ai.utils.context_manager import (
+    RecentContextStats,
+    get_recent_context_with_stats,
+    mentioned_users,
+    reply_parent_id,
+)
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 from shin_ai.utils.memory import retrieve_familiarity, retrieve_memories, retrieve_named_group_familiarity
 from shin_ai.utils.memory_lookup_filters import normalize_memory_name
@@ -310,33 +315,52 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
 
     prompt = extract_prompt(msg)
     if _should_use_speculative_reply(msg):
-        preflight_context, _ = get_recent_context(
-            msg.platform,
-            msg.chat.id,
-            msg.id,
-            coordination_scope=platform.coordination_scope,
-            max_chars=2_000,
-            max_messages=6,
-        )
-        if not await _passes_speculative_preflight(msg, prompt, preflight_context):
+        preflight_stats = _safe_recent_context(platform, msg, max_chars=2_000, max_messages=6)
+        if not await _passes_speculative_preflight(msg, prompt, preflight_stats.rendered):
             return "skipped", "speculative_preflight"
 
-    recent_context_section, complete_ids = get_recent_context(
-        msg.platform, msg.chat.id, msg.id, coordination_scope=platform.coordination_scope
-    )
-    reply_text = await _get_reply_chain_text(platform, msg, complete_ids)
+    context_stats = _safe_recent_context(platform, msg)
+    reply_text = await _get_reply_chain_text(platform, msg, context_stats.complete_ids)
     return await _execute_frozen_message(
         platform=platform,
         msg=msg,
         prompt=prompt,
         reply_text=reply_text,
-        recent_context_section=recent_context_section,
+        recent_context_section=context_stats.rendered,
         style_examples=await _get_style_examples(prompt),
         social_context_section=await get_social_context(msg, reply_text),
         memory_section=await _get_memory_section(prompt, msg),
         runtime_context=await _build_runtime_context(platform, msg),
         target_instructions=_build_target_instructions(msg),
     )
+
+
+def _safe_recent_context(
+    platform: PlatformAdapter,
+    msg: UnifiedMessage,
+    *,
+    max_chars: int | None = None,
+    max_messages: int | None = None,
+) -> RecentContextStats:
+    kwargs: dict = {
+        "coordination_scope": platform.coordination_scope,
+        "max_messages": max_messages,
+    }
+    if max_chars is not None:
+        kwargs["max_chars"] = max_chars
+    try:
+        return get_recent_context_with_stats(msg.platform, msg.chat.id, msg.id, **kwargs)
+    except Exception as error:
+        logger.warning("Short-term context unavailable: %s", error)
+        return RecentContextStats(
+            rendered="",
+            complete_ids=set(),
+            included_messages=0,
+            buffered_messages=0,
+            excerpted_messages=0,
+            render_anchor=0,
+            chars=0,
+        )
 
 
 async def _passes_speculative_preflight(
@@ -424,7 +448,7 @@ def _get_interaction_type(msg: UnifiedMessage) -> str:
 
 
 def _build_target_instructions(msg: UnifiedMessage) -> str:
-    sender_name = msg.from_user.first_name if msg.from_user else "User"
+    sender_name = (msg.from_user.full_name or msg.from_user.first_name) if msg.from_user else "User"
     return build_target_instructions(
         msg_id=msg.id,
         sender_name=sender_name,

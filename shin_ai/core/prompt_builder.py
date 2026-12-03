@@ -20,6 +20,7 @@ from shin_ai.data.loader import (
     WHATSAPP_STICKER_MAPPINGS,
 )
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.utils.context_manager import compact_user_id
 
 
 def format_core_relationships(core_rels) -> str:
@@ -286,14 +287,15 @@ def build_target_instructions(
     Build the available message-ID targets for tools (send_reaction /
     send_sticker / moderate_user) AND for [REPLY_TO:...] tags on text messages.
     """
-    identity = f" [u:{sender_id}]" if sender_id is not None else ""
+    identity = f" [u:{compact_user_id(sender_id)}]" if sender_id is not None else ""
     parts = [f"Trigger (id:{msg_id}) from {sender_name}{identity}"]
 
     if reply_id is not None:
         author = reply_msg.from_user if reply_msg else None
-        target = f" by {author.first_name} [u:{author.id}]" if author else ""
+        author_name = (author.full_name or author.first_name) if author else ""
+        target = f" by {author_name} [u:{compact_user_id(author.id)}]" if author else ""
         parts.append(f"Trigger replies to (id:{reply_id}){target}")
     if mentions:
-        parts.append(f"Trigger mentions user IDs {', '.join(mentions[:8])}")
+        parts.append(f"Trigger mentions {', '.join(mentions[:8])}")
 
     return "\n".join(parts)
