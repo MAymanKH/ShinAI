@@ -332,6 +332,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         memory_section=await _get_memory_section(prompt, msg),
         runtime_context=await _build_runtime_context(platform, msg),
         target_instructions=_build_target_instructions(msg),
+        context_stats=context_stats,
     )
 
 
@@ -371,7 +372,8 @@ async def _passes_speculative_preflight(
     if not _should_use_speculative_reply(msg):
         return True
 
-    recent_turns = "\n".join(recent_context_section.splitlines()[-6:])[-2_000:]
+    recent_lines = recent_context_section.splitlines()[-6:]
+    recent_turns = "\n".join(recent_lines)[-2_000:]
     eval_system = (
         "Decide whether the triggering message addresses ShinAI or clearly continues its conversation. "
         "Recent lines label ShinAI as 'you'. Use speaker IDs, reply IDs and mentions. "
@@ -382,6 +384,7 @@ async def _passes_speculative_preflight(
         f"<chat_history>\n{recent_turns}\n</chat_history>\n"
         f"{_build_target_instructions(msg)}\n<input_message>{prompt[:1_000]}</input_message>"
     )
+    started = time.monotonic()
     try:
         logger.debug("Running speculative reply pre-flight evaluation...")
         # This is a one-word YES/NO classification that decides whether to stay
@@ -399,13 +402,28 @@ async def _passes_speculative_preflight(
                 attempt_timeout_seconds=timeout,
                 global_timeout_seconds=timeout,
             )
-        if not eval_ans or eval_ans.strip().upper() != "YES":
-            logger.debug(
-                "Pre-flight rejected speculative message", extra={"event_name": "preflight.rejected"}
-            )
-            return False
-        logger.debug("Pre-flight passed", extra={"event_name": "preflight.passed"})
-        return True
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        raw_preview = " ".join((eval_ans or "").split())[:40]
+        accepted = bool(eval_ans and eval_ans.strip().upper() == "YES")
+        logger.info(
+            "Pre-flight decision — accepted=%s answer=%r history_msgs=%d history_chars=%d duration_ms=%d",
+            accepted,
+            raw_preview,
+            len(recent_lines),
+            len(recent_turns),
+            duration_ms,
+            extra={
+                "event_name": "preflight.passed" if accepted else "preflight.rejected",
+                "event_fields": {
+                    "accepted": accepted,
+                    "raw_answer": raw_preview,
+                    "history_messages": len(recent_lines),
+                    "history_chars": len(recent_turns),
+                    "duration_ms": duration_ms,
+                },
+            },
+        )
+        return accepted
     except Exception as e:
         logger.error("Pre-flight evaluation failed: %s", e, exc_info=True)
         return False
@@ -470,6 +488,8 @@ async def _execute_frozen_message(
     memory_section: str,
     runtime_context: str,
     target_instructions: str,
+    *,
+    context_stats: RecentContextStats | None = None,
 ) -> RequestOutcome:
     typing_session: TypingSession | None = None
 
@@ -485,6 +505,48 @@ async def _execute_frozen_message(
         runtime_context=runtime_context,
         reply_text=reply_text,
         target_instructions=target_instructions,
+    )
+
+    history_messages = (
+        context_stats.included_messages
+        if context_stats is not None
+        else len([line for line in recent_context_section.splitlines() if line.strip()])
+    )
+    history_buffered = context_stats.buffered_messages if context_stats is not None else history_messages
+    history_excerpted = context_stats.excerpted_messages if context_stats is not None else 0
+    history_anchor = context_stats.render_anchor if context_stats is not None else 0
+    logger.info(
+        "Context built — history_msgs=%d/%d excerpted=%d anchor=%d history_chars=%d reply_chars=%d "
+        "memory_chars=%d style_chars=%d social_chars=%d user_prompt_chars=%d system_prompt_chars=%d",
+        history_messages,
+        history_buffered,
+        history_excerpted,
+        history_anchor,
+        len(recent_context_section),
+        len(reply_text),
+        len(memory_section),
+        len(style_examples),
+        len(social_context_section),
+        len(enriched_prompt),
+        len(system_prompt),
+        extra={
+            "event_name": "context.built",
+            "event_fields": {
+                "history_messages": history_messages,
+                "history_buffered": history_buffered,
+                "history_complete": max(0, history_messages - history_excerpted),
+                "history_excerpted": history_excerpted,
+                "history_anchor": history_anchor,
+                "history_chars": len(recent_context_section),
+                "reply_chain_chars": len(reply_text),
+                "memory_chars": len(memory_section),
+                "style_chars": len(style_examples),
+                "social_chars": len(social_context_section),
+                "user_prompt_chars": len(enriched_prompt),
+                "system_prompt_chars": len(system_prompt),
+                "interaction_type": _get_interaction_type(msg).split("(")[0].strip(),
+            },
+        },
     )
 
     typing_session = await start_typing(platform, msg.chat.id)

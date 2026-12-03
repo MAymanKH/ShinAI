@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -41,6 +42,7 @@ async def run_tool_calling_chat(
     pending_actions: list[dict] = []
 
     for turn in range(1, (1 if preflight else max_turns) + 1):
+        started = time.monotonic()
         if inspect.iscoroutinefunction(create_completion):
             response = await asyncio.wait_for(
                 create_completion(
@@ -65,6 +67,7 @@ async def run_tool_calling_chat(
 
         if inspect.isawaitable(response):
             response = await response
+        duration_ms = round((time.monotonic() - started) * 1_000)
 
         usage = getattr(response, "usage", None)
         if usage is not None:
@@ -77,6 +80,7 @@ async def run_tool_calling_chat(
                 getattr(usage, "prompt_tokens", None),
                 getattr(details, "cached_tokens", getattr(usage, "prompt_cache_hit_tokens", None)),
                 getattr(usage, "completion_tokens", None),
+                duration_ms=duration_ms,
             )
         response_message = response.choices[0].message
         tool_calls = getattr(response_message, "tool_calls", None)

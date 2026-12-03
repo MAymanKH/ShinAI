@@ -1,6 +1,7 @@
 """Provider-neutral tool declarations and dispatch for chat interactions."""
 
 import json
+import time
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 
@@ -10,7 +11,11 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
-from shin_ai.utils.context_manager import get_chat_history_message, search_chat_history
+from shin_ai.utils.context_manager import (
+    buffered_chat_messages,
+    get_chat_history_message,
+    search_chat_history,
+)
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup import MEMORY_LOOKUP_TOOL_SCHEMA, memory_lookup_tool
 from shin_ai.utils.web_search import WEB_SEARCH_TOOL_SCHEMA, search_web_tool
@@ -180,6 +185,136 @@ _MEMORY_LOOKUP_ALLOWED_KEYS = frozenset(
 )
 
 
+async def _dispatch_tool_inner(
+    provider_name: str,
+    tool_name: str,
+    args: dict,
+    tool_context: ChatToolContext | None,
+    *,
+    analyze_image: ImageAnalyzer | None,
+) -> tuple[str, dict | None, str]:
+    if tool_name == "search_web_tool":
+        return await search_web_tool(args.get("query", "")), None, "ok"
+    if tool_context is None:
+        return "This tool requires a chat.", None, "missing_context"
+    platform, msg = tool_context
+    if tool_name == "memory_lookup_tool":
+        lookup_args = {key: value for key, value in args.items() if key in _MEMORY_LOOKUP_ALLOWED_KEYS}
+        chat_scope = None
+        requested_platform = str(lookup_args.get("platform") or msg.platform).strip().lower()
+        if (
+            not lookup_args.get("all_chats")
+            and not lookup_args.get("chat_titles")
+            and requested_platform == msg.platform
+        ):
+            chat_scope = (msg.platform, msg.chat.id)
+        return await memory_lookup_tool(**lookup_args, chat_scope=chat_scope), None, "ok"
+
+    if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
+        message_id = args.get("message_id")
+        if message_id is not None:
+            if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
+                return "message_id must have 1 to 128 characters.", None, "invalid_args"
+            message_id = message_id.strip()
+        if tool_name == "transcribe_audio":
+            if not claim_media_tool_call(tool_name):
+                return "This request has reached its audio tool limit.", None, "budget_exceeded"
+            result = await transcribe_chat_audio(platform, msg, message_id)
+            return result[:MEDIA_RESULT_MAX_CHARS], None, "ok"
+        question = args.get("question")
+        if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1_000:
+            return "Provide an image question of 1 to 1000 characters.", None, "invalid_args"
+        if not claim_media_tool_call(tool_name):
+            return "This request has reached its image tool limit.", None, "budget_exceeded"
+        if analyze_image is None:
+            return await ask_gemini_about_image(question.strip(), platform, msg, message_id), None, "ok"
+        return (
+            await ask_gemini_about_image(
+                question.strip(),
+                platform,
+                msg,
+                message_id,
+                analyze=analyze_image,
+            ),
+            None,
+            "ok",
+        )
+
+    if tool_name == "search_chat_history":
+        query = args.get("query")
+        message_id = args.get("message_id")
+        buffered_count = len(
+            buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=platform.coordination_scope)
+        )
+        if message_id is not None:
+            if query is not None:
+                return "Provide either message_id or query.", None, "invalid_args"
+            if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
+                return "Provide a message ID of 1 to 128 characters.", None, "invalid_args"
+            matches = get_chat_history_message(
+                msg, message_id.strip(), coordination_scope=platform.coordination_scope
+            )
+            logger.info(
+                "History search — mode=message_id matches=%d buffered=%d",
+                len(matches),
+                buffered_count,
+                extra={
+                    "event_name": "history.search",
+                    "event_fields": {
+                        "mode": "message_id",
+                        "match_count": len(matches),
+                        "buffered_count": buffered_count,
+                    },
+                },
+            )
+            if not matches:
+                return "No message with that ID in this chat's recent history.", None, "empty"
+            return json.dumps({"matches": matches}, ensure_ascii=False), None, "ok"
+        sender = args.get("sender")
+        limit = args.get("limit", 5)
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
+            return "Provide a search query of 1 to 200 characters.", None, "invalid_args"
+        if sender is not None and (not isinstance(sender, str) or not 1 <= len(sender.strip()) <= 100):
+            return "Provide a sender of 1 to 100 characters.", None, "invalid_args"
+        if type(limit) is not int or not 1 <= limit <= 10:
+            return "Limit must be an integer from 1 to 10.", None, "invalid_args"
+        matches = search_chat_history(
+            msg,
+            query.strip(),
+            coordination_scope=platform.coordination_scope,
+            sender=sender.strip() if sender else None,
+            limit=limit,
+        )
+        logger.info(
+            "History search — mode=query matches=%d buffered=%d",
+            len(matches),
+            buffered_count,
+            extra={
+                "event_name": "history.search",
+                "event_fields": {
+                    "mode": "query",
+                    "match_count": len(matches),
+                    "buffered_count": buffered_count,
+                },
+            },
+        )
+        if not matches:
+            return "No matches in this chat's recent history.", None, "empty"
+        return json.dumps({"matches": matches}, ensure_ascii=False), None, "ok"
+
+    if tool_name in GROUP_TOOL_SCHEMAS:
+        text, action = queue_group_action(platform, msg, tool_name, args)
+        return text, action, "ok"
+
+    handler = ACTION_TOOL_HANDLERS.get(tool_name)
+    if handler:
+        text, action = await handler(args)
+        return text, action, "ok"
+
+    logger.warning("Unknown tool requested (provider=%s tool=%s)", provider_name, tool_name)
+    return f"Unknown tool: {tool_name}", None, "unknown_tool"
+
+
 async def dispatch_tool(
     provider_name: str,
     tool_name: str,
@@ -192,6 +327,7 @@ async def dispatch_tool(
     if not isinstance(args, dict):
         return "Invalid tool arguments. Expected an object.", None
 
+    started = time.monotonic()
     logger.info(
         "Tool requested (provider=%s tool=%s)",
         provider_name,
@@ -202,99 +338,50 @@ async def dispatch_tool(
         },
     )
     try:
-        if tool_name == "search_web_tool":
-            return await search_web_tool(args.get("query", "")), None
-        if tool_context is None:
-            return "This tool requires a chat.", None
-        platform, msg = tool_context
-        if tool_name == "memory_lookup_tool":
-            lookup_args = {key: value for key, value in args.items() if key in _MEMORY_LOOKUP_ALLOWED_KEYS}
-            chat_scope = None
-            requested_platform = str(lookup_args.get("platform") or msg.platform).strip().lower()
-            if (
-                not lookup_args.get("all_chats")
-                and not lookup_args.get("chat_titles")
-                and requested_platform == msg.platform
-            ):
-                chat_scope = (msg.platform, msg.chat.id)
-            return await memory_lookup_tool(**lookup_args, chat_scope=chat_scope), None
-
-        if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
-            message_id = args.get("message_id")
-            if message_id is not None:
-                if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
-                    return "message_id must have 1 to 128 characters.", None
-                message_id = message_id.strip()
-            if tool_name == "transcribe_audio":
-                if not claim_media_tool_call(tool_name):
-                    return "This request has reached its audio tool limit.", None
-                result = await transcribe_chat_audio(platform, msg, message_id)
-                return result[:MEDIA_RESULT_MAX_CHARS], None
-            question = args.get("question")
-            if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1_000:
-                return "Provide an image question of 1 to 1000 characters.", None
-            if not claim_media_tool_call(tool_name):
-                return "This request has reached its image tool limit.", None
-            if analyze_image is None:
-                return await ask_gemini_about_image(question.strip(), platform, msg, message_id), None
-            return await ask_gemini_about_image(
-                question.strip(),
-                platform,
-                msg,
-                message_id,
-                analyze=analyze_image,
-            ), None
-
-        if tool_name == "search_chat_history":
-            query = args.get("query")
-            message_id = args.get("message_id")
-            if message_id is not None:
-                if query is not None:
-                    return "Provide either message_id or query.", None
-                if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
-                    return "Provide a message ID of 1 to 128 characters.", None
-                matches = get_chat_history_message(
-                    msg, message_id.strip(), coordination_scope=platform.coordination_scope
-                )
-                if not matches:
-                    return "No message with that ID in this chat's recent history.", None
-                return json.dumps({"matches": matches}, ensure_ascii=False), None
-            sender = args.get("sender")
-            limit = args.get("limit", 5)
-            if not isinstance(query, str) or not 1 <= len(query.strip()) <= 200:
-                return "Provide a search query of 1 to 200 characters.", None
-            if sender is not None and (not isinstance(sender, str) or not 1 <= len(sender.strip()) <= 100):
-                return "Provide a sender of 1 to 100 characters.", None
-            if type(limit) is not int or not 1 <= limit <= 10:
-                return "Limit must be an integer from 1 to 10.", None
-            matches = search_chat_history(
-                msg,
-                query.strip(),
-                coordination_scope=platform.coordination_scope,
-                sender=sender.strip() if sender else None,
-                limit=limit,
-            )
-            if not matches:
-                return "No matches in this chat's recent history.", None
-            return json.dumps({"matches": matches}, ensure_ascii=False), None
-
-        if tool_name in GROUP_TOOL_SCHEMAS:
-            return queue_group_action(platform, msg, tool_name, args)
-
-        handler = ACTION_TOOL_HANDLERS.get(tool_name)
-        if handler:
-            return await handler(args)
-    except Exception:
-        logger.exception(
-            "Tool failed (provider=%s tool=%s)",
+        result_text, pending_action, status = await _dispatch_tool_inner(
             provider_name,
             tool_name,
+            args,
+            tool_context,
+            analyze_image=analyze_image,
+        )
+    except Exception:
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        logger.exception(
+            "Tool failed (provider=%s tool=%s duration_ms=%d)",
+            provider_name,
+            tool_name,
+            duration_ms,
             extra={
                 "event_name": "tool.failed",
-                "event_fields": {"provider": provider_name, "tool": tool_name},
+                "event_fields": {
+                    "provider": provider_name,
+                    "tool": tool_name,
+                    "duration_ms": duration_ms,
+                },
             },
         )
         return f"Tool {tool_name} failed. The requested result is unavailable.", None
 
-    logger.warning("Unknown tool requested (provider=%s tool=%s)", provider_name, tool_name)
-    return f"Unknown tool: {tool_name}", None
+    duration_ms = round((time.monotonic() - started) * 1_000)
+    logger.info(
+        "Tool completed (provider=%s tool=%s status=%s chars=%d action=%s duration_ms=%d)",
+        provider_name,
+        tool_name,
+        status,
+        len(result_text),
+        pending_action is not None,
+        duration_ms,
+        extra={
+            "event_name": "tool.completed",
+            "event_fields": {
+                "provider": provider_name,
+                "tool": tool_name,
+                "status": status,
+                "result_chars": len(result_text),
+                "has_action": pending_action is not None,
+                "duration_ms": duration_ms,
+            },
+        },
+    )
+    return result_text, pending_action

@@ -372,6 +372,22 @@ async def get_reply_chain(
     limits[0] = first_size
     if len(chain) > 1:
         limits[-1] = last_size
-    return [
+    rendered = [
         header + text_excerpt(content, limit) for (header, content), limit in zip(chain, limits, strict=True)
     ]
+    total_chars = sum(len(line) for line in rendered)
+    logger.debug(
+        "Reply chain built — ancestors=%d remote_lookups=%d chars=%d",
+        len(rendered),
+        remote_lookups,
+        total_chars,
+        extra={
+            "event_name": "reply_chain.built",
+            "event_fields": {
+                "ancestors": len(rendered),
+                "remote_lookups": remote_lookups,
+                "chars": total_chars,
+            },
+        },
+    )
+    return rendered

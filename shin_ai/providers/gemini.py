@@ -382,6 +382,7 @@ async def _run_gemini_generation_loop(
 
     async def analyze_image(question: str, images: list[dict]) -> str:
         # Run on the pair reserved for this turn. The outer attempt timeout covers this call.
+        started = time.monotonic()
         result = await genai_client.aio.models.generate_content(
             model=model,
             contents=_build_gemini_contents(question, images),
@@ -392,16 +393,19 @@ async def _run_gemini_generation_loop(
                 image_analysis=True,
             ),
         )
-        _log_gemini_usage(result, provider_name, model, "image", 1)
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
         return _extract_gemini_text(result)
 
     while current_turn < max_turns:
+        started = time.monotonic()
         response = await genai_client.aio.models.generate_content(
             model=model,
             contents=contents,
             config=config,
         )
-        _log_gemini_usage(response, provider_name, model, stage, current_turn + 1)
+        duration_ms = round((time.monotonic() - started) * 1_000)
+        _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
 
         if not allow_tools or not response.function_calls:
             break
@@ -425,7 +429,15 @@ async def _run_gemini_generation_loop(
     return response, pending_actions
 
 
-def _log_gemini_usage(response, provider: str, model: str, stage: str, turn: int) -> None:
+def _log_gemini_usage(
+    response,
+    provider: str,
+    model: str,
+    stage: str,
+    turn: int,
+    *,
+    duration_ms: int | None = None,
+) -> None:
     usage = getattr(response, "usage_metadata", None)
     if usage is not None:
         output = getattr(usage, "candidates_token_count", None)
@@ -438,6 +450,7 @@ def _log_gemini_usage(response, provider: str, model: str, stage: str, turn: int
             getattr(usage, "prompt_token_count", None),
             getattr(usage, "cached_content_token_count", None) or 0,
             (output or 0) + (thoughts or 0) if output is not None or thoughts is not None else None,
+            duration_ms=duration_ms,
         )
 
 
