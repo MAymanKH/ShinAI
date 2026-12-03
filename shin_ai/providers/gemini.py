@@ -83,12 +83,10 @@ async def close_gemini_clients() -> None:
 
 
 def _extract_gemini_text(response) -> str:
-    """Extract text from Gemini response, including candidate parts fallback."""
-    direct_text = getattr(response, "text", None)
-    if isinstance(direct_text, str) and direct_text.strip():
-        return direct_text.strip()
-
+    """Extract visible text without invoking the SDK's mixed-part text accessor."""
     candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return (getattr(response, "text", None) or "").strip()
     collected_parts = []
     for candidate in candidates:
         content = getattr(candidate, "content", None)
@@ -98,7 +96,7 @@ def _extract_gemini_text(response) -> str:
         parts = getattr(content, "parts", None) or []
         for part in parts:
             part_text = getattr(part, "text", None)
-            if isinstance(part_text, str) and part_text.strip():
+            if isinstance(part_text, str) and part_text.strip() and not getattr(part, "thought", False):
                 collected_parts.append(part_text.strip())
 
     return "\n".join(collected_parts).strip()
@@ -375,9 +373,7 @@ async def _run_gemini_generation_loop(
     stage: str = "chat",
     provider_name: str = "gemini",
 ) -> tuple[object, list[dict]]:
-    max_turns = 3
-    current_turn = 0
-    response = None
+    tool_rounds = 3 if allow_tools else 0
     pending_actions: list[dict] = []
 
     async def analyze_image(question: str, images: list[dict]) -> str:
@@ -397,18 +393,28 @@ async def _run_gemini_generation_loop(
         _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
         return _extract_gemini_text(result)
 
-    while current_turn < max_turns:
+    for current_turn in range(tool_rounds + 1):
+        can_call_tools = current_turn < tool_rounds
+        turn_config = config
+        if allow_tools and not can_call_tools:
+            turn_config = config.model_copy(
+                update={
+                    "tool_config": genai.types.ToolConfig(
+                        function_calling_config=genai.types.FunctionCallingConfig(mode="NONE")
+                    )
+                }
+            )
         started = time.monotonic()
         response = await genai_client.aio.models.generate_content(
             model=model,
             contents=contents,
-            config=config,
+            config=turn_config,
         )
         duration_ms = round((time.monotonic() - started) * 1_000)
         _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
 
-        if not allow_tools or not response.function_calls:
-            break
+        if not can_call_tools or not response.function_calls:
+            return response, pending_actions
 
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
@@ -423,8 +429,6 @@ async def _run_gemini_generation_loop(
                 response={"result": tool_result_str},
             )
             contents.append(genai.types.Content(role="user", parts=[tool_part]))
-
-        current_turn += 1
 
     return response, pending_actions
 

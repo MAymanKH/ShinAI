@@ -377,3 +377,32 @@ def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
     assert calls.await_args_list[1].kwargs["config"].tools is None
     tool_result = calls.await_args_list[2].kwargs["contents"][-1].parts[0].function_response
     assert tool_result.response["result"] == "the vision result"
+
+
+def test_gemini_answers_with_tool_results_after_three_tool_rounds(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    def response(part):
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))],
+        )
+
+    tool_call = response(types.Part.from_function_call(name="search_chat_history", args={"query": "photo"}))
+    generate = AsyncMock(
+        side_effect=[tool_call] * 3 + [response(types.Part(text="Please reply to the photo."))]
+    )
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    dispatch = AsyncMock(return_value=("No matching photo.", None))
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", dispatch)
+
+    answer, actions = asyncio.run(gemini_api("system", "prompt", scheduler=_scheduler(keys=1, models=("m",))))
+
+    assert answer == "Please reply to the photo."
+    assert actions == []
+    assert dispatch.await_count == 3
+    final = generate.await_args.kwargs
+    assert final["config"].tool_config.function_calling_config.mode == types.FunctionCallingConfigMode.NONE
+    assert final["contents"][-1].parts[0].function_response.response == {"result": "No matching photo."}
