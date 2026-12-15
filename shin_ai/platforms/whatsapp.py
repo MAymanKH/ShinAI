@@ -995,6 +995,13 @@ class WhatsAppPlatform(PlatformAdapter):
     async def download_media(self, media: UnifiedMedia, *, max_bytes: int) -> bytes:
         # Neonize buffers the entire download and cannot stream it into a capped reader.
         if media.size_bytes is None or not 0 < media.size_bytes <= max_bytes:
+            logger.warning(
+                "WhatsApp media download skipped — id=%s type=%s size_bytes=%s max_bytes=%d",
+                media.id,
+                media.type,
+                media.size_bytes,
+                max_bytes,
+            )
             return b""
         payload = media.native_obj
         wa_message = None
