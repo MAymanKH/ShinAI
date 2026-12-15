@@ -104,15 +104,21 @@ def test_generation_time_is_what_exhausts_the_budget(stub_gemini, monkeypatch) -
     assert len(attempts) == 2
 
 
-def test_a_hung_pair_is_cut_off_without_ending_the_rotation(stub_gemini) -> None:
-    """The timeout bounds one pair; the remaining models still get tried."""
+def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None:
+    """The timeout bounds one model turn; the remaining models still get tried."""
+    attempts: list[tuple[str, str]] = []
 
-    async def hang_until_model_b(model):
-        if model == "model-a":
-            await asyncio.sleep(3600)
-        return SimpleNamespace(text="answered", usage_metadata=None), []
+    def make_client(api_key: str):
+        async def generate_content(*, model, **_kwargs):
+            attempts.append((model, api_key))
+            if model == "model-a":
+                await asyncio.sleep(3600)
+            return SimpleNamespace(text="answered", candidates=[], function_calls=None, usage_metadata=None)
 
-    attempts = stub_gemini(hang_until_model_b)
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+    monkeypatch.setattr(gemini_module, "_get_genai_client", make_client)
+    monkeypatch.setattr(gemini_module, "_build_gemini_config", lambda *args, **kwargs: None)
 
     async def scenario() -> None:
         answer, actions = await gemini_api(
@@ -133,6 +139,48 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(stub_gemini) -> None
         "model-a",
         "model-b",
     ]
+
+
+def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
+    """A slow bounded tool like local Whisper must not be cancelled by ai.timeout_seconds."""
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    def response(part):
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))],
+        )
+
+    calls = AsyncMock(
+        side_effect=[
+            response(types.Part.from_function_call(name="transcribe_audio", args={})),
+            response(types.Part(text="I heard you.")),
+        ]
+    )
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=calls)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    async def slow_tool(fn_call, _tool_context, *, analyze_image=None):
+        assert fn_call.name == "transcribe_audio"
+        await asyncio.sleep(0.08)
+        return "Whisper transcription:\nالسلام عليكم", None
+
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", slow_tool)
+
+    answer, actions = asyncio.run(
+        gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(keys=1, models=("m",)),
+            attempt_timeout_seconds=0.03,
+            rotation_budget_seconds=0.05,
+        )
+    )
+
+    assert answer == "I heard you."
+    assert actions == []
+    assert calls.await_count == 2
 
 
 @pytest.fixture

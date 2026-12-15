@@ -194,23 +194,23 @@ async def gemini_api(
                     preflight=preflight,
                 )
                 attempt_started = time.monotonic()
+                tool_seconds = [0.0]
                 stage = "preflight" if preflight else ("image" if media_list else "chat")
                 try:
-                    response, pending_actions = await asyncio.wait_for(
-                        _run_gemini_generation_loop(
-                            genai_client,
-                            model,
-                            contents,
-                            config,
-                            tool_context,
-                            allow_tools=allow_tools,
-                            stage=stage,
-                            provider_name=provider.name if provider else "gemini",
-                        ),
-                        timeout=attempt_timeout,
+                    response, pending_actions = await _run_gemini_generation_loop(
+                        genai_client,
+                        model,
+                        contents,
+                        config,
+                        tool_context,
+                        allow_tools=allow_tools,
+                        stage=stage,
+                        provider_name=provider.name if provider else "gemini",
+                        turn_timeout=attempt_timeout,
+                        tool_seconds_out=tool_seconds,
                     )
                 finally:
-                    generating_seconds += time.monotonic() - attempt_started
+                    generating_seconds += max(0.0, (time.monotonic() - attempt_started) - tool_seconds[0])
 
                 response_text = _extract_gemini_text(response)
                 if not response_text and not pending_actions:
@@ -372,23 +372,39 @@ async def _run_gemini_generation_loop(
     allow_tools: bool = True,
     stage: str = "chat",
     provider_name: str = "gemini",
+    turn_timeout: float | None = None,
+    tool_seconds_out: list[float] | None = None,
 ) -> tuple[object, list[dict]]:
     tool_rounds = 3 if allow_tools else 0
     pending_actions: list[dict] = []
+    nested_model_seconds = 0.0
+
+    async def _generate(request_contents: list, request_config):
+        call = genai_client.aio.models.generate_content(
+            model=model,
+            contents=request_contents,
+            config=request_config,
+        )
+        if turn_timeout is None:
+            return await call
+        return await asyncio.wait_for(call, timeout=turn_timeout)
 
     async def analyze_image(question: str, images: list[dict]) -> str:
-        # Run on the pair reserved for this turn. The outer attempt timeout covers this call.
+        nonlocal nested_model_seconds
+        # Run on the pair reserved for this turn under the per-turn model timeout.
         started = time.monotonic()
-        result = await genai_client.aio.models.generate_content(
-            model=model,
-            contents=_build_gemini_contents(question, images),
-            config=_build_gemini_config(
-                IMAGE_ANALYSIS_INSTRUCTION,
-                model,
-                allow_tools=False,
-                image_analysis=True,
-            ),
-        )
+        try:
+            result = await _generate(
+                _build_gemini_contents(question, images),
+                _build_gemini_config(
+                    IMAGE_ANALYSIS_INSTRUCTION,
+                    model,
+                    allow_tools=False,
+                    image_analysis=True,
+                ),
+            )
+        finally:
+            nested_model_seconds += time.monotonic() - started
         duration_ms = round((time.monotonic() - started) * 1_000)
         _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
         return _extract_gemini_text(result)
@@ -405,11 +421,7 @@ async def _run_gemini_generation_loop(
                 }
             )
         started = time.monotonic()
-        response = await genai_client.aio.models.generate_content(
-            model=model,
-            contents=contents,
-            config=turn_config,
-        )
+        response = await _generate(contents, turn_config)
         duration_ms = round((time.monotonic() - started) * 1_000)
         _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
 
@@ -418,9 +430,17 @@ async def _run_gemini_generation_loop(
 
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
-            tool_result_str, pending_action = await _dispatch_gemini_tool(
-                fn_call, tool_context, analyze_image=analyze_image
-            )
+            tool_started = time.monotonic()
+            nested_before = nested_model_seconds
+            try:
+                tool_result_str, pending_action = await _dispatch_gemini_tool(
+                    fn_call, tool_context, analyze_image=analyze_image
+                )
+            finally:
+                if tool_seconds_out is not None:
+                    tool_elapsed = time.monotonic() - tool_started
+                    nested_elapsed = nested_model_seconds - nested_before
+                    tool_seconds_out[0] += max(0.0, tool_elapsed - nested_elapsed)
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER

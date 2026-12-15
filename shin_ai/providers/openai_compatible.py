@@ -124,6 +124,12 @@ async def openai_provider(
     client = await _get_client(cfg)
     semaphore = await _get_semaphore(cfg)
 
+    # Apply the timeout per model completion inside the tool loop so bounded
+    # tools (e.g. local Whisper transcription) are not cancelled mid-run.
+    timeout = (
+        get_settings().ai.timeout_seconds if attempt_timeout_seconds is None else attempt_timeout_seconds
+    )
+
     async def _call() -> tuple[str, list[dict]]:
         return await run_tool_calling_chat(
             provider_name=cfg.name,
@@ -132,18 +138,12 @@ async def openai_provider(
             prompt=prompt,
             model=cfg.model,
             tool_context=tool_context,
+            turn_timeout=timeout,
             preflight=preflight,
         )
 
-    # The router no longer wraps provider calls in a deadline, so the timeout on
-    # the model call is applied here — inside the semaphore, so queueing behind
-    # another request does not eat into this one's allowance.
-    timeout = (
-        get_settings().ai.timeout_seconds if attempt_timeout_seconds is None else attempt_timeout_seconds
-    )
-
     if semaphore is not None:
         async with semaphore:
-            return await asyncio.wait_for(_call(), timeout=timeout)
+            return await _call()
 
-    return await asyncio.wait_for(_call(), timeout=timeout)
+    return await _call()

@@ -184,3 +184,79 @@ def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
             assert result == "No message with that ID in this chat's recent history."
 
     asyncio.run(scenario())
+
+
+def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
+    from shin_ai.providers import openai_compatible, tool_loop
+    from shin_ai.settings import ProviderSettings
+
+    class ToolMessage:
+        def __init__(self, tool_calls):
+            self.content = None
+            self.tool_calls = tool_calls
+
+        def model_dump(self, exclude_unset=True):
+            return {"role": "assistant", "content": None, "tool_calls": []}
+
+    tool_call = SimpleNamespace(
+        id="call-1",
+        function=SimpleNamespace(name="transcribe_audio", arguments="{}"),
+    )
+    responses = iter(
+        [
+            SimpleNamespace(choices=[SimpleNamespace(message=ToolMessage([tool_call]))], usage=None),
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Heard it.", tool_calls=None))],
+                usage=None,
+            ),
+        ]
+    )
+
+    async def create_completion(**_kwargs):
+        return next(responses)
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=create_completion)))
+    )
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=None))
+
+    async def slow_dispatch(_provider, tool_name, _args, _context):
+        assert tool_name == "transcribe_audio"
+        await asyncio.sleep(0.08)
+        return "Whisper transcription:\nالسلام عليكم", None
+
+    monkeypatch.setattr(tool_loop, "dispatch_tool", slow_dispatch)
+
+    cfg = ProviderSettings(
+        name="test_openai",
+        type="openai",
+        base_url="https://example.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+    )
+    answer, actions = asyncio.run(
+        openai_compatible.openai_provider(
+            cfg,
+            "system",
+            "prompt",
+            attempt_timeout_seconds=0.03,
+        )
+    )
+    assert answer == "Heard it."
+    assert actions == []
+    assert client.chat.completions.create.await_count == 2
+
+    async def hung_completion(**_kwargs):
+        await asyncio.sleep(3600)
+
+    client.chat.completions.create = AsyncMock(side_effect=hung_completion)
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            openai_compatible.openai_provider(
+                cfg,
+                "system",
+                "prompt",
+                attempt_timeout_seconds=0.02,
+            )
+        )

@@ -66,7 +66,7 @@ async def run_tool_calling_chat(
             )
 
         if inspect.isawaitable(response):
-            response = await response
+            response = await asyncio.wait_for(response, timeout=turn_timeout)
         duration_ms = round((time.monotonic() - started) * 1_000)
 
         usage = getattr(response, "usage", None)
