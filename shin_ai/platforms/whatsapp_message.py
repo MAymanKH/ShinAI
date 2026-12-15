@@ -89,15 +89,11 @@ def extract_text_and_caption(message: WaMessageType) -> tuple[str | None, str | 
 def apply_media(
     unified_msg: UnifiedMessage,
     message: WaMessageType,
-    download_message: WaMessageType = None,
-    message_id: int | str | None = None,
 ) -> None:
-    # Use the original (non-unwrapped) message for downloads so that
-    # Neonize's download_any() can locate the media URL and encryption
-    # keys that may live in outer wrapper layers (ephemeral, view-once, etc.).
-    native_payload = {"wa_message": download_message or message}
-
-    media_msg_id = message_id or unified_msg.id
+    # Neonize's download_any only checks top-level media fields. Keep the
+    # same unwrapped body we used to identify the attachment.
+    native_payload = {"wa_message": message}
+    media_msg_id = unified_msg.id
 
     if message.imageMessage.ListFields():
         mime = message.imageMessage.mimetype or "image/jpeg"

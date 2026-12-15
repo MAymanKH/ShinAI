@@ -507,6 +507,11 @@ service admits one bounded download at a time. By default `faster-whisper` runs
 in a spawned child process, keeping native inference off the event loop and
 allowing the OS to reclaim its memory after the configured idle timeout.
 
+If logs show `unexpected keyword argument 'metadata_errors'`, reinstall the
+project dependencies with `python -m pip install -r requirements.txt` and restart
+the bot, or rebuild the Docker image. The project constrains PyAV to versions
+compatible with the Whisper decoder.
+
 ### Reliability & Retries
 
 To ensure uninterrupted uptime:

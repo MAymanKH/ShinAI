@@ -241,6 +241,6 @@ async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_docume
 
     # Direct apply_media also populates document.size_bytes.
     doc_msg = UnifiedMessage("whatsapp", "D1", trigger.chat, trigger.from_user)
-    apply_media(doc_msg, doc_wa, doc_wa, message_id="D1")
+    apply_media(doc_msg, doc_wa)
     assert doc_msg.document is not None
     assert doc_msg.document.size_bytes == 9

@@ -289,12 +289,7 @@ class WhatsAppPlatform(PlatformAdapter):
             date=0.0,
             native_msg=context_info.quotedMessage,
         )
-        apply_media(
-            quoted,
-            quoted_body,
-            context_info.quotedMessage,
-            message_id=str(context_info.stanzaID),
-        )
+        apply_media(quoted, quoted_body)
         return quoted
 
     def _cache_message(self, unified: UnifiedMessage, event_msg: MessageEventType) -> None:
@@ -457,7 +452,7 @@ class WhatsAppPlatform(PlatformAdapter):
                     if context_info and context_info.stanzaID
                     else None,
                 )
-                apply_media(unified, body, wa_payload, message_id=str(msg_id))
+                apply_media(unified, body)
                 if not (
                     unified.text
                     or unified.caption
@@ -694,12 +689,7 @@ class WhatsAppPlatform(PlatformAdapter):
             native_msg=event_msg,
         )
 
-        apply_media(
-            unified_msg,
-            body,
-            event_msg.Message,
-            message_id=str(event_msg.Info.ID),
-        )
+        apply_media(unified_msg, body)
 
         if context_info and context_info.stanzaID:
             unified_msg.reply_to_message_id = str(context_info.stanzaID)
