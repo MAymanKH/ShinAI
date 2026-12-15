@@ -67,7 +67,7 @@ You can either chat with the bot on [Telegram](https://t.me/shinobi7kbot) or [Di
 
 ### 0. Install Prerequisites
 
-- [Python](https://www.python.org/downloads/) 3.13 or higher
+- [Python](https://www.python.org/downloads/) 3.12 or higher
 - [Git](https://git-scm.com/install/)
 - Make sure they are added to your path.
 

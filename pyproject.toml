@@ -7,7 +7,7 @@ name = "shinai-bot"
 version = "0.1.0"
 description = "A personality-driven multi-platform group chat bot"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 license = { file = "LICENSE" }
 dependencies = [
     # Bot frameworks
@@ -79,7 +79,7 @@ show_missing = true
 skip_covered = true
 
 [tool.ruff]
-target-version = "py313"
+target-version = "py312"
 line-length = 110
 
 [tool.ruff.lint]
