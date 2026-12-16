@@ -220,15 +220,17 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog)
 
         with caplog.at_level("INFO", logger="shin_ai"):
             # 1. Gemini succeeds -> Groq and local are never called.
-            gem = AsyncMock(return_value="أنا عملت deploy للـ backend")
+            long_transcript = "أنا عملت deploy للـ backend " + ("وكل حاجة شغالة تمام " * 10)
+            gem = AsyncMock(return_value=long_transcript)
             groq = AsyncMock(return_value="groq text")
             local = AsyncMock(return_value="local text")
             monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
             monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
             monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-            assert await audio_transcriber.transcribe_audio(b"clip-1", platform="telegram", chat_id=10) == (
-                "أنا عملت deploy للـ backend"
+            assert (
+                await audio_transcriber.transcribe_audio(b"clip-1", platform="telegram", chat_id=10)
+                == long_transcript
             )
             gem.assert_awaited_once_with(b"clip-1", "audio/ogg", platform="telegram", chat_id=10)
             groq.assert_not_awaited()
@@ -250,12 +252,13 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog)
             # 3. Gemini unavailable and Groq fails -> local Whisper runs as last resort.
             gem = AsyncMock(side_effect=transcription_backends.BackendUnavailable("no keys"))
             groq = AsyncMock(side_effect=RuntimeError("groq timeout"))
-            local = AsyncMock(return_value="local whisper transcript")
+            huge_transcript = "x" * (audio_transcriber._LOG_TRANSCRIPT_MAX_CHARS + 50)
+            local = AsyncMock(return_value=huge_transcript)
             monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
             monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
             monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-            assert await audio_transcriber.transcribe_audio(b"clip-3") == "local whisper transcript"
+            assert await audio_transcriber.transcribe_audio(b"clip-3") == huge_transcript
             local.assert_awaited_once()
 
             # 4. Gemini succeeds with empty string (silence) -> does not wake local Whisper.
@@ -282,12 +285,14 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog)
             ("gemini", settings.transcription.gemini.model),
         ]
         assert f"provider=gemini model={settings.transcription.gemini.model}" in completed[0].getMessage()
-        assert "أنا عملت deploy للـ backend" in completed[0].getMessage()
-        assert completed[0].event_fields["text"] == "أنا عملت deploy للـ backend"
+        assert long_transcript in completed[0].getMessage()
+        assert completed[0].event_fields["text"] == long_transcript
         assert f"provider=groq model={settings.transcription.groq.model}" in completed[1].getMessage()
         assert completed[1].event_fields["text"] == "groq fallback transcript"
         assert f"provider=local model={settings.transcription.local.model}" in completed[2].getMessage()
-        assert completed[2].event_fields["text"] == "local whisper transcript"
+        assert (
+            completed[2].event_fields["text"] == ("x" * audio_transcriber._LOG_TRANSCRIPT_MAX_CHARS) + "..."
+        )
 
         fallbacks = [
             record
