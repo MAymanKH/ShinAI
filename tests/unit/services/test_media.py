@@ -240,21 +240,23 @@ def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> No
 
 
 def test_audio_tool_resolves_reply_and_transcribes_inside_whisper_slot(monkeypatch) -> None:
-    platform = _Platform()
+    adapter = _Platform()
     voice = UnifiedMedia(type="VOICE", id="voice", mime_type="audio/ogg")
-    platform.get_message.return_value = _message(1, voice=voice)
+    adapter.get_message.return_value = _message(1, voice=voice)
 
-    async def transcriber(loader, mime_type: str) -> str:
+    async def transcriber(loader, mime_type: str, *, platform=None, chat_id=None) -> str:
         assert mime_type == "audio/ogg"
-        platform.download_media.assert_not_awaited()
+        assert platform == "telegram"
+        assert chat_id == 1
+        adapter.download_media.assert_not_awaited()
         assert await loader() == b"content-voice"
         return "heard words"
 
     monkeypatch.setattr(media_module, "transcribe_audio_source", transcriber)
-    result = asyncio.run(transcribe_chat_audio(platform, _message(2, reply_to_message_id=1)))
+    result = asyncio.run(transcribe_chat_audio(adapter, _message(2, reply_to_message_id=1)))
 
     assert "heard words" in result
-    platform.get_message.assert_awaited_once_with(1, 1)
+    adapter.get_message.assert_awaited_once_with(1, 1)
 
 
 def test_image_loader_enforces_item_and_total_byte_limits(override_settings) -> None:

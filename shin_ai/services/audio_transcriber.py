@@ -1,20 +1,28 @@
-"""Bounded local audio transcription with optional process isolation."""
+"""Bounded audio transcription with Gemini -> Groq -> local Whisper fallback."""
 
 from __future__ import annotations
 
 import asyncio
 import atexit
 import gc
+import hashlib
 import multiprocessing
 import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from shin_ai.services.native_work import NativeWorkLimiter
+from shin_ai.services.transcription_backends import (
+    BackendUnavailable,
+    close_transcription_backends,
+    transcribe_with_gemini,
+    transcribe_with_groq,
+)
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
@@ -261,6 +269,29 @@ _in_process_model_lock = threading.Lock()
 _transcription_limiter: NativeWorkLimiter | None = None
 _process_manager: WhisperProcessManager | None = None
 _service_lock = threading.Lock()
+_transcript_cache: OrderedDict[str, str] = OrderedDict()
+_transcript_cache_lock = threading.Lock()
+
+
+def _cache_get(audio_hash: str) -> str | None:
+    with _transcript_cache_lock:
+        cached = _transcript_cache.get(audio_hash)
+        if cached is not None:
+            _transcript_cache.move_to_end(audio_hash)
+        return cached
+
+
+def _cache_put(audio_hash: str, text: str, *, max_entries: int) -> None:
+    with _transcript_cache_lock:
+        _transcript_cache[audio_hash] = text
+        _transcript_cache.move_to_end(audio_hash)
+        while len(_transcript_cache) > max_entries:
+            _transcript_cache.popitem(last=False)
+
+
+def _clear_transcript_cache() -> None:
+    with _transcript_cache_lock:
+        _transcript_cache.clear()
 
 
 def _get_limiter() -> NativeWorkLimiter:
@@ -320,14 +351,36 @@ def _transcribe_in_process(audio_bytes: bytes, mime_type: str) -> str:
     return text
 
 
+async def _transcribe_local(
+    audio_bytes: bytes,
+    mime_type: str,
+    cancel_event: threading.Event,
+) -> str:
+    whisper = get_settings().whisper
+    if whisper.process_isolation:
+        return await asyncio.to_thread(
+            _get_process_manager().transcribe,
+            audio_bytes,
+            mime_type,
+            cancel_event,
+        )
+    return await asyncio.to_thread(_transcribe_in_process, audio_bytes, mime_type)
+
+
 async def transcribe_audio_source(
     loader: Callable[[], Awaitable[bytes]],
     mime_type: str = "audio/ogg",
+    *,
+    platform: str | None = None,
+    chat_id: int | str | None = None,
 ) -> str:
     """Download and transcribe inside one slot to bound retained audio bytes."""
     cancel_event = threading.Event()
 
-    whisper = get_settings().whisper
+    settings = get_settings()
+    whisper = settings.whisper
+    transcription = settings.transcription
+    max_file_bytes = transcription.max_file_bytes or whisper.max_file_bytes
 
     async def run(commit) -> str:
         try:
@@ -335,37 +388,119 @@ async def transcribe_audio_source(
             if not audio_bytes:
                 logger.warning("Audio download returned empty data")
                 return ""
-            if len(audio_bytes) > whisper.max_file_bytes:
+            if len(audio_bytes) > max_file_bytes:
                 logger.warning(
                     "Audio rejected — bytes=%d limit=%d",
                     len(audio_bytes),
-                    whisper.max_file_bytes,
+                    max_file_bytes,
                 )
                 return ""
             commit()
-            if whisper.process_isolation:
-                return await asyncio.to_thread(
-                    _get_process_manager().transcribe,
-                    audio_bytes,
-                    mime_type,
-                    cancel_event,
+
+            audio_hash = hashlib.sha256(audio_bytes).hexdigest()
+            if transcription.cache_enabled:
+                cached = _cache_get(audio_hash)
+                if cached is not None:
+                    logger.info(
+                        "Audio transcription cache hit (chars=%d)",
+                        len(cached),
+                        extra={"event_name": "transcription.cache_hit"},
+                    )
+                    return cached
+
+            attempted_any = False
+            for provider in transcription.providers:
+                started = time.monotonic()
+                try:
+                    if provider == "gemini":
+                        text = await transcribe_with_gemini(
+                            audio_bytes,
+                            mime_type,
+                            platform=platform,
+                            chat_id=chat_id,
+                        )
+                    elif provider == "groq":
+                        text = await transcribe_with_groq(
+                            audio_bytes,
+                            mime_type,
+                            platform=platform,
+                            chat_id=chat_id,
+                        )
+                    elif provider == "local":
+                        text = await _transcribe_local(audio_bytes, mime_type, cancel_event)
+                    else:
+                        continue
+                except _TranscriptionCancelled:
+                    logger.debug("Audio transcription cancelled")
+                    return ""
+                except BackendUnavailable as reason:
+                    logger.debug("Skipping transcription provider '%s': %s", provider, reason)
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    attempted_any = True
+                    duration_ms = round((time.monotonic() - started) * 1_000)
+                    logger.warning(
+                        "Transcription provider '%s' failed (%dms): %s",
+                        provider,
+                        duration_ms,
+                        error,
+                        exc_info=provider == "local",
+                        extra={
+                            "event_name": "transcription.fallback",
+                            "event_fields": {"provider": provider, "duration_ms": duration_ms},
+                        },
+                    )
+                    continue
+
+                duration_ms = round((time.monotonic() - started) * 1_000)
+                logger.info(
+                    "Audio transcribed via %s (chars=%d duration_ms=%d)",
+                    provider,
+                    len(text),
+                    duration_ms,
+                    extra={
+                        "event_name": "transcription.completed",
+                        "event_fields": {
+                            "provider": provider,
+                            "chars": len(text),
+                            "duration_ms": duration_ms,
+                        },
+                    },
                 )
-            return await asyncio.to_thread(_transcribe_in_process, audio_bytes, mime_type)
-        except _TranscriptionCancelled:
-            logger.debug("Whisper transcription cancelled")
+                if text and transcription.cache_enabled:
+                    _cache_put(audio_hash, text, max_entries=transcription.cache_max_entries)
+                return text
+
+            if attempted_any:
+                logger.error("All configured audio transcription providers failed")
+            else:
+                logger.warning("No audio transcription provider was available")
             return ""
+        except _TranscriptionCancelled:
+            logger.debug("Audio transcription cancelled")
+            return ""
+        except asyncio.CancelledError:
+            raise
         except Exception as error:
-            logger.error("Whisper transcription failed: %s", error, exc_info=True)
+            logger.error("Audio transcription failed: %s", error, exc_info=True)
             return ""
 
     return await _get_limiter().run(run, on_cancel=cancel_event.set)
 
 
-async def transcribe_audio(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
+async def transcribe_audio(
+    audio_bytes: bytes,
+    mime_type: str = "audio/ogg",
+    *,
+    platform: str | None = None,
+    chat_id: int | str | None = None,
+) -> str:
     async def load_bytes() -> bytes:
         return audio_bytes
 
-    return await transcribe_audio_source(load_bytes, mime_type)
+    return await transcribe_audio_source(load_bytes, mime_type, platform=platform, chat_id=chat_id)
 
 
 async def close_audio_transcriber() -> None:
@@ -375,6 +510,8 @@ async def close_audio_transcriber() -> None:
     manager, _process_manager = _process_manager, None
     if limiter is not None:
         await limiter.close()
+    await close_transcription_backends()
+    _clear_transcript_cache()
     if manager is not None:
         await asyncio.to_thread(manager.close)
     with _in_process_model_lock:

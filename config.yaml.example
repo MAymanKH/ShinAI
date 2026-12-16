@@ -57,7 +57,45 @@ response:
   group_max_responses: 3
   group_rate_limit_window_seconds: 10.0
 
-# --- Audio Transcription (Whisper) ---
+# --- Audio Transcription ---
+# Providers run in order until one succeeds:
+#   gemini -> Google Gemini Transcribe 1 (strong Arabic/English code-switching)
+#   groq   -> Groq Whisper Large V3 (fast free cloud fallback)
+#   local  -> Local faster-whisper below (last resort when cloud providers fail)
+transcription:
+  providers:
+    - gemini
+    - groq
+    - local
+  cache_enabled: true
+  cache_max_entries: 256
+  gemini:
+    enabled: true
+    model: gemini-transcribe-1
+    # 'verbatim' keeps exact speech/dialect; 'smart' cleans filler words.
+    mode: verbatim
+    # Leave empty for automatic language detection (recommended for mixed Arabic/English).
+    language_codes: []
+    # Optional biasing terms, names, or technical jargon (up to 1000 phrases).
+    custom_vocabulary: []
+    timeout_seconds: 45.0
+    # Uses the chat-eligible Gemini provider from ai.providers by default.
+    # Optionally set `provider: my_gemini` or standalone `api_keys:`.
+  groq:
+    enabled: true
+    model: whisper-large-v3
+    base_url: https://api.groq.com/openai/v1
+    # Reuses a Groq provider from ai.providers by default, or set api_key / provider here.
+    # api_key: "gsk_your_key_here"
+    # 'auto' detects language per clip; or set an ISO-639-1 code like 'ar' or 'en'.
+    language: auto
+    # Optional short spelling/context hint for Whisper (up to ~224 tokens).
+    # prompt: "Arabic and English conversation."
+    timeout_seconds: 20.0
+    cooldown_seconds: 300.0
+    max_file_bytes: 25000000
+
+# --- Local Audio Transcription Fallback (Whisper) ---
 whisper:
   # Recommended: large-v3-turbo (best quality-to-speed ratio, ~3GB RAM with int8)
   # Options: tiny | base | small | medium | large-v2 | large-v3-turbo

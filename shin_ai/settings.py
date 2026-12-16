@@ -64,6 +64,46 @@ class WhisperSettings:
     max_file_bytes: int
 
 
+TranscriptionProviderType = Literal["gemini", "groq", "local"]
+
+
+@dataclass(frozen=True, slots=True)
+class GeminiTranscriptionSettings:
+    enabled: bool = True
+    model: str = "gemini-transcribe-1"
+    mode: Literal["verbatim", "smart"] = "verbatim"
+    language_codes: tuple[str, ...] = ()
+    custom_vocabulary: tuple[str, ...] = ()
+    timeout_seconds: float = 45.0
+    provider: str | None = None
+    api_keys: dict[str, str] = field(default_factory=dict)
+    inline_max_bytes: int = 12_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class GroqTranscriptionSettings:
+    enabled: bool = True
+    model: str = "whisper-large-v3"
+    base_url: str = "https://api.groq.com/openai/v1"
+    api_key: str | None = None
+    provider: str | None = None
+    language: str = "auto"
+    prompt: str | None = None
+    timeout_seconds: float = 20.0
+    cooldown_seconds: float = 300.0
+    max_file_bytes: int = 25_000_000
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionSettings:
+    providers: tuple[TranscriptionProviderType, ...] = ("gemini", "groq", "local")
+    cache_enabled: bool = True
+    cache_max_entries: int = 256
+    max_file_bytes: int | None = None
+    gemini: GeminiTranscriptionSettings = field(default_factory=GeminiTranscriptionSettings)
+    groq: GroqTranscriptionSettings = field(default_factory=GroqTranscriptionSettings)
+
+
 @dataclass(frozen=True, slots=True)
 class EmbeddingSettings:
     model: str
@@ -179,6 +219,7 @@ class ShinAISettings:
     group_rate_limit_window_seconds: float
     web_search_timeout_seconds: float
     whisper: WhisperSettings
+    transcription: TranscriptionSettings
     embedding: EmbeddingSettings
     retrieval: RetrievalSettings
     chroma: ChromaSettings
@@ -228,6 +269,164 @@ def _optional_string(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _string_tuple(value: Any, *, name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list of non-empty strings.")
+    items: list[str] = []
+    for entry in value:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError(f"{name} entries must be non-empty strings.")
+        items.append(entry.strip())
+    return tuple(dict.fromkeys(items))
+
+
+def _parse_api_key_map(raw: Any, *, name: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{name} must be a mapping of aliases to API keys.")
+    parsed: dict[str, str] = {}
+    for alias, key in raw.items():
+        if not isinstance(alias, str) or not alias.strip() or not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{name} aliases and values must be non-empty strings.")
+        normalized_alias = alias.strip()
+        if normalized_alias in parsed:
+            raise ValueError(f"{name}: duplicate key alias '{normalized_alias}'.")
+        parsed[normalized_alias] = key.strip()
+    return parsed
+
+
+def _parse_transcription(
+    raw: dict[str, Any], providers: dict[str, ProviderSettings]
+) -> TranscriptionSettings:
+    if not isinstance(raw, dict):
+        raise ValueError("transcription must be a mapping.")
+
+    providers_raw = raw.get("providers")
+    if providers_raw is None:
+        ordered_providers: tuple[TranscriptionProviderType, ...] = ("gemini", "groq", "local")
+    else:
+        if not isinstance(providers_raw, list) or not providers_raw:
+            raise ValueError("transcription.providers must be a non-empty list.")
+        allowed = {"gemini", "groq", "local"}
+        normalized: list[TranscriptionProviderType] = []
+        for entry in providers_raw:
+            provider_type = str(entry or "").strip().lower()
+            if provider_type not in allowed:
+                raise ValueError(
+                    f"transcription.providers entries must be 'gemini', 'groq', or 'local', got '{entry}'."
+                )
+            if provider_type not in normalized:
+                normalized.append(provider_type)  # type: ignore[arg-type]
+        ordered_providers = tuple(normalized)
+
+    max_file_bytes_raw = raw.get("max_file_bytes")
+    max_file_bytes = (
+        None
+        if max_file_bytes_raw is None
+        else _positive_int(max_file_bytes_raw, name="transcription.max_file_bytes", default=25_000_000)
+    )
+
+    gemini_raw = raw.get("gemini") or {}
+    if not isinstance(gemini_raw, dict):
+        raise ValueError("transcription.gemini must be a mapping.")
+    gemini_mode = str(gemini_raw.get("mode", "verbatim")).strip().lower()
+    if gemini_mode not in {"verbatim", "smart"}:
+        raise ValueError(f"transcription.gemini.mode must be 'verbatim' or 'smart', got '{gemini_mode}'.")
+    gemini_model = str(gemini_raw.get("model", "gemini-transcribe-1")).strip()
+    if not gemini_model:
+        raise ValueError("transcription.gemini.model cannot be empty.")
+    gemini_provider = _optional_string(gemini_raw.get("provider"))
+    if gemini_provider is not None:
+        target = providers.get(gemini_provider)
+        if target is None or target.type != "gemini":
+            raise ValueError(
+                f"transcription.gemini.provider '{gemini_provider}' must reference a type=gemini entry in ai.providers."
+            )
+    gemini_vocab = _string_tuple(
+        gemini_raw.get("custom_vocabulary"), name="transcription.gemini.custom_vocabulary"
+    )
+    if len(gemini_vocab) > 1_000:
+        raise ValueError("transcription.gemini.custom_vocabulary supports at most 1000 phrases.")
+    gemini_settings = GeminiTranscriptionSettings(
+        enabled=bool(gemini_raw.get("enabled", True)),
+        model=gemini_model,
+        mode=gemini_mode,  # type: ignore[arg-type]
+        language_codes=_string_tuple(
+            gemini_raw.get("language_codes"), name="transcription.gemini.language_codes"
+        ),
+        custom_vocabulary=gemini_vocab,
+        timeout_seconds=_positive_float(
+            gemini_raw.get("timeout_seconds"),
+            name="transcription.gemini.timeout_seconds",
+            default=45.0,
+        ),
+        provider=gemini_provider,
+        api_keys=_parse_api_key_map(gemini_raw.get("api_keys"), name="transcription.gemini.api_keys"),
+        inline_max_bytes=_positive_int(
+            gemini_raw.get("inline_max_bytes"),
+            name="transcription.gemini.inline_max_bytes",
+            default=12_000_000,
+        ),
+    )
+
+    groq_raw = raw.get("groq") or {}
+    if not isinstance(groq_raw, dict):
+        raise ValueError("transcription.groq must be a mapping.")
+    groq_model = str(groq_raw.get("model", "whisper-large-v3")).strip()
+    if not groq_model:
+        raise ValueError("transcription.groq.model cannot be empty.")
+    groq_base_url = str(groq_raw.get("base_url", "https://api.groq.com/openai/v1")).strip()
+    if not groq_base_url:
+        raise ValueError("transcription.groq.base_url cannot be empty.")
+    groq_provider = _optional_string(groq_raw.get("provider"))
+    if groq_provider is not None:
+        target = providers.get(groq_provider)
+        if target is None or target.type != "openai":
+            raise ValueError(
+                f"transcription.groq.provider '{groq_provider}' must reference a type=openai entry in ai.providers."
+            )
+    groq_settings = GroqTranscriptionSettings(
+        enabled=bool(groq_raw.get("enabled", True)),
+        model=groq_model,
+        base_url=groq_base_url,
+        api_key=_optional_string(groq_raw.get("api_key")),
+        provider=groq_provider,
+        language=str(groq_raw.get("language", "auto")).strip() or "auto",
+        prompt=_optional_string(groq_raw.get("prompt")),
+        timeout_seconds=_positive_float(
+            groq_raw.get("timeout_seconds"),
+            name="transcription.groq.timeout_seconds",
+            default=20.0,
+        ),
+        cooldown_seconds=_positive_float(
+            groq_raw.get("cooldown_seconds"),
+            name="transcription.groq.cooldown_seconds",
+            default=300.0,
+        ),
+        max_file_bytes=_positive_int(
+            groq_raw.get("max_file_bytes"),
+            name="transcription.groq.max_file_bytes",
+            default=25_000_000,
+        ),
+    )
+
+    return TranscriptionSettings(
+        providers=ordered_providers,
+        cache_enabled=bool(raw.get("cache_enabled", True)),
+        cache_max_entries=_positive_int(
+            raw.get("cache_max_entries"),
+            name="transcription.cache_max_entries",
+            default=256,
+        ),
+        max_file_bytes=max_file_bytes,
+        gemini=gemini_settings,
+        groq=groq_settings,
+    )
 
 
 def _parse_provider(raw: dict[str, Any]) -> ProviderSettings:
@@ -604,6 +803,8 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         rotation=rotation,
     )
 
+    transcription = _parse_transcription(raw.get("transcription") or {}, providers)
+
     web_search_raw = raw.get("web_search") or {}
     firecrawl_raw = raw.get("firecrawl") or {}
     return ShinAISettings(
@@ -629,6 +830,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             default=30.0,
         ),
         whisper=whisper,
+        transcription=transcription,
         embedding=embedding,
         retrieval=retrieval,
         chroma=chroma,

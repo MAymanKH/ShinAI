@@ -56,7 +56,7 @@ def test_wrapped_voice_note_is_transcribed(monkeypatch, quoted) -> None:
     monkeypatch.setattr(whatsapp, "NewClient", lambda _: client)
     platform = whatsapp.WhatsAppPlatform("test")
 
-    async def transcribe(loader, mime_type):
+    async def transcribe(loader, mime_type, **_kwargs):
         assert mime_type == audio.mimetype
         return "السلام عليكم" if await loader() == b"voice" else ""
 
@@ -116,7 +116,7 @@ def test_wrapped_history_sync_voice_note_is_transcribed(monkeypatch) -> None:
     )
     platform.ingest_history_sync(sync_event)
 
-    async def transcribe(loader, mime_type):
+    async def transcribe(loader, mime_type, **_kwargs):
         assert mime_type == audio.mimetype
         return "أهلاً بك" if await loader() == b"voice" else ""
 

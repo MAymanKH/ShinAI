@@ -51,7 +51,7 @@ I wanted an AI that didn't just stand on the sidelines waiting for a command, bu
 - 📝 **Long-term Memory**: Remembers past conversations using vector embeddings
 - 🎨 **Style Learning**: Learns communication patterns from example messages
 - 🌐 **Real-Time Web Search**: Web searching, fetching, and scraping capabilities used when needed
-- 🎙️ **Voice Message Transcription**: Local, fast, and free audio transcription using faster-whisper
+- 🎙️ **Voice Message Transcription**: Audio transcription with Gemini Transcribe 1, Groq Whisper fallback, and local faster-whisper as a last resort
 - 📌 **Sticker Support**: Send stickers as responses with custom mappings
 - 😀 **Emoji Reactions**: React to messages with emojis instead of text
 - 📨 **Multi-Message Responses**: Send multiple sequential messages with automatic delays
@@ -158,7 +158,7 @@ listed there with a comment explaining it and a sensible default. It is kept
 in step with the parser in `shin_ai/settings.py`, which validates the file at
 startup and fails with an explicit message naming the offending key.
 
-The main sections are `platform`, `logging`, `response`, `whisper`,
+The main sections are `platform`, `logging`, `response`, `transcription`, `whisper`,
 `web_search`, `retrieval`, `embedding`, `chroma`, `runtime`, `coordination`
 and `ai`.
 
@@ -387,7 +387,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `pin_group_message`, `unpin_group_message` | `message_id` | Pins or unpins a message in the current group or channel | Telegram, Discord |
 | `rename_group` | `title` | Renames the current group or Discord channel | Telegram, Discord, WhatsApp |
 | `search_chat_history` | `query` or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or reads a retained message by ID | All platforms |
-| `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand via the configured Whisper model | All platforms ✅ |
+| `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
 | `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory with fine-grained filters when the injected memories are insufficient | All platforms ✅ |
@@ -478,7 +478,8 @@ message or its reply chain. With no ID, the tools check the current message,
 up to 10 replies, and up to five recent candidates. Each interaction can
 make two image calls and two audio calls. Image count, byte limits, and the
 15-second download timeout are configurable under `runtime`. Audio downloads
-also use `whisper.max_file_bytes` and go to local Whisper.
+use `transcription.max_file_bytes` (or `whisper.max_file_bytes`) and run
+through the configured `transcription.providers` fallback chain.
 
 Telegram and Discord cap downloads as they read them. WhatsApp's SDK buffers
 each download internally. ShinAI requires a declared size, rejects missing or
@@ -503,9 +504,21 @@ To avoid invading group chats inappropriately, any message that might be a conti
 ### Audio Processing Pipeline
 
 When a voice message or audio file is requested by the model, the transcription
-service admits one bounded download at a time. By default `faster-whisper` runs
-in a spawned child process, keeping native inference off the event loop and
-allowing the OS to reclaim its memory after the configured idle timeout.
+service admits one bounded download at a time, checks its bounded in-memory
+transcript cache, and tries providers in order under `transcription.providers`:
+
+1. **Gemini Transcribe 1 (`gemini`)**: Uses `google-genai`'s Interactions API
+   with the chat-eligible Gemini key pool and shared key cooldown scheduler.
+   Small clips send inline audio; files above `inline_max_bytes` upload via the
+   Files API and delete the remote copy afterward.
+2. **Groq Whisper (`groq`)**: Falls back to Groq's OpenAI-compatible
+   `/audio/transcriptions` endpoint (`whisper-large-v3`), auto-reusing a Groq
+   provider in `ai.providers` or an explicit `transcription.groq.api_key`, with
+   coordinated rate-limit cooldowns.
+3. **Local Whisper (`local`)**: Last resort when cloud providers are
+   unconfigured, on cooldown, or fail. By default `faster-whisper` runs in a
+   spawned child process, keeping native inference off the event loop and
+   allowing the OS to reclaim its memory after the configured idle timeout.
 
 If logs show `unexpected keyword argument 'metadata_errors'`, reinstall the
 project dependencies with `python -m pip install -r requirements.txt` and restart

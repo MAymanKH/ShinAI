@@ -253,12 +253,15 @@ async def transcribe_chat_audio(
     handle = (target.voice or target.audio) if target else None
     if handle is None:
         return "No voice message or audio file found for that target in this chat."
-    limit = get_settings().whisper.max_file_bytes
+    settings = get_settings()
+    limit = settings.transcription.max_file_bytes or settings.whisper.max_file_bytes
     if handle.size_bytes is not None and handle.size_bytes > limit:
         return f"Audio in message {target.id} exceeds the transcription size limit."
     text = await transcribe_audio_source(
         partial(_download, platform, handle, limit),
         handle.mime_type or "audio/ogg",
+        platform=msg.platform,
+        chat_id=msg.chat.id,
     )
     if not text:
         return f"Transcription for message {target.id} produced no text."
@@ -268,4 +271,4 @@ async def transcribe_chat_audio(
         len(text),
         extra={"event_name": "media.transcribed"},
     )
-    return f"Whisper transcription for message {target.id} (may contain errors):\n{text}"
+    return f"Audio transcription for message {target.id} (may contain errors):\n{text}"

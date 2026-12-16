@@ -54,7 +54,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Model response parsing | `core/response_policy.py` | Control tags never leak into user-visible text |
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded inference concurrency |
-| Audio | `services/audio_transcriber.py` | Downloads are bounded; Whisper can run in a reclaimable child process |
+| Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
 | Short context | `utils/context_manager.py` | Credential-scoped context with LRU, per-chat size, and idle TTL limits |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |

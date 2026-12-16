@@ -39,7 +39,7 @@ TRANSCRIBE_AUDIO_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "transcribe_audio",
-        "description": "Download and transcribe a voice message or audio file in this chat with local Whisper.",
+        "description": "Download and transcribe a voice message or audio file in this chat.",
         "parameters": {
             "type": "object",
             "properties": {"message_id": _MESSAGE_ID},

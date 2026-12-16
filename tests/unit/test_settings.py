@@ -1,3 +1,5 @@
+import pytest
+
 from shin_ai import settings
 
 
@@ -15,3 +17,92 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.chroma.path == settings.PROJECT_ROOT / "chroma_db"
     assert parsed.chroma.mode == "embedded"
     assert parsed.ai.primary in parsed.ai.providers
+    assert parsed.transcription.providers == ("gemini", "groq", "local")
+    assert parsed.transcription.gemini.model == "gemini-transcribe-1"
+    assert parsed.transcription.gemini.mode == "verbatim"
+    assert parsed.transcription.groq.model == "whisper-large-v3"
+    assert parsed.transcription.groq.language == "auto"
+
+
+def _minimal_raw_config(**extra) -> dict:
+    return {
+        "ai": {
+            "primary": "gem",
+            "providers": [
+                {
+                    "name": "gem",
+                    "type": "gemini",
+                    "models": ["gemini-3.5-flash"],
+                    "api_keys": {"k1": "secret"},
+                },
+                {
+                    "name": "groq_chat",
+                    "type": "openai",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "api_key": "gsk_test",
+                    "model": "llama-3.3-70b-versatile",
+                },
+            ],
+        },
+        **extra,
+    }
+
+
+def test_transcription_settings_defaults_and_custom_values() -> None:
+    default_parsed = settings.parse_settings(_minimal_raw_config())
+    assert default_parsed.transcription.providers == ("gemini", "groq", "local")
+    assert default_parsed.transcription.cache_enabled is True
+    assert default_parsed.transcription.max_file_bytes is None
+
+    custom_parsed = settings.parse_settings(
+        _minimal_raw_config(
+            transcription={
+                "providers": ["groq", "gemini", "groq", "local"],
+                "cache_enabled": False,
+                "cache_max_entries": 64,
+                "max_file_bytes": 10_000_000,
+                "gemini": {
+                    "model": "gemini-transcribe-1",
+                    "mode": "smart",
+                    "language_codes": ["ar-EG", "en-US"],
+                    "custom_vocabulary": ["ShinAI", "backend", "ShinAI"],
+                    "provider": "gem",
+                },
+                "groq": {
+                    "model": "whisper-large-v3-turbo",
+                    "provider": "groq_chat",
+                    "language": "ar",
+                    "prompt": "Egyptian Arabic and English tech terms",
+                },
+            }
+        )
+    )
+    tr = custom_parsed.transcription
+    assert tr.providers == ("groq", "gemini", "local")
+    assert tr.cache_enabled is False
+    assert tr.cache_max_entries == 64
+    assert tr.max_file_bytes == 10_000_000
+    assert tr.gemini.mode == "smart"
+    assert tr.gemini.language_codes == ("ar-EG", "en-US")
+    assert tr.gemini.custom_vocabulary == ("ShinAI", "backend")
+    assert tr.gemini.provider == "gem"
+    assert tr.groq.model == "whisper-large-v3-turbo"
+    assert tr.groq.provider == "groq_chat"
+    assert tr.groq.language == "ar"
+    assert tr.groq.prompt == "Egyptian Arabic and English tech terms"
+
+
+@pytest.mark.parametrize(
+    ("transcription_cfg", "match"),
+    [
+        ({"providers": []}, "non-empty list"),
+        ({"providers": ["invalid"]}, "gemini"),
+        ({"gemini": {"mode": "creative"}}, "verbatim"),
+        ({"gemini": {"provider": "groq_chat"}}, "type=gemini"),
+        ({"gemini": {"custom_vocabulary": [f"term-{i}" for i in range(1001)]}}, "1000"),
+        ({"groq": {"provider": "gem"}}, "type=openai"),
+    ],
+)
+def test_transcription_settings_rejects_invalid_values(transcription_cfg: dict, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        settings.parse_settings(_minimal_raw_config(transcription=transcription_cfg))
