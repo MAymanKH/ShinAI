@@ -25,7 +25,7 @@ from shin_ai.services.transcription_backends import (
     transcribe_with_groq,
 )
 from shin_ai.settings import TranscriptionSettings, get_settings
-from shin_ai.utils.logger_config import logger
+from shin_ai.utils.logger_config import content_preview, logger
 
 _MIME_SUFFIXES = {
     "audio/ogg": ".ogg",
@@ -424,17 +424,20 @@ async def transcribe_audio_source(
             if transcription.cache_enabled:
                 cached = _cache_get(audio_hash)
                 if cached is not None:
+                    preview = content_preview(cached.text)
                     logger.info(
-                        "Audio transcription cache hit — provider=%s model=%s chars=%d",
+                        "Audio transcription cache hit — provider=%s model=%s chars=%d text=%r",
                         cached.provider,
                         cached.model,
                         len(cached.text),
+                        preview,
                         extra={
                             "event_name": "transcription.cache_hit",
                             "event_fields": {
                                 "provider": cached.provider,
                                 "model": cached.model,
                                 "chars": len(cached.text),
+                                "text": preview,
                                 "cached": True,
                             },
                         },
@@ -499,12 +502,14 @@ async def transcribe_audio_source(
                     continue
 
                 duration_ms = round((time.monotonic() - started) * 1_000)
+                preview = content_preview(text)
                 logger.info(
-                    "Audio transcribed — provider=%s model=%s chars=%d duration_ms=%d",
+                    "Audio transcribed — provider=%s model=%s chars=%d duration_ms=%d text=%r",
                     provider,
                     model,
                     len(text),
                     duration_ms,
+                    preview,
                     extra={
                         "event_name": "transcription.completed",
                         "event_fields": {
@@ -512,6 +517,7 @@ async def transcribe_audio_source(
                             "model": model,
                             "chars": len(text),
                             "duration_ms": duration_ms,
+                            "text": preview,
                         },
                     },
                 )

@@ -282,8 +282,12 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog)
             ("gemini", settings.transcription.gemini.model),
         ]
         assert f"provider=gemini model={settings.transcription.gemini.model}" in completed[0].getMessage()
+        assert "أنا عملت deploy للـ backend" in completed[0].getMessage()
+        assert completed[0].event_fields["text"] == "أنا عملت deploy للـ backend"
         assert f"provider=groq model={settings.transcription.groq.model}" in completed[1].getMessage()
+        assert completed[1].event_fields["text"] == "groq fallback transcript"
         assert f"provider=local model={settings.transcription.local.model}" in completed[2].getMessage()
+        assert completed[2].event_fields["text"] == "local whisper transcript"
 
         fallbacks = [
             record
@@ -348,7 +352,9 @@ def test_transcript_cache_hits_and_evicts_lru(monkeypatch, caplog) -> None:
         assert len(cache_hits) == 3
         assert cache_hits[0].event_fields["provider"] == "gemini"
         assert cache_hits[0].event_fields["model"] == settings.transcription.gemini.model
+        assert cache_hits[0].event_fields["text"] == "text:a"
         assert f"provider=gemini model={settings.transcription.gemini.model}" in cache_hits[0].getMessage()
+        assert "text='text:a'" in cache_hits[0].getMessage()
 
         await limiter.close()
 
