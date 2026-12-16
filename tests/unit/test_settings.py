@@ -106,3 +106,49 @@ def test_transcription_settings_defaults_and_custom_values() -> None:
 def test_transcription_settings_rejects_invalid_values(transcription_cfg: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         settings.parse_settings(_minimal_raw_config(transcription=transcription_cfg))
+
+
+def test_preflight_settings_defaults_and_custom_values() -> None:
+    default_parsed = settings.parse_settings(_minimal_raw_config())
+    assert default_parsed.ai.preflight.enabled is True
+    assert default_parsed.ai.preflight.backend == "provider"
+    assert default_parsed.ai.preflight.model == "gemini-decision-2"
+    assert default_parsed.ai.preflight.threshold == 0.6
+    assert default_parsed.ai.preflight.timeout_seconds is None
+    assert default_parsed.ai.preflight.fallback_to_provider is False
+
+    raw = _minimal_raw_config()
+    raw["ai"]["preflight"] = {
+        "enabled": False,
+        "backend": "gemini_decision",
+        "model": "gemini-decision-2",
+        "threshold": 0.75,
+        "timeout_seconds": 8.0,
+        "provider": "gem",
+        "fallback_to_provider": True,
+    }
+    custom = settings.parse_settings(raw).ai.preflight
+    assert custom.enabled is False
+    assert custom.backend == "gemini_decision"
+    assert custom.model == "gemini-decision-2"
+    assert custom.threshold == 0.75
+    assert custom.timeout_seconds == 8.0
+    assert custom.provider == "gem"
+    assert custom.fallback_to_provider is True
+
+
+@pytest.mark.parametrize(
+    ("preflight_cfg", "match"),
+    [
+        ({"backend": "unknown"}, "gemini_decision"),
+        ({"model": "  "}, "cannot be empty"),
+        ({"threshold": 0.0}, "threshold"),
+        ({"threshold": 1.5}, "threshold"),
+        ({"provider": "groq_chat"}, "type=gemini"),
+    ],
+)
+def test_preflight_settings_rejects_invalid_values(preflight_cfg: dict, match: str) -> None:
+    raw = _minimal_raw_config()
+    raw["ai"]["preflight"] = preflight_cfg
+    with pytest.raises(ValueError, match=match):
+        settings.parse_settings(raw)

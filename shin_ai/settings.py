@@ -40,6 +40,21 @@ class ProviderSettings:
         return normalize_chat_id(platform, chat_id) in self.chats.get(platform, ())
 
 
+PreflightBackend = Literal["provider", "gemini_decision"]
+
+
+@dataclass(frozen=True, slots=True)
+class PreflightSettings:
+    enabled: bool = True
+    backend: PreflightBackend = "provider"
+    model: str = "gemini-decision-2"
+    threshold: float = 0.6
+    timeout_seconds: float | None = None
+    provider: str | None = None
+    api_keys: dict[str, str] = field(default_factory=dict)
+    fallback_to_provider: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class AISettings:
     timeout_seconds: float
@@ -50,6 +65,7 @@ class AISettings:
     primary: str
     fallbacks: tuple[str, ...]
     rotation: str
+    preflight: PreflightSettings = field(default_factory=PreflightSettings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +314,50 @@ def _parse_api_key_map(raw: Any, *, name: str) -> dict[str, str]:
             raise ValueError(f"{name}: duplicate key alias '{normalized_alias}'.")
         parsed[normalized_alias] = key.strip()
     return parsed
+
+
+def _parse_preflight(raw: Any, providers: dict[str, ProviderSettings]) -> PreflightSettings:
+    if raw is None:
+        return PreflightSettings()
+    if not isinstance(raw, dict):
+        raise ValueError("ai.preflight must be a mapping.")
+
+    backend = str(raw.get("backend", "provider")).strip().lower()
+    if backend not in {"provider", "gemini_decision"}:
+        raise ValueError(f"ai.preflight.backend must be 'provider' or 'gemini_decision', got '{backend}'.")
+    model = str(raw.get("model", "gemini-decision-2")).strip()
+    if not model:
+        raise ValueError("ai.preflight.model cannot be empty.")
+
+    threshold = float(0.6 if raw.get("threshold") is None else raw["threshold"])
+    if not math.isfinite(threshold) or not 0.0 < threshold <= 1.0:
+        raise ValueError("ai.preflight.threshold must be a finite number in (0, 1].")
+
+    timeout_raw = raw.get("timeout_seconds")
+    timeout_seconds = (
+        None
+        if timeout_raw is None
+        else _positive_float(timeout_raw, name="ai.preflight.timeout_seconds", default=15.0)
+    )
+
+    provider_name = _optional_string(raw.get("provider"))
+    if provider_name is not None:
+        target = providers.get(provider_name)
+        if target is None or target.type != "gemini":
+            raise ValueError(
+                f"ai.preflight.provider '{provider_name}' must reference a type=gemini entry in ai.providers."
+            )
+
+    return PreflightSettings(
+        enabled=bool(raw.get("enabled", True)),
+        backend=backend,  # type: ignore[arg-type]
+        model=model,
+        threshold=threshold,
+        timeout_seconds=timeout_seconds,
+        provider=provider_name,
+        api_keys=_parse_api_key_map(raw.get("api_keys"), name="ai.preflight.api_keys"),
+        fallback_to_provider=bool(raw.get("fallback_to_provider", False)),
+    )
 
 
 def _parse_transcription(
@@ -782,6 +842,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     rotation = str(ai_raw.get("rotation", "failover")).lower()
     if rotation not in {"failover", "round_robin"}:
         raise ValueError(f"ai.rotation must be 'failover' or 'round_robin', got '{rotation}'.")
+    preflight = _parse_preflight(ai_raw.get("preflight"), providers)
     ai = AISettings(
         timeout_seconds=_positive_float(
             ai_raw.get("timeout_seconds"), name="ai.timeout_seconds", default=60.0
@@ -801,6 +862,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         primary=primary,
         fallbacks=tuple(fallbacks),
         rotation=rotation,
+        preflight=preflight,
     )
 
     transcription = _parse_transcription(raw.get("transcription") or {}, providers)

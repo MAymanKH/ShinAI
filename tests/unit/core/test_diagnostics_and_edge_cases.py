@@ -97,6 +97,117 @@ async def test_preflight_logs_structured_decisions_and_rejects_ambiguous_answers
 
 
 @pytest.mark.asyncio
+async def test_preflight_can_be_disabled_by_config(monkeypatch, override_settings) -> None:
+    from dataclasses import replace
+
+    chat = UnifiedChat(1, "Group", "GROUP")
+    msg = UnifiedMessage(
+        "telegram",
+        10,
+        chat,
+        UnifiedUser(2, "alex", "Alex", False),
+        text="really?",
+        is_speculative_reply=True,
+    )
+    base = handler.get_settings()
+    override_settings(
+        handler,
+        "ai",
+        preflight=replace(base.ai.preflight, enabled=False),
+    )
+    call_provider = AsyncMock(side_effect=AssertionError("preflight provider must not be called"))
+    monkeypatch.setattr(handler, "call_ai_provider", call_provider)
+
+    assert await handler._passes_speculative_preflight(msg, "really?", "") is True
+    call_provider.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preflight_gemini_decision_backend_threshold_and_fallback(
+    monkeypatch, override_settings, caplog
+) -> None:
+    from shin_ai.providers import gemini_decision
+    from shin_ai.providers.gemini_decision import DecisionResult
+    from shin_ai.settings import PreflightSettings
+
+    chat = UnifiedChat(1, "Group", "GROUP")
+    msg = UnifiedMessage(
+        "telegram",
+        10,
+        chat,
+        UnifiedUser(2, "alex", "Alex", False),
+        text="you sure?",
+        is_speculative_reply=True,
+    )
+    history = '19:10:00 (id:9) you [u:99] "Done."'
+
+    override_settings(
+        handler,
+        "ai",
+        preflight=PreflightSettings(
+            enabled=True,
+            backend="gemini_decision",
+            model="gemini-decision-2",
+            threshold=0.6,
+            fallback_to_provider=False,
+        ),
+    )
+    outcomes = iter(
+        [
+            DecisionResult(0.82, 0.91, 30, "gemini-decision-2", "gemini"),
+            DecisionResult(0.41, 0.77, 30, "gemini-decision-2", "gemini"),
+            RuntimeError("temporary error"),
+        ]
+    )
+
+    async def fake_decision(**_kwargs):
+        item = next(outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(gemini_decision, "evaluate_gemini_decision", fake_decision)
+    call_provider = AsyncMock(return_value=("YES", []))
+    monkeypatch.setattr(handler, "call_ai_provider", call_provider)
+
+    with caplog.at_level("INFO", logger="shin_ai"):
+        assert await handler._passes_speculative_preflight(msg, "you sure?", history) is True
+        assert await handler._passes_speculative_preflight(msg, "you sure?", history) is False
+        # Without fallback_to_provider, failure stays silent.
+        assert await handler._passes_speculative_preflight(msg, "you sure?", history) is False
+
+    call_provider.assert_not_awaited()
+    passed = _events(caplog, "preflight.passed")
+    rejected = _events(caplog, "preflight.rejected")
+    assert len(passed) == 1
+    assert passed[0].event_fields["backend"] == "gemini_decision"
+    assert passed[0].event_fields["model"] == "gemini-decision-2"
+    assert passed[0].event_fields["probability"] == 0.82
+    assert len(rejected) == 1
+    assert rejected[0].event_fields["probability"] == 0.41
+
+    # With fallback_to_provider=True, failure falls back to call_ai_provider.
+    override_settings(
+        handler,
+        "ai",
+        preflight=PreflightSettings(
+            enabled=True,
+            backend="gemini_decision",
+            model="gemini-decision-2",
+            threshold=0.6,
+            fallback_to_provider=True,
+        ),
+    )
+    monkeypatch.setattr(
+        gemini_decision,
+        "evaluate_gemini_decision",
+        AsyncMock(side_effect=RuntimeError("decision unavailable")),
+    )
+    assert await handler._passes_speculative_preflight(msg, "you sure?", history) is True
+    call_provider.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog) -> None:
     chat = UnifiedChat(1, "Group", "GROUP")
     user = UnifiedUser(2, "alex", "Alex", False, last_name="Stone")

@@ -208,11 +208,25 @@ ai:
   # Hard total time budget (seconds) across ALL providers and retries for one request
   # After this limit the bot gives up on the request entirely
   global_timeout_seconds: 180.0
-  # Budget for the speculative pre-flight check — the one-word YES/NO call that
-  # decides whether a message following the bot's own is actually aimed at it.
+  # Budget for the speculative pre-flight check — decides whether a message
+  # following the bot's own is actually aimed at it.
   # Capped separately (single attempt, no failover) so it cannot double the
   # provider spend of a busy group. On failure the bot stays silent.
   preflight_timeout_seconds: 15.0
+  # Speculative pre-flight configuration:
+  #   enabled: false skips preflight and lets the main model decide via [SKIP].
+  #   backend: 'provider' uses the normal AI provider chain (YES/NO text).
+  #            'gemini_decision' uses Gemini Decision 2 (zero output tokens,
+  #            calibrated probability, fast and separate from chat quota).
+  preflight:
+    enabled: true
+    backend: provider  # provider | gemini_decision
+    model: gemini-decision-2
+    threshold: 0.6
+    # Optional overrides for gemini_decision:
+    # timeout_seconds: 15.0
+    # provider: my_gemini
+    # fallback_to_provider: false
 
   # -------------------------------------------------------
   # Define as many providers as you like.

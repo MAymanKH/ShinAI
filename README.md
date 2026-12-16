@@ -495,7 +495,9 @@ When the bot identifies a query requiring live data (e.g., current news, weather
 ### Conversational Dynamics
 
 #### Speculative Responses (Pre-flight Evaluation)
-To avoid invading group chats inappropriately, any message that might be a continuation of a conversation with the bot (but doesn't explicitly tag it) undergoes a quick, cost-effective "pre-flight" speculative check. A boolean classifier evaluates the recent context and user intent, determining if the bot should jump in.
+To avoid invading group chats inappropriately, a message that immediately follows the bot's own (without directly tagging or replying to it) can undergo a quick pre-flight check before building the full prompt. Under `ai.preflight`, you can:
+- Toggle pre-flight on or off (`enabled: true | false`; when disabled, the main model decides via `[SKIP]`).
+- Choose `backend: provider` (the default YES/NO check on the active chat provider) or `backend: gemini_decision` (uses `gemini-decision-2` via the Gemini Decisions API with zero output tokens, calibrated probability scoring, and a configurable `threshold`).
 
 #### Queuing & Dynamic Delays
 - **Response Delay**: To simulate typing and reading, replies are held for a randomized delay configured via `config.yaml` (`min_delay_seconds` and `max_delay_seconds` under `response`). Set these to `0.0` to disable the delay entirely. Messages received during this window are queued and processed in order.

@@ -63,9 +63,12 @@ def get_gemini_scheduler(provider: ProviderSettings) -> GeminiScheduler:
 
 async def close_gemini_clients() -> None:
     """Close cached HTTP pools and release the process-local scheduler."""
+    from shin_ai.providers.gemini_decision import close_gemini_decision_client
+
     clients = list({id(client): client for client in _genai_client_cache.values()}.values())
     _genai_client_cache.clear()
     _gemini_schedulers.clear()
+    await close_gemini_decision_client()
 
     for client in clients:
         try:
