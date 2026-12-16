@@ -34,6 +34,7 @@ from shin_ai.core.response_policy import (
 )
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.providers.usage import capture_provider_execution
 from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import get_reply_chain
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
@@ -456,8 +457,9 @@ async def _passes_speculative_preflight(
             duration_ms = round((time.monotonic() - started) * 1_000)
             accepted = decision.probability >= preflight_cfg.threshold
             logger.info(
-                "Pre-flight decision — backend=gemini_decision model=%s accepted=%s prob=%.3f "
+                "Pre-flight decision — backend=gemini_decision provider=%s model=%s accepted=%s prob=%.3f "
                 "conf=%s threshold=%.2f history_msgs=%d history_chars=%d duration_ms=%d",
+                decision.provider,
                 decision.model,
                 accepted,
                 decision.probability,
@@ -471,6 +473,7 @@ async def _passes_speculative_preflight(
                     "event_fields": {
                         "accepted": accepted,
                         "backend": "gemini_decision",
+                        "provider": decision.provider,
                         "model": decision.model,
                         "probability": round(decision.probability, 4),
                         "confidence": round(decision.confidence, 4)
@@ -486,14 +489,24 @@ async def _passes_speculative_preflight(
             return accepted
         except Exception as e:
             if not preflight_cfg.fallback_to_provider:
-                logger.error("Gemini Decision pre-flight failed: %s", e, exc_info=True)
+                logger.error(
+                    "Gemini Decision pre-flight failed — model=%s: %s",
+                    preflight_cfg.model,
+                    e,
+                    exc_info=True,
+                )
                 return False
             remaining = timeout - (time.monotonic() - started)
             if remaining <= 0.5:
-                logger.error("Gemini Decision pre-flight failed with no budget left for fallback: %s", e)
+                logger.error(
+                    "Gemini Decision pre-flight failed with no budget left for fallback — model=%s: %s",
+                    preflight_cfg.model,
+                    e,
+                )
                 return False
             logger.warning(
-                "Gemini Decision pre-flight failed (%s); falling back to chat provider",
+                "Gemini Decision pre-flight failed — model=%s (%s); falling back to chat provider",
+                preflight_cfg.model,
                 e,
             )
             timeout = remaining
@@ -510,21 +523,27 @@ async def _passes_speculative_preflight(
         # silent. It does not deserve the full retry/failover budget of a real
         # reply: a single attempt on a short deadline keeps a busy group from
         # roughly doubling its provider calls, and any failure means silence.
-        async with asyncio.timeout(timeout):
-            eval_ans, _ = await call_ai_provider(
-                msg=msg,
-                system_prompt=eval_system,
-                prompt=eval_prompt,
-                preflight=True,
-                max_retries=1,
-                attempt_timeout_seconds=timeout,
-                global_timeout_seconds=timeout,
-            )
+        with capture_provider_execution() as exec_info:
+            async with asyncio.timeout(timeout):
+                eval_ans, _ = await call_ai_provider(
+                    msg=msg,
+                    system_prompt=eval_system,
+                    prompt=eval_prompt,
+                    preflight=True,
+                    max_retries=1,
+                    attempt_timeout_seconds=timeout,
+                    global_timeout_seconds=timeout,
+                )
         duration_ms = round((time.monotonic() - started) * 1_000)
         raw_preview = " ".join((eval_ans or "").split())[:40]
         accepted = bool(eval_ans and eval_ans.strip().upper() == "YES")
+        used_provider = exec_info["provider"]
+        used_model = exec_info["model"]
         logger.info(
-            "Pre-flight decision — accepted=%s answer=%r history_msgs=%d history_chars=%d duration_ms=%d",
+            "Pre-flight decision — backend=provider provider=%s model=%s accepted=%s answer=%r "
+            "history_msgs=%d history_chars=%d duration_ms=%d",
+            used_provider or "unknown",
+            used_model or "unknown",
             accepted,
             raw_preview,
             len(recent_lines),
@@ -535,6 +554,8 @@ async def _passes_speculative_preflight(
                 "event_fields": {
                     "accepted": accepted,
                     "backend": "provider",
+                    "provider": used_provider,
+                    "model": used_model,
                     "raw_answer": raw_preview,
                     "history_messages": len(recent_lines),
                     "history_chars": len(recent_turns),

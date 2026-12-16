@@ -89,3 +89,37 @@ def test_router_lets_a_slow_provider_finish_its_own_rotation() -> None:
         assert answer == "finished"
 
     run(scenario())
+
+
+def test_router_records_and_logs_winning_provider_and_model(caplog) -> None:
+    from shin_ai.providers.usage import capture_provider_execution, record_provider_execution
+
+    async def scenario() -> None:
+        provider = SimpleNamespace(name="gemini", type="gemini", model=None)
+
+        async def execute(*_args, **_kwargs):
+            record_provider_execution("gemini", "gemini-3.8-flash")
+            return "YES", []
+
+        with caplog.at_level("INFO", logger="shin_ai"):
+            with capture_provider_execution() as info:
+                answer, _ = await call_ai_provider(
+                    msg=None,
+                    system_prompt="system",
+                    prompt="hello",
+                    provider_chain=[provider],
+                    executor=execute,
+                    max_retries=1,
+                )
+
+        assert answer == "YES"
+        assert info == {"provider": "gemini", "model": "gemini-3.8-flash"}
+        succeeded = [
+            record for record in caplog.records if getattr(record, "event_name", None) == "provider.succeeded"
+        ]
+        assert len(succeeded) == 1
+        assert succeeded[0].event_fields["provider"] == "gemini"
+        assert succeeded[0].event_fields["model"] == "gemini-3.8-flash"
+        assert "provider=gemini model=gemini-3.8-flash" in succeeded[0].getMessage()
+
+    run(scenario())

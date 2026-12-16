@@ -1,6 +1,38 @@
 """Structured input, cache, and output counts for model generations."""
 
+from __future__ import annotations
+
+import contextvars
+from contextlib import contextmanager
+
 from shin_ai.utils.logger_config import logger
+
+_last_execution: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar(
+    "shinai_last_execution",
+    default=None,
+)
+
+
+@contextmanager
+def capture_provider_execution():
+    """Capture the winning provider name and model for an AI provider call."""
+    info: dict[str, str | None] = {"provider": None, "model": None}
+    token = _last_execution.set(info)
+    try:
+        yield info
+    finally:
+        _last_execution.reset(token)
+
+
+def record_provider_execution(provider: str | None, model: str | None) -> None:
+    """Record the provider and model that served the current call."""
+    info = _last_execution.get()
+    if info is None:
+        return
+    if provider is not None:
+        info["provider"] = provider
+    if model is not None:
+        info["model"] = model
 
 
 def log_generation_usage(

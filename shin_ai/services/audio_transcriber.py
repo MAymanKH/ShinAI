@@ -13,6 +13,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from shin_ai.services.transcription_backends import (
     transcribe_with_gemini,
     transcribe_with_groq,
 )
-from shin_ai.settings import get_settings
+from shin_ai.settings import TranscriptionSettings, get_settings
 from shin_ai.utils.logger_config import logger
 
 _MIME_SUFFIXES = {
@@ -264,16 +265,33 @@ class WhisperProcessManager:
             self._discard_worker(terminate=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedTranscript:
+    text: str
+    provider: str
+    model: str
+
+
 _in_process_model = None
 _in_process_model_lock = threading.Lock()
 _transcription_limiter: NativeWorkLimiter | None = None
 _process_manager: WhisperProcessManager | None = None
 _service_lock = threading.Lock()
-_transcript_cache: OrderedDict[str, str] = OrderedDict()
+_transcript_cache: OrderedDict[str, _CachedTranscript] = OrderedDict()
 _transcript_cache_lock = threading.Lock()
 
 
-def _cache_get(audio_hash: str) -> str | None:
+def _transcription_model(transcription: TranscriptionSettings, provider: str) -> str:
+    if provider == "gemini":
+        return transcription.gemini.model
+    if provider == "groq":
+        return transcription.groq.model
+    if provider == "local":
+        return transcription.local.model or "large-v3-turbo"
+    return "unknown"
+
+
+def _cache_get(audio_hash: str) -> _CachedTranscript | None:
     with _transcript_cache_lock:
         cached = _transcript_cache.get(audio_hash)
         if cached is not None:
@@ -281,9 +299,16 @@ def _cache_get(audio_hash: str) -> str | None:
         return cached
 
 
-def _cache_put(audio_hash: str, text: str, *, max_entries: int) -> None:
+def _cache_put(
+    audio_hash: str,
+    text: str,
+    *,
+    provider: str,
+    model: str,
+    max_entries: int,
+) -> None:
     with _transcript_cache_lock:
-        _transcript_cache[audio_hash] = text
+        _transcript_cache[audio_hash] = _CachedTranscript(text=text, provider=provider, model=model)
         _transcript_cache.move_to_end(audio_hash)
         while len(_transcript_cache) > max_entries:
             _transcript_cache.popitem(last=False)
@@ -400,14 +425,25 @@ async def transcribe_audio_source(
                 cached = _cache_get(audio_hash)
                 if cached is not None:
                     logger.info(
-                        "Audio transcription cache hit (chars=%d)",
-                        len(cached),
-                        extra={"event_name": "transcription.cache_hit"},
+                        "Audio transcription cache hit — provider=%s model=%s chars=%d",
+                        cached.provider,
+                        cached.model,
+                        len(cached.text),
+                        extra={
+                            "event_name": "transcription.cache_hit",
+                            "event_fields": {
+                                "provider": cached.provider,
+                                "model": cached.model,
+                                "chars": len(cached.text),
+                                "cached": True,
+                            },
+                        },
                     )
-                    return cached
+                    return cached.text
 
             attempted_any = False
             for provider in transcription.providers:
+                model = _transcription_model(transcription, provider)
                 started = time.monotonic()
                 try:
                     if provider == "gemini":
@@ -432,7 +468,12 @@ async def transcribe_audio_source(
                     logger.debug("Audio transcription cancelled")
                     return ""
                 except BackendUnavailable as reason:
-                    logger.debug("Skipping transcription provider '%s': %s", provider, reason)
+                    logger.debug(
+                        "Skipping transcription provider — provider=%s model=%s reason=%s",
+                        provider,
+                        model,
+                        reason,
+                    )
                     continue
                 except asyncio.CancelledError:
                     raise
@@ -440,35 +481,48 @@ async def transcribe_audio_source(
                     attempted_any = True
                     duration_ms = round((time.monotonic() - started) * 1_000)
                     logger.warning(
-                        "Transcription provider '%s' failed (%dms): %s",
+                        "Transcription provider failed — provider=%s model=%s duration_ms=%d: %s",
                         provider,
+                        model,
                         duration_ms,
                         error,
                         exc_info=provider == "local",
                         extra={
                             "event_name": "transcription.fallback",
-                            "event_fields": {"provider": provider, "duration_ms": duration_ms},
+                            "event_fields": {
+                                "provider": provider,
+                                "model": model,
+                                "duration_ms": duration_ms,
+                            },
                         },
                     )
                     continue
 
                 duration_ms = round((time.monotonic() - started) * 1_000)
                 logger.info(
-                    "Audio transcribed via %s (chars=%d duration_ms=%d)",
+                    "Audio transcribed — provider=%s model=%s chars=%d duration_ms=%d",
                     provider,
+                    model,
                     len(text),
                     duration_ms,
                     extra={
                         "event_name": "transcription.completed",
                         "event_fields": {
                             "provider": provider,
+                            "model": model,
                             "chars": len(text),
                             "duration_ms": duration_ms,
                         },
                     },
                 )
                 if text and transcription.cache_enabled:
-                    _cache_put(audio_hash, text, max_entries=transcription.cache_max_entries)
+                    _cache_put(
+                        audio_hash,
+                        text,
+                        provider=provider,
+                        model=model,
+                        max_entries=transcription.cache_max_entries,
+                    )
                 return text
 
             if attempted_any:

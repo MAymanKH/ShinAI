@@ -73,11 +73,18 @@ async def test_preflight_logs_structured_decisions_and_rejects_ambiguous_answers
     )
     history = '19:10:00 (id:9) you [u:99] "Done."'
 
+    from shin_ai.providers.usage import record_provider_execution
+
     answers = iter(["YES", "NO — not YES", "YES because maybe", ""])
+
+    async def fake_provider(**_kwargs):
+        record_provider_execution("gemini", "gemini-3.8-flash")
+        return next(answers), []
+
     monkeypatch.setattr(
         handler,
         "call_ai_provider",
-        AsyncMock(side_effect=lambda **_kwargs: (next(answers), [])),
+        AsyncMock(side_effect=fake_provider),
     )
 
     with caplog.at_level("INFO", logger="shin_ai"):
@@ -90,10 +97,15 @@ async def test_preflight_logs_structured_decisions_and_rejects_ambiguous_answers
     rejected = _events(caplog, "preflight.rejected")
     assert len(passed) == 1
     assert passed[0].event_fields["accepted"] is True
+    assert passed[0].event_fields["provider"] == "gemini"
+    assert passed[0].event_fields["model"] == "gemini-3.8-flash"
     assert passed[0].event_fields["history_messages"] == 1
     assert passed[0].event_fields["raw_answer"] == "YES"
+    assert "backend=provider provider=gemini model=gemini-3.8-flash" in passed[0].getMessage()
     assert len(rejected) == 3
     assert all(item.event_fields["accepted"] is False for item in rejected)
+    assert all(item.event_fields["provider"] == "gemini" for item in rejected)
+    assert all(item.event_fields["model"] == "gemini-3.8-flash" for item in rejected)
 
 
 @pytest.mark.asyncio
@@ -181,9 +193,13 @@ async def test_preflight_gemini_decision_backend_threshold_and_fallback(
     rejected = _events(caplog, "preflight.rejected")
     assert len(passed) == 1
     assert passed[0].event_fields["backend"] == "gemini_decision"
+    assert passed[0].event_fields["provider"] == "gemini"
     assert passed[0].event_fields["model"] == "gemini-decision-2"
     assert passed[0].event_fields["probability"] == 0.82
+    assert "backend=gemini_decision provider=gemini model=gemini-decision-2" in passed[0].getMessage()
     assert len(rejected) == 1
+    assert rejected[0].event_fields["provider"] == "gemini"
+    assert rejected[0].event_fields["model"] == "gemini-decision-2"
     assert rejected[0].event_fields["probability"] == 0.41
 
     # With fallback_to_provider=True, failure falls back to call_ai_provider.

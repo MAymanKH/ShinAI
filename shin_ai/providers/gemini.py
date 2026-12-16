@@ -30,7 +30,7 @@ from shin_ai.providers.gemini_keys import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
-from shin_ai.providers.usage import log_generation_usage
+from shin_ai.providers.usage import log_generation_usage, record_provider_execution
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
@@ -220,6 +220,7 @@ async def gemini_api(
                     raise RuntimeError("Gemini response contained neither text nor pending actions")
 
                 await reservation.succeeded()
+                record_provider_execution(provider.name if provider else "gemini", model)
                 logger.debug(
                     "Gemini pair succeeded — model=%s key=%s",
                     model,

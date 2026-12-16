@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.registry import ProviderSettings, get_provider_chain
+from shin_ai.providers.usage import capture_provider_execution, record_provider_execution
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
@@ -71,24 +72,33 @@ async def call_ai_provider(
                 # models does that work itself, and cutting the rotation short
                 # left later models untried. Each provider applies the attempt
                 # timeout to a single model call instead.
-                answer, pending_actions = await execute(
-                    provider,
-                    msg,
-                    system_prompt,
-                    retry_prompt,
-                    platform,
-                    attempt_timeout_seconds=attempt_timeout_seconds,
-                    **({"preflight": True} if preflight else {}),
-                )
+                with capture_provider_execution() as attempt_info:
+                    answer, pending_actions = await execute(
+                        provider,
+                        msg,
+                        system_prompt,
+                        retry_prompt,
+                        platform,
+                        attempt_timeout_seconds=attempt_timeout_seconds,
+                        **({"preflight": True} if preflight else {}),
+                    )
                 if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
                     raise RuntimeError("AI provider returned empty response")
+                used_provider = attempt_info["provider"] or provider.name
+                used_model = attempt_info["model"] or getattr(provider, "model", None)
+                record_provider_execution(used_provider, used_model)
                 logger.info(
-                    "AI provider succeeded — provider=%s attempt=%s",
-                    provider.name,
+                    "AI provider succeeded — provider=%s model=%s attempt=%s",
+                    used_provider,
+                    used_model or "unknown",
                     attempt,
                     extra={
                         "event_name": "provider.succeeded",
-                        "event_fields": {"provider": provider.name, "attempt": attempt},
+                        "event_fields": {
+                            "provider": used_provider,
+                            "model": used_model,
+                            "attempt": attempt,
+                        },
                     },
                 )
                 return answer, pending_actions

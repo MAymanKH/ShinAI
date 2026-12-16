@@ -203,7 +203,7 @@ def test_mime_normalization_and_upload_mapping() -> None:
     assert transcription_backends._groq_upload_info("audio/mp4") == ("audio.m4a", "audio/mp4")
 
 
-def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch) -> None:
+def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog) -> None:
     async def scenario() -> None:
         base = get_settings()
         settings = replace(
@@ -218,63 +218,89 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch) -> None
         limiter = NativeWorkLimiter(1, task_name="test-fallback")
         monkeypatch.setattr(audio_transcriber, "_get_limiter", lambda: limiter)
 
-        # 1. Gemini succeeds -> Groq and local are never called.
-        gem = AsyncMock(return_value="أنا عملت deploy للـ backend")
-        groq = AsyncMock(return_value="groq text")
-        local = AsyncMock(return_value="local text")
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
-        monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
+        with caplog.at_level("INFO", logger="shin_ai"):
+            # 1. Gemini succeeds -> Groq and local are never called.
+            gem = AsyncMock(return_value="أنا عملت deploy للـ backend")
+            groq = AsyncMock(return_value="groq text")
+            local = AsyncMock(return_value="local text")
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
+            monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-        assert await audio_transcriber.transcribe_audio(b"clip-1", platform="telegram", chat_id=10) == (
-            "أنا عملت deploy للـ backend"
-        )
-        gem.assert_awaited_once_with(b"clip-1", "audio/ogg", platform="telegram", chat_id=10)
-        groq.assert_not_awaited()
-        local.assert_not_awaited()
+            assert await audio_transcriber.transcribe_audio(b"clip-1", platform="telegram", chat_id=10) == (
+                "أنا عملت deploy للـ backend"
+            )
+            gem.assert_awaited_once_with(b"clip-1", "audio/ogg", platform="telegram", chat_id=10)
+            groq.assert_not_awaited()
+            local.assert_not_awaited()
 
-        # 2. Gemini fails -> Groq succeeds -> local is never called.
-        gem = AsyncMock(side_effect=RuntimeError("429 quota exceeded"))
-        groq = AsyncMock(return_value="groq fallback transcript")
-        local = AsyncMock(return_value="local text")
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
-        monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
+            # 2. Gemini fails -> Groq succeeds -> local is never called.
+            gem = AsyncMock(side_effect=RuntimeError("429 quota exceeded"))
+            groq = AsyncMock(return_value="groq fallback transcript")
+            local = AsyncMock(return_value="local text")
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
+            monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-        assert await audio_transcriber.transcribe_audio(b"clip-2") == "groq fallback transcript"
-        gem.assert_awaited_once()
-        groq.assert_awaited_once()
-        local.assert_not_awaited()
+            assert await audio_transcriber.transcribe_audio(b"clip-2") == "groq fallback transcript"
+            gem.assert_awaited_once()
+            groq.assert_awaited_once()
+            local.assert_not_awaited()
 
-        # 3. Gemini unavailable and Groq fails -> local Whisper runs as last resort.
-        gem = AsyncMock(side_effect=transcription_backends.BackendUnavailable("no keys"))
-        groq = AsyncMock(side_effect=RuntimeError("groq timeout"))
-        local = AsyncMock(return_value="local whisper transcript")
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
-        monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
+            # 3. Gemini unavailable and Groq fails -> local Whisper runs as last resort.
+            gem = AsyncMock(side_effect=transcription_backends.BackendUnavailable("no keys"))
+            groq = AsyncMock(side_effect=RuntimeError("groq timeout"))
+            local = AsyncMock(return_value="local whisper transcript")
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
+            monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-        assert await audio_transcriber.transcribe_audio(b"clip-3") == "local whisper transcript"
-        local.assert_awaited_once()
+            assert await audio_transcriber.transcribe_audio(b"clip-3") == "local whisper transcript"
+            local.assert_awaited_once()
 
-        # 4. Gemini succeeds with empty string (silence) -> does not wake local Whisper.
-        gem = AsyncMock(return_value="")
-        groq = AsyncMock(return_value="should not run")
-        local = AsyncMock(return_value="should not run")
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
-        monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
-        monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
+            # 4. Gemini succeeds with empty string (silence) -> does not wake local Whisper.
+            gem = AsyncMock(return_value="")
+            groq = AsyncMock(return_value="should not run")
+            local = AsyncMock(return_value="should not run")
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", gem)
+            monkeypatch.setattr(audio_transcriber, "transcribe_with_groq", groq)
+            monkeypatch.setattr(audio_transcriber, "_transcribe_local", local)
 
-        assert await audio_transcriber.transcribe_audio(b"silence") == ""
-        groq.assert_not_awaited()
-        local.assert_not_awaited()
+            assert await audio_transcriber.transcribe_audio(b"silence") == ""
+            groq.assert_not_awaited()
+            local.assert_not_awaited()
+
+        completed = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "transcription.completed"
+        ]
+        assert [(r.event_fields["provider"], r.event_fields["model"]) for r in completed] == [
+            ("gemini", settings.transcription.gemini.model),
+            ("groq", settings.transcription.groq.model),
+            ("local", settings.transcription.local.model),
+            ("gemini", settings.transcription.gemini.model),
+        ]
+        assert f"provider=gemini model={settings.transcription.gemini.model}" in completed[0].getMessage()
+        assert f"provider=groq model={settings.transcription.groq.model}" in completed[1].getMessage()
+        assert f"provider=local model={settings.transcription.local.model}" in completed[2].getMessage()
+
+        fallbacks = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "transcription.fallback"
+        ]
+        assert [(r.event_fields["provider"], r.event_fields["model"]) for r in fallbacks] == [
+            ("gemini", settings.transcription.gemini.model),
+            ("groq", settings.transcription.groq.model),
+        ]
 
         await limiter.close()
 
     asyncio.run(scenario())
 
 
-def test_transcript_cache_hits_and_evicts_lru(monkeypatch) -> None:
+def test_transcript_cache_hits_and_evicts_lru(monkeypatch, caplog) -> None:
     async def scenario() -> None:
         base = get_settings()
         settings = replace(
@@ -298,20 +324,31 @@ def test_transcript_cache_hits_and_evicts_lru(monkeypatch) -> None:
 
         monkeypatch.setattr(audio_transcriber, "transcribe_with_gemini", fake_gemini)
 
-        assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
-        assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
-        assert calls == [b"a"]
+        with caplog.at_level("INFO", logger="shin_ai"):
+            assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
+            assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
+            assert calls == [b"a"]
 
-        assert await audio_transcriber.transcribe_audio(b"b") == "text:b"
-        # Touch 'a' so 'b' becomes least-recently-used.
-        assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
-        assert await audio_transcriber.transcribe_audio(b"c") == "text:c"
-        assert calls == [b"a", b"b", b"c"]
+            assert await audio_transcriber.transcribe_audio(b"b") == "text:b"
+            # Touch 'a' so 'b' becomes least-recently-used.
+            assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
+            assert await audio_transcriber.transcribe_audio(b"c") == "text:c"
+            assert calls == [b"a", b"b", b"c"]
 
-        # 'a' is still cached, 'b' was evicted.
-        assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
-        assert await audio_transcriber.transcribe_audio(b"b") == "text:b"
-        assert calls == [b"a", b"b", b"c", b"b"]
+            # 'a' is still cached, 'b' was evicted.
+            assert await audio_transcriber.transcribe_audio(b"a") == "text:a"
+            assert await audio_transcriber.transcribe_audio(b"b") == "text:b"
+            assert calls == [b"a", b"b", b"c", b"b"]
+
+        cache_hits = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "transcription.cache_hit"
+        ]
+        assert len(cache_hits) == 3
+        assert cache_hits[0].event_fields["provider"] == "gemini"
+        assert cache_hits[0].event_fields["model"] == settings.transcription.gemini.model
+        assert f"provider=gemini model={settings.transcription.gemini.model}" in cache_hits[0].getMessage()
 
         await limiter.close()
 

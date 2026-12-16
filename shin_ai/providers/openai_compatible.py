@@ -16,6 +16,7 @@ from openai import AsyncOpenAI
 
 from shin_ai.core.chat_tools import ChatToolContext
 from shin_ai.providers.tool_loop import run_tool_calling_chat
+from shin_ai.providers.usage import record_provider_execution
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
@@ -131,7 +132,7 @@ async def openai_provider(
     )
 
     async def _call() -> tuple[str, list[dict]]:
-        return await run_tool_calling_chat(
+        result = await run_tool_calling_chat(
             provider_name=cfg.name,
             create_completion=client.chat.completions.create,
             system_prompt=system_prompt,
@@ -141,6 +142,8 @@ async def openai_provider(
             turn_timeout=timeout,
             preflight=preflight,
         )
+        record_provider_execution(cfg.name, cfg.model)
+        return result
 
     if semaphore is not None:
         async with semaphore:
