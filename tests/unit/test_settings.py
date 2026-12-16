@@ -22,6 +22,9 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.transcription.gemini.mode == "verbatim"
     assert parsed.transcription.groq.model == "whisper-large-v3"
     assert parsed.transcription.groq.language == "auto"
+    assert parsed.transcription.max_file_bytes == 25_000_000
+    assert parsed.transcription.local.model == "large-v3-turbo"
+    assert parsed.transcription.local.idle_timeout_seconds == 600.0
 
 
 def _minimal_raw_config(**extra) -> dict:
@@ -52,7 +55,9 @@ def test_transcription_settings_defaults_and_custom_values() -> None:
     default_parsed = settings.parse_settings(_minimal_raw_config())
     assert default_parsed.transcription.providers == ("gemini", "groq", "local")
     assert default_parsed.transcription.cache_enabled is True
-    assert default_parsed.transcription.max_file_bytes is None
+    assert default_parsed.transcription.max_file_bytes == 25_000_000
+    assert default_parsed.transcription.local.model == "large-v3-turbo"
+    assert default_parsed.transcription.local.language == "auto"
 
     custom_parsed = settings.parse_settings(
         _minimal_raw_config(
@@ -74,6 +79,13 @@ def test_transcription_settings_defaults_and_custom_values() -> None:
                     "language": "ar",
                     "prompt": "Egyptian Arabic and English tech terms",
                 },
+                "local": {
+                    "model": "small",
+                    "language": "en",
+                    "cpu_threads": 4,
+                    "idle_timeout_seconds": 120,
+                    "timeout_seconds": 90,
+                },
             }
         )
     )
@@ -90,6 +102,11 @@ def test_transcription_settings_defaults_and_custom_values() -> None:
     assert tr.groq.provider == "groq_chat"
     assert tr.groq.language == "ar"
     assert tr.groq.prompt == "Egyptian Arabic and English tech terms"
+    assert tr.local.model == "small"
+    assert tr.local.language == "en"
+    assert tr.local.cpu_threads == 4
+    assert tr.local.idle_timeout_seconds == 120.0
+    assert tr.local.timeout_seconds == 90.0
 
 
 @pytest.mark.parametrize(
@@ -101,6 +118,7 @@ def test_transcription_settings_defaults_and_custom_values() -> None:
         ({"gemini": {"provider": "groq_chat"}}, "type=gemini"),
         ({"gemini": {"custom_vocabulary": [f"term-{i}" for i in range(1001)]}}, "1000"),
         ({"groq": {"provider": "gem"}}, "type=openai"),
+        ({"local": "small"}, "transcription.local"),
     ],
 )
 def test_transcription_settings_rejects_invalid_values(transcription_cfg: dict, match: str) -> None:

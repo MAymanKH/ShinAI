@@ -61,7 +61,7 @@ response:
 # Providers run in order until one succeeds:
 #   gemini -> Google Gemini Transcribe 1 (strong Arabic/English code-switching)
 #   groq   -> Groq Whisper Large V3 (fast free cloud fallback)
-#   local  -> Local faster-whisper below (last resort when cloud providers fail)
+#   local  -> Local faster-whisper (last resort when cloud providers fail)
 transcription:
   providers:
     - gemini
@@ -69,6 +69,8 @@ transcription:
     - local
   cache_enabled: true
   cache_max_entries: 256
+  # Reject oversized audio after download; only one download is retained at a time.
+  max_file_bytes: 25000000
   gemini:
     enabled: true
     model: gemini-transcribe-1
@@ -94,25 +96,21 @@ transcription:
     timeout_seconds: 20.0
     cooldown_seconds: 300.0
     max_file_bytes: 25000000
-
-# --- Local Audio Transcription Fallback (Whisper) ---
-whisper:
-  # Recommended: large-v3-turbo (best quality-to-speed ratio, ~3GB RAM with int8)
-  # Options: tiny | base | small | medium | large-v2 | large-v3-turbo
-  model: large-v3-turbo
-  # Transcription language: 'ar' for Arabic, 'en' for English, 'auto' to detect
-  language: auto
-  # Max CPU threads for Whisper inference (keep low on shared/weak servers)
-  cpu_threads: 2
-  # One inference at a time is normally fastest overall on a shared CPU and avoids workspace growth.
-  max_concurrent_transcriptions: 1
-  # A child process lets the OS fully reclaim Whisper's native memory after it becomes idle.
-  process_isolation: true
-  idle_timeout_seconds: 600
-  # Kill and replace a stuck worker after this hard per-file deadline.
-  timeout_seconds: 180
-  # Reject oversized audio after download; only one download is retained at a time.
-  max_file_bytes: 25000000
+  local:
+    # Recommended: large-v3-turbo (best quality-to-speed ratio, ~3GB RAM with int8)
+    # Options: tiny | base | small | medium | large-v2 | large-v3-turbo
+    model: large-v3-turbo
+    # Transcription language: 'ar' for Arabic, 'en' for English, 'auto' to detect
+    language: auto
+    # Max CPU threads for Whisper inference (keep low on shared/weak servers)
+    cpu_threads: 2
+    # One inference at a time is normally fastest overall on a shared CPU and avoids workspace growth.
+    max_concurrent_transcriptions: 1
+    # A child process lets the OS fully reclaim Whisper's native memory after it becomes idle.
+    process_isolation: true
+    idle_timeout_seconds: 600
+    # Kill and replace a stuck worker after this hard per-file deadline.
+    timeout_seconds: 180
 
 # --- Web Search (optional - fallback to duckduckgo if not configured) ---
 # firecrawl:

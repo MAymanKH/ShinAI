@@ -8,10 +8,11 @@ import threading
 from shin_ai.settings import (
     AISettings,
     FirecrawlSettings,
+    LocalTranscriptionSettings,
     PlatformSettings,
     ProviderSettings,
     ShinAISettings,
-    WhisperSettings,
+    TranscriptionSettings,
     get_settings,
     parse_settings,
     reload_settings,
@@ -21,7 +22,8 @@ from shin_ai.settings import (
 ProviderConfig = ProviderSettings
 AIConfig = AISettings
 PlatformConfig = PlatformSettings
-WhisperConfig = WhisperSettings
+LocalTranscriptionConfig = LocalTranscriptionSettings
+TranscriptionConfig = TranscriptionSettings
 FirecrawlConfig = FirecrawlSettings
 ShinAIConfig = ShinAISettings
 _parse_config = parse_settings

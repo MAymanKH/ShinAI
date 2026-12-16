@@ -299,9 +299,9 @@ def _get_limiter() -> NativeWorkLimiter:
     if _transcription_limiter is None:
         with _service_lock:
             if _transcription_limiter is None:
-                whisper = get_settings().whisper
+                local = get_settings().transcription.local
                 _transcription_limiter = NativeWorkLimiter(
-                    1 if whisper.process_isolation else whisper.max_concurrent_transcriptions,
+                    1 if local.process_isolation else local.max_concurrent_transcriptions,
                     task_name="shinai-audio-transcription",
                 )
     return _transcription_limiter
@@ -312,13 +312,13 @@ def _get_process_manager() -> WhisperProcessManager:
     if _process_manager is None:
         with _service_lock:
             if _process_manager is None:
-                whisper = get_settings().whisper
+                local = get_settings().transcription.local
                 _process_manager = WhisperProcessManager(
-                    model_name=whisper.model or "large-v3-turbo",
-                    cpu_threads=whisper.cpu_threads,
-                    language=whisper.language,
-                    idle_timeout_seconds=whisper.idle_timeout_seconds,
-                    timeout_seconds=whisper.timeout_seconds,
+                    model_name=local.model or "large-v3-turbo",
+                    cpu_threads=local.cpu_threads,
+                    language=local.language,
+                    idle_timeout_seconds=local.idle_timeout_seconds,
+                    timeout_seconds=local.timeout_seconds,
                 )
     return _process_manager
 
@@ -329,9 +329,9 @@ def _get_in_process_model():
         return _in_process_model
     with _in_process_model_lock:
         if _in_process_model is None:
-            whisper = get_settings().whisper
-            logger.info("Loading in-process Whisper model '%s'...", whisper.model)
-            _in_process_model = _create_model(whisper.model, whisper.cpu_threads)
+            local = get_settings().transcription.local
+            logger.info("Loading in-process Whisper model '%s'...", local.model)
+            _in_process_model = _create_model(local.model, local.cpu_threads)
     return _in_process_model
 
 
@@ -340,7 +340,7 @@ def _transcribe_in_process(audio_bytes: bytes, mime_type: str) -> str:
         _get_in_process_model(),
         audio_bytes,
         mime_type,
-        get_settings().whisper.language,
+        get_settings().transcription.local.language,
     )
     logger.debug(
         "Whisper transcription complete — lang=%s probability=%.2f chars=%d",
@@ -356,8 +356,8 @@ async def _transcribe_local(
     mime_type: str,
     cancel_event: threading.Event,
 ) -> str:
-    whisper = get_settings().whisper
-    if whisper.process_isolation:
+    local = get_settings().transcription.local
+    if local.process_isolation:
         return await asyncio.to_thread(
             _get_process_manager().transcribe,
             audio_bytes,
@@ -377,10 +377,8 @@ async def transcribe_audio_source(
     """Download and transcribe inside one slot to bound retained audio bytes."""
     cancel_event = threading.Event()
 
-    settings = get_settings()
-    whisper = settings.whisper
-    transcription = settings.transcription
-    max_file_bytes = transcription.max_file_bytes or whisper.max_file_bytes
+    transcription = get_settings().transcription
+    max_file_bytes = transcription.max_file_bytes
 
     async def run(commit) -> str:
         try:

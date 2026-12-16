@@ -158,7 +158,7 @@ listed there with a comment explaining it and a sensible default. It is kept
 in step with the parser in `shin_ai/settings.py`, which validates the file at
 startup and fails with an explicit message naming the offending key.
 
-The main sections are `platform`, `logging`, `response`, `transcription`, `whisper`,
+The main sections are `platform`, `logging`, `response`, `transcription`,
 `web_search`, `retrieval`, `embedding`, `chroma`, `runtime`, `coordination`
 and `ai`.
 
@@ -478,8 +478,8 @@ message or its reply chain. With no ID, the tools check the current message,
 up to 10 replies, and up to five recent candidates. Each interaction can
 make two image calls and two audio calls. Image count, byte limits, and the
 15-second download timeout are configurable under `runtime`. Audio downloads
-use `transcription.max_file_bytes` (or `whisper.max_file_bytes`) and run
-through the configured `transcription.providers` fallback chain.
+use `transcription.max_file_bytes` and run through the configured
+`transcription.providers` fallback chain.
 
 Telegram and Discord cap downloads as they read them. WhatsApp's SDK buffers
 each download internally. ShinAI requires a declared size, rejects missing or

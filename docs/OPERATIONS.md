@@ -91,7 +91,7 @@ busy server may temporarily have one Whisper worker per bot instance.
 
 If memory still grows continuously after traffic stops, check these first:
 
-1. Confirm `whisper.process_isolation` is `true` and observe the worker exit log.
+1. Confirm `transcription.local.process_isolation` is `true` and observe the worker exit log.
 2. Lower `runtime.max_pending_interactions` if queued messages retain too much
    platform metadata during extreme bursts.
 3. Lower `runtime.context.max_chats`, `messages_per_chat`, or

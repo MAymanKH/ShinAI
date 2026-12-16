@@ -115,7 +115,7 @@ def test_audio_downloads_are_bounded_before_inference(monkeypatch, override_sett
             active -= 1
             return b"1234"
 
-        override_settings(audio_transcriber, "whisper", max_file_bytes=3)
+        override_settings(audio_transcriber, "transcription", max_file_bytes=3)
         # One shared limiter: the point of the test is that both downloads
         # contend for the same single slot.
         limiter = NativeWorkLimiter(1, task_name="test-transcription")
@@ -149,12 +149,15 @@ def test_cancelled_process_transcription_signals_worker_and_holds_slot(
                 cancellation_seen.set()
             return "transcribed"
 
-        override_settings(audio_transcriber, "whisper", process_isolation=True)
-        # Keep this cancellation test isolated to local Whisper process execution.
-        base_settings = audio_transcriber.get_settings()
+        base_settings = get_settings()
         local_only = replace(
             base_settings,
-            transcription=replace(base_settings.transcription, providers=("local",), cache_enabled=False),
+            transcription=replace(
+                base_settings.transcription,
+                providers=("local",),
+                cache_enabled=False,
+                local=replace(base_settings.transcription.local, process_isolation=True),
+            ),
         )
         monkeypatch.setattr(audio_transcriber, "get_settings", lambda: local_only)
         monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)

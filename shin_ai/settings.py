@@ -69,15 +69,14 @@ class AISettings:
 
 
 @dataclass(frozen=True, slots=True)
-class WhisperSettings:
-    model: str
-    language: str
-    cpu_threads: int
-    max_concurrent_transcriptions: int
-    process_isolation: bool
-    idle_timeout_seconds: float
-    timeout_seconds: float
-    max_file_bytes: int
+class LocalTranscriptionSettings:
+    model: str = "large-v3-turbo"
+    language: str = "auto"
+    cpu_threads: int = 2
+    max_concurrent_transcriptions: int = 1
+    process_isolation: bool = True
+    idle_timeout_seconds: float = 600.0
+    timeout_seconds: float = 180.0
 
 
 TranscriptionProviderType = Literal["gemini", "groq", "local"]
@@ -115,9 +114,10 @@ class TranscriptionSettings:
     providers: tuple[TranscriptionProviderType, ...] = ("gemini", "groq", "local")
     cache_enabled: bool = True
     cache_max_entries: int = 256
-    max_file_bytes: int | None = None
+    max_file_bytes: int = 25_000_000
     gemini: GeminiTranscriptionSettings = field(default_factory=GeminiTranscriptionSettings)
     groq: GroqTranscriptionSettings = field(default_factory=GroqTranscriptionSettings)
+    local: LocalTranscriptionSettings = field(default_factory=LocalTranscriptionSettings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +234,6 @@ class ShinAISettings:
     group_rate_limit_max_responses: int
     group_rate_limit_window_seconds: float
     web_search_timeout_seconds: float
-    whisper: WhisperSettings
     transcription: TranscriptionSettings
     embedding: EmbeddingSettings
     retrieval: RetrievalSettings
@@ -360,9 +359,44 @@ def _parse_preflight(raw: Any, providers: dict[str, ProviderSettings]) -> Prefli
     )
 
 
+def _parse_local_transcription(raw: Any) -> LocalTranscriptionSettings:
+    if raw is None:
+        return LocalTranscriptionSettings()
+    if not isinstance(raw, dict):
+        raise ValueError("transcription.local must be a mapping.")
+    return LocalTranscriptionSettings(
+        model=str(raw.get("model", "large-v3-turbo")),
+        language=str(raw.get("language", "auto")),
+        cpu_threads=_positive_int(
+            raw.get("cpu_threads"),
+            name="transcription.local.cpu_threads",
+            default=2,
+        ),
+        max_concurrent_transcriptions=_positive_int(
+            raw.get("max_concurrent_transcriptions"),
+            name="transcription.local.max_concurrent_transcriptions",
+            default=1,
+        ),
+        process_isolation=bool(raw.get("process_isolation", True)),
+        idle_timeout_seconds=_positive_float(
+            raw.get("idle_timeout_seconds"),
+            name="transcription.local.idle_timeout_seconds",
+            default=600.0,
+        ),
+        timeout_seconds=_positive_float(
+            raw.get("timeout_seconds"),
+            name="transcription.local.timeout_seconds",
+            default=180.0,
+        ),
+    )
+
+
 def _parse_transcription(
-    raw: dict[str, Any], providers: dict[str, ProviderSettings]
+    raw: Any,
+    providers: dict[str, ProviderSettings],
 ) -> TranscriptionSettings:
+    if raw is None:
+        raw = {}
     if not isinstance(raw, dict):
         raise ValueError("transcription must be a mapping.")
 
@@ -384,11 +418,10 @@ def _parse_transcription(
                 normalized.append(provider_type)  # type: ignore[arg-type]
         ordered_providers = tuple(normalized)
 
-    max_file_bytes_raw = raw.get("max_file_bytes")
-    max_file_bytes = (
-        None
-        if max_file_bytes_raw is None
-        else _positive_int(max_file_bytes_raw, name="transcription.max_file_bytes", default=25_000_000)
+    max_file_bytes = _positive_int(
+        raw.get("max_file_bytes"),
+        name="transcription.max_file_bytes",
+        default=25_000_000,
     )
 
     gemini_raw = raw.get("gemini") or {}
@@ -475,6 +508,8 @@ def _parse_transcription(
         ),
     )
 
+    local_settings = _parse_local_transcription(raw.get("local"))
+
     return TranscriptionSettings(
         providers=ordered_providers,
         cache_enabled=bool(raw.get("cache_enabled", True)),
@@ -486,6 +521,7 @@ def _parse_transcription(
         max_file_bytes=max_file_bytes,
         gemini=gemini_settings,
         groq=groq_settings,
+        local=local_settings,
     )
 
 
@@ -777,34 +813,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         database=str(chroma_raw.get("database", "default_database")),
     )
 
-    whisper_raw = raw.get("whisper") or {}
-    whisper = WhisperSettings(
-        model=str(whisper_raw.get("model", "large-v3-turbo")),
-        language=str(whisper_raw.get("language", "auto")),
-        cpu_threads=_positive_int(whisper_raw.get("cpu_threads"), name="whisper.cpu_threads", default=2),
-        max_concurrent_transcriptions=_positive_int(
-            whisper_raw.get("max_concurrent_transcriptions"),
-            name="whisper.max_concurrent_transcriptions",
-            default=1,
-        ),
-        process_isolation=bool(whisper_raw.get("process_isolation", True)),
-        idle_timeout_seconds=_positive_float(
-            whisper_raw.get("idle_timeout_seconds"),
-            name="whisper.idle_timeout_seconds",
-            default=600.0,
-        ),
-        timeout_seconds=_positive_float(
-            whisper_raw.get("timeout_seconds"),
-            name="whisper.timeout_seconds",
-            default=180.0,
-        ),
-        max_file_bytes=_positive_int(
-            whisper_raw.get("max_file_bytes"),
-            name="whisper.max_file_bytes",
-            default=25_000_000,
-        ),
-    )
-
     ai_raw = raw.get("ai") or {}
     providers_raw = ai_raw.get("providers") or []
     if not providers_raw:
@@ -865,7 +873,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         preflight=preflight,
     )
 
-    transcription = _parse_transcription(raw.get("transcription") or {}, providers)
+    transcription = _parse_transcription(raw.get("transcription"), providers)
 
     web_search_raw = raw.get("web_search") or {}
     firecrawl_raw = raw.get("firecrawl") or {}
@@ -891,7 +899,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             name="web_search.timeout_seconds",
             default=30.0,
         ),
-        whisper=whisper,
         transcription=transcription,
         embedding=embedding,
         retrieval=retrieval,
