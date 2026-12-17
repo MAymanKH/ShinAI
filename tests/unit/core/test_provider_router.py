@@ -237,6 +237,9 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
 
     async def analyze(**kwargs):
         nonlocal now
+        if kwargs["contents"] == ["hello"]:
+            calls.append("fallback")
+            return SimpleNamespace(text="fallback answered", function_calls=None)
         calls.append("vision")
         now += 3
         return SimpleNamespace(text="a cat", function_calls=None)
@@ -265,13 +268,13 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
             provider_chain=[primary, vision],
             max_retries=1,
             attempt_timeout_seconds=12,
-            global_timeout_seconds=5,
+            global_timeout_seconds=10,
             clock=lambda: now,
         )
     )
-    assert answer is None
-    assert calls == ["chat", "vision"]
-    assert timeouts == [5, 3]
+    assert answer == "fallback answered"
+    assert calls == ["chat", "vision", "fallback"]
+    assert timeouts == [5, 3, 5]
 
 
 def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkeypatch, caplog):
@@ -431,14 +434,14 @@ def test_openai_fast_fails_auth_and_rate_limit_to_fallback_and_retries_503_clean
     assert sleeps == [0.5]
 
 
-def test_openai_semaphore_wait_respects_active_generation_budget(monkeypatch) -> None:
+def test_openai_semaphore_wait_leaves_time_for_fallback(monkeypatch) -> None:
     from unittest.mock import AsyncMock
 
+    from shin_ai.core.provider_router import execute_provider_once
     from shin_ai.providers import openai_compatible
-    from shin_ai.providers.budget import ProviderBudget, bind_budget
     from shin_ai.settings import ProviderSettings
 
-    cfg = ProviderSettings(
+    primary = ProviderSettings(
         name="limited",
         type="openai",
         base_url="https://example.invalid/v1",
@@ -446,23 +449,38 @@ def test_openai_semaphore_wait_respects_active_generation_budget(monkeypatch) ->
         model="m",
         concurrency=1,
     )
-    sem = asyncio.Semaphore(1)
+    now = 0.0
+    waits = []
+    sem = asyncio.Semaphore(0)
+
+    async def wait_for_slot(acquire, **kwargs):
+        nonlocal now
+        acquire.close()
+        timeout = kwargs["timeout"]
+        waits.append(timeout)
+        now += timeout
+        raise TimeoutError
+
+    async def execute(provider, *args, **kwargs):
+        if provider is primary:
+            return await execute_provider_once(provider, *args, **kwargs)
+        return "fallback", []
+
     monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=sem))
     monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=SimpleNamespace()))
-
-    async def scenario() -> None:
-        await sem.acquire()
-        try:
-            now = 0.0
-            budget = ProviderBudget(lambda: now, 0.05, 5.0)
-            with bind_budget(budget):
-                try:
-                    await openai_compatible.openai_provider(cfg, "system", "prompt")
-                except TimeoutError:
-                    pass
-                else:
-                    raise AssertionError("Expected TimeoutError when semaphore wait exceeds budget")
-        finally:
-            sem.release()
-
-    run(scenario())
+    monkeypatch.setattr(asyncio, "wait_for", wait_for_slot)
+    answer, _ = run(
+        call_ai_provider(
+            msg=SimpleNamespace(platform="telegram", chat=SimpleNamespace(id=1)),
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[primary, _provider("fallback", "gemini")],
+            executor=execute,
+            clock=lambda: now,
+            global_timeout_seconds=10,
+            attempt_timeout_seconds=2,
+        )
+    )
+    assert answer == "fallback"
+    assert waits == [5.0]
+    assert sem.locked()

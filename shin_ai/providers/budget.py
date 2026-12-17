@@ -43,11 +43,14 @@ def current_budget() -> ProviderBudget | None:
 
 
 @contextmanager
-def bind_budget(budget: ProviderBudget):
+def bind_budget(budget: ProviderBudget, *, reserved: float = 0.0):
+    """Hide fallback time from all nested calls while preserving local time and quota credits."""
     token = _current.set(budget)
+    budget.deadline -= reserved
     try:
         yield
     finally:
+        budget.deadline += reserved
         _current.reset(token)
 
 

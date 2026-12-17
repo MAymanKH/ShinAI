@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Literal
 
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
@@ -33,7 +34,9 @@ def _error_status_code(error: BaseException) -> int | None:
     return None
 
 
-def _openai_retry_policy(error: BaseException, *, has_fallback: bool) -> str:
+def _openai_retry_policy(
+    error: BaseException, *, has_fallback: bool
+) -> Literal["stop", "retry_clean", "retry_with_context"]:
     """Choose whether a failed OpenAI-compatible call should stop, retry cleanly, or adapt."""
     if isinstance(error, ValueError):
         return "stop"
@@ -101,28 +104,30 @@ async def call_ai_provider(
         has_fallback = index + 1 < len(chain)
         provider_start_remaining = budget.remaining()
         provider_share = provider_start_remaining / (len(chain) - index)
-        fallback_reserve = max(0.0, provider_start_remaining - provider_share) if has_fallback else 0.0
+        # Gemini manages its reserve inside the rotation. OpenAI shares one
+        # deadline across queueing, retries, tool turns and nested generation.
+        fallback_reserve = 0.0 if rotates_keys else provider_start_remaining - provider_share
         for attempt in range(1, attempts + 1):
-            remaining = budget.remaining()
+            remaining = budget.remaining() - fallback_reserve
             if remaining <= 0:
+                if has_fallback:
+                    break
                 logger.error(
                     "Global AI timeout exhausted during retry",
                     extra={"event_name": "provider.deadline"},
                 )
                 break
             attempt_cap = min(attempt_timeout_seconds, remaining)
-            if not rotates_keys and attempt > 1 and has_fallback:
-                retry_budget = remaining - fallback_reserve
-                if retry_budget <= 0:
-                    break
-                attempt_cap = min(attempt_timeout_seconds, retry_budget)
             options: dict[str, object] = {}
             if preflight:
                 options["preflight"] = True
             if rotates_keys:
                 options["rotation_budget_seconds"] = remaining / (len(chain) - index)
             try:
-                with capture_provider_execution() as attempt_info, bind_budget(budget):
+                with (
+                    capture_provider_execution() as attempt_info,
+                    bind_budget(budget, reserved=fallback_reserve),
+                ):
                     answer, pending_actions = await execute(
                         provider,
                         msg,

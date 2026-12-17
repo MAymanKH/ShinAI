@@ -541,9 +541,10 @@ compatible with the Whisper decoder.
   Set the allowance to zero to keep the original deadline. Preflight and
   standalone image requests receive no extension. A slow outage can still
   exhaust the budget before all pairs are tried.
-- Each Gemini provider gets one rotation and a share of the remaining budget.
-  Unused time passes to the next provider. `ai.max_retries` controls attempts
-  for OpenAI-compatible providers.
+- Each provider gets an equal share of the time left when its turn starts.
+  Unused time passes to the next provider. Gemini gets one rotation.
+  OpenAI-compatible providers share their allocation across concurrency waits,
+  all model turns, and up to `ai.max_retries` attempts.
 
 ---
 
