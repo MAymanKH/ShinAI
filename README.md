@@ -565,7 +565,8 @@ generate a reply for that chat. Gemini providers use their own configured keys a
 - Supports native **multimodal image understanding** (photos, stickers).
 - In normal conditions the bot starts with the first configured model. It
   tries one key per model before another pass, skipping leased or cooling pairs.
-  Gemini 3 and 4 use low thinking effort for faster replies. A first chat turn
+  Gemini 3 and 4 default to `thinking_level: low` for faster replies (override
+  per provider in `config.yaml`; preflight always uses `low`). A first chat turn
   taking at least six seconds moves that model behind alternatives for a minute.
 - A quota error cools the affected pair. The bot honors retry delays and waits
   until midnight Pacific for an explicit daily limit. A new key can resume a
@@ -581,13 +582,14 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   and there is no key count limit. Startup regenerates `data/gemini_keys.json` from these mappings,
   and runtime rotation reads that file. Use unique aliases across providers unless
   they refer to the same key.
-- `/gstats` lists chat models in current rotation order for each provider. It
-  counts eligible, busy, and cooling keys separately. Eligible keys include
-  those whose last request succeeded, keys with no recorded outcome, and keys
-  ready to retry after a cooldown. The command reads shared state without
-  calling Gemini, so it cannot measure remaining quota or guarantee success.
-  Admins can use `/gstats_details` for key aliases, failure categories, and
-  cooldown expiry times in UTC.
+- `/gstats` lists chat models in current rotation order for each Gemini provider,
+  plus configured Gemini preflight (`gemini-decision-2`) and transcription
+  (`gemini-transcribe-1`) pools. It counts eligible, busy, and cooling keys
+  separately. Eligible keys include those whose last request succeeded, keys with
+  no recorded outcome, and keys ready to retry after a cooldown. The command reads
+  shared state without calling Gemini, so it cannot measure remaining quota or
+  guarantee success. Admins can use `/gstats_details` for key aliases, failure
+  categories, redacted error summaries, and cooldown expiry times in UTC.
 - Configured using the `gemini` provider type in `config.yaml`.
 
 ### OpenAI-Compatible APIs

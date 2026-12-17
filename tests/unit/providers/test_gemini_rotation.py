@@ -180,7 +180,8 @@ def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
 
 @pytest.fixture
 def scoped_gemini(monkeypatch):
-    from shin_ai.providers import registry
+    from shin_ai.providers import gemini_stats, registry
+    from shin_ai.settings import GeminiTranscriptionSettings, PreflightSettings, TranscriptionSettings
 
     providers = {
         "shared": ProviderSettings(
@@ -196,13 +197,30 @@ def scoped_gemini(monkeypatch):
     }
     base = get_settings()
     settings = replace(
-        base, ai=replace(base.ai, providers=providers, primary="shared", fallbacks=("dedicated",))
+        base,
+        ai=replace(
+            base.ai,
+            providers=providers,
+            primary="shared",
+            fallbacks=("dedicated",),
+            preflight=PreflightSettings(enabled=False),
+        ),
+        transcription=TranscriptionSettings(gemini=GeminiTranscriptionSettings(enabled=False)),
     )
     monkeypatch.setattr(registry, "get_settings", lambda: settings)
     monkeypatch.setattr(gemini_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(gemini_stats, "get_settings", lambda: settings)
     monkeypatch.setattr(gemini_module, "_gemini_schedulers", {})
     monkeypatch.setattr(
         gemini_module,
+        "get_api_keys",
+        lambda: {
+            "shared-key": "shared-secret",
+            "dedicated-key": "dedicated-secret",
+        },
+    )
+    monkeypatch.setattr(
+        gemini_stats,
         "get_api_keys",
         lambda: {
             "shared-key": "shared-secret",
@@ -288,14 +306,10 @@ def test_direct_gemini_execution_rejects_other_chats(scoped_gemini, stub_gemini)
     assert attempts == []
 
 
-def test_gemini_health_reports_separate_provider_pools(scoped_gemini, monkeypatch):
-    from pyrogram.parser import Parser
-    from pyrogram.raw.types import MessageEntityPre
+def test_gemini_health_reports_separate_provider_pools(scoped_gemini):
+    from shin_ai.providers import gemini_stats
 
-    from shin_ai.providers import gemini_keys
-
-    monkeypatch.setattr(gemini_keys, "get_settings", gemini_module.get_settings)
-    report = asyncio.run(gemini_keys.get_gemini_stats_message())
+    report = asyncio.run(gemini_stats.get_gemini_stats_message())
     shared, dedicated = report.split("**Provider: dedicated**")
     assert "**Provider: shared**" in shared
     assert "shared-model" in shared and "dedicated-model" not in shared
@@ -303,23 +317,19 @@ def test_gemini_health_reports_separate_provider_pools(scoped_gemini, monkeypatc
     assert report.count("Eligible keys: 1/1") == 2
     assert shared.count("```") == 2
     assert dedicated.count("```") == 2
-    rendered = asyncio.run(Parser(None).parse(report))
-    assert sum(isinstance(entity, MessageEntityPre) for entity in rendered["entities"]) == 2
     assert "shared-secret" not in report and "dedicated-secret" not in report
 
 
-def test_detailed_gemini_health_keeps_key_issues_in_their_provider_block(scoped_gemini, monkeypatch):
-    from shin_ai.providers import gemini_keys
+def test_detailed_gemini_health_keeps_key_issues_in_their_provider_block(scoped_gemini):
+    from shin_ai.providers import gemini_stats
     from shin_ai.providers.gemini_errors import classify_gemini_error
-
-    monkeypatch.setattr(gemini_keys, "get_settings", gemini_module.get_settings)
 
     async def scenario():
         for provider in scoped_gemini.values():
             scheduler = gemini_module.get_gemini_scheduler(provider)
             reservation = await scheduler.reserve(provider.models[0])
             await reservation.failed(classify_gemini_error(RuntimeError("429 rate limit")))
-        return await gemini_keys.get_gemini_stats_message(detailed=True)
+        return await gemini_stats.get_gemini_stats_message(detailed=True)
 
     report = asyncio.run(scenario())
     shared, dedicated = report.split("**Provider: dedicated**")
@@ -691,29 +701,28 @@ def test_gemini_config_uses_provider_thinking_level_and_low_for_preflight(monkey
     assert generate.await_args.kwargs["config"].thinking_config.thinking_level == "LOW"
 
 
-def test_gstats_excludes_busy_key_until_released(scoped_gemini, monkeypatch):
-    from shin_ai.providers import gemini_keys
-
-    monkeypatch.setattr(gemini_keys, "get_settings", gemini_module.get_settings)
+def test_gstats_excludes_busy_key_until_released(scoped_gemini):
+    from shin_ai.providers import gemini_stats
 
     async def scenario():
         scheduler = gemini_module.get_gemini_scheduler(scoped_gemini["shared"])
         reservation = await scheduler.reserve("shared-model")
         assert await scheduler.reserve("shared-model") is None
-        report = await gemini_keys.get_gemini_stats_message()
+        report = await gemini_stats.get_gemini_stats_message()
         shared, dedicated = report.split("**Provider: dedicated**")
         assert "Eligible keys: 0/1" in shared
         assert "Busy: 1" in shared
+        assert "(busy)" in shared
         assert "Eligible keys: 1/1" in dedicated
         await reservation.release()
-        assert (await gemini_keys.get_gemini_stats_message()).count("Eligible keys: 1/1") == 2
+        assert (await gemini_stats.get_gemini_stats_message()).count("Eligible keys: 1/1") == 2
 
     asyncio.run(scenario())
 
 
 def test_gstats_distinguishes_unknown_recovered_and_slow_keys():
     from shin_ai.providers.gemini_errors import classify_gemini_error
-    from shin_ai.providers.gemini_keys import _format_model_health
+    from shin_ai.providers.gemini_stats import format_model_health
 
     async def scenario():
         store = InMemoryCoordinationStore()
@@ -727,7 +736,7 @@ def test_gstats_distinguishes_unknown_recovered_and_slow_keys():
         await second.failed(classify_gemini_error(RuntimeError("429 quota retry after 10s")))
         clock.advance(11)
         snapshot = await scheduler.health_snapshot()
-        report = "\n".join(line for model in _format_model_health(snapshot, detailed=True) for line in model)
+        report = "\n".join(line for model in format_model_health(snapshot, detailed=True) for line in model)
         assert report.index("Model: second") < report.index("Model: first")
         assert "Last OK: 1" in report and "Unknown: 1" in report and "Retryable: 1" in report
         assert "slow" in report

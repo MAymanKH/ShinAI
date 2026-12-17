@@ -2,13 +2,59 @@ from pyrogram import Client, StopPropagation, filters
 from pyrogram.types import Message
 
 from shin_ai.handlers.common import COMMAND_HANDLER_GROUP
-from shin_ai.providers.gemini_keys import get_gemini_stats_pages
+from shin_ai.providers.gemini_stats import (
+    STATS_HEADER,
+    ProviderStatsSection,
+    collect_gemini_stats,
+    format_model_health,
+)
 from shin_ai.settings import get_settings
 from shin_ai.utils.rate_limit import check_gstats_rate_limit
 
+# Telegram enforces a 4,096 UTF-16 code unit limit (8,192 bytes in UTF-16-LE).
+# Stay slightly below to leave room for Markdown entities and fence markers.
+TELEGRAM_MAX_MESSAGE_UTF16_BYTES = 8_000
+
+
+def format_telegram_stats_pages(
+    sections: list[ProviderStatsSection],
+    *,
+    detailed: bool = False,
+) -> list[str]:
+    """Split Gemini health sections into Telegram-sized Markdown pages."""
+    if not sections:
+        return ["No Gemini providers configured."]
+
+    pages = [STATS_HEADER]
+    for section in sections:
+        header = f"**{section.title}**\n```\n"
+        footer = "\n```"
+        block = ""
+        for model_lines in format_model_health(section.snapshot, detailed=detailed):
+            # Keep the model summary together. Repeat its title line if a long
+            # per-key issue list continues on the next page.
+            for index, line in enumerate(model_lines):
+                separator = "\n" if index else "\n\n"
+                candidate = block + separator + line if block else header + line
+                if (
+                    len((pages[-1] + "\n\n" + candidate + footer).encode("utf-16-le"))
+                    > TELEGRAM_MAX_MESSAGE_UTF16_BYTES
+                ):
+                    if block:
+                        pages[-1] = (pages[-1] + "\n\n" + block + footer).strip()
+                    pages.append("")
+                    title = model_lines[0].splitlines()[0] + "\n" if index else ""
+                    block = header + title + line
+                else:
+                    block = candidate
+        if block:
+            pages[-1] = (pages[-1] + "\n\n" + block + footer).strip()
+    return pages
+
 
 async def _reply_with_stats(msg: Message, *, detailed: bool) -> None:
-    for page in await get_gemini_stats_pages(detailed=detailed):
+    sections = await collect_gemini_stats()
+    for page in format_telegram_stats_pages(sections, detailed=detailed):
         await msg.reply_text(page)
 
 
