@@ -148,17 +148,13 @@ def test_cancelled_process_transcription_signals_worker_and_holds_slot(
                 cancellation_seen.set()
             return "transcribed"
 
-        base_settings = get_settings()
-        local_only = replace(
-            base_settings,
-            transcription=replace(
-                base_settings.transcription,
-                providers=("local",),
-                cache_enabled=False,
-                local=replace(base_settings.transcription.local, process_isolation=True),
-            ),
+        override_settings(
+            audio_transcriber,
+            "transcription",
+            providers=("local",),
+            cache_enabled=False,
+            local=replace(get_settings().transcription.local, process_isolation=True),
         )
-        monkeypatch.setattr(audio_transcriber, "get_settings", lambda: local_only)
         monkeypatch.setattr(asyncio, "to_thread", fake_to_thread)
         limiter = NativeWorkLimiter(1, task_name="test-transcription")
         monkeypatch.setattr(audio_transcriber, "_get_limiter", lambda: limiter)
@@ -202,18 +198,14 @@ def test_mime_normalization_and_upload_mapping() -> None:
     assert transcription_backends._groq_upload_info("audio/mp4") == ("audio.m4a", "audio/mp4")
 
 
-def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog) -> None:
+def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog, override_settings) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
-            transcription=replace(
-                base.transcription,
-                providers=("gemini", "groq", "local"),
-                cache_enabled=False,
-            ),
+        settings = override_settings(
+            audio_transcriber,
+            "transcription",
+            providers=("gemini", "groq", "local"),
+            cache_enabled=False,
         )
-        monkeypatch.setattr(audio_transcriber, "get_settings", lambda: settings)
         limiter = NativeWorkLimiter(1, task_name="test-fallback")
         monkeypatch.setattr(audio_transcriber, "_get_limiter", lambda: limiter)
 
@@ -308,19 +300,15 @@ def test_fallback_chain_prefers_gemini_then_groq_then_local(monkeypatch, caplog)
     asyncio.run(scenario())
 
 
-def test_transcript_cache_hits_and_evicts_lru(monkeypatch, caplog) -> None:
+def test_transcript_cache_hits_and_evicts_lru(monkeypatch, caplog, override_settings) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
-            transcription=replace(
-                base.transcription,
-                providers=("gemini",),
-                cache_enabled=True,
-                cache_max_entries=2,
-            ),
+        settings = override_settings(
+            audio_transcriber,
+            "transcription",
+            providers=("gemini",),
+            cache_enabled=True,
+            cache_max_entries=2,
         )
-        monkeypatch.setattr(audio_transcriber, "get_settings", lambda: settings)
         limiter = NativeWorkLimiter(1, task_name="test-cache")
         monkeypatch.setattr(audio_transcriber, "_get_limiter", lambda: limiter)
 
@@ -365,11 +353,10 @@ def test_transcript_cache_hits_and_evicts_lru(monkeypatch, caplog) -> None:
     asyncio.run(scenario())
 
 
-def test_gemini_backend_inline_payload_and_key_rotation(monkeypatch) -> None:
+def test_gemini_backend_inline_payload_and_key_rotation(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
+        override_settings(
+            transcription_backends,
             transcription=TranscriptionSettings(
                 gemini=GeminiTranscriptionSettings(
                     model="gemini-transcribe-1",
@@ -381,7 +368,6 @@ def test_gemini_backend_inline_payload_and_key_rotation(monkeypatch) -> None:
                 )
             ),
         )
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
 
         seen_calls: list[tuple[str, dict]] = []
 
@@ -422,11 +408,10 @@ def test_gemini_backend_inline_payload_and_key_rotation(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
-def test_gemini_backend_uploads_large_audio_and_cleans_up(monkeypatch) -> None:
+def test_gemini_backend_uploads_large_audio_and_cleans_up(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
+        override_settings(
+            transcription_backends,
             transcription=TranscriptionSettings(
                 gemini=GeminiTranscriptionSettings(
                     api_keys={"k1": "secret-1"},
@@ -434,7 +419,6 @@ def test_gemini_backend_uploads_large_audio_and_cleans_up(monkeypatch) -> None:
                 )
             ),
         )
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
 
         uploaded_mimes: list[str] = []
         deleted_names: list[str] = []
@@ -476,18 +460,18 @@ def test_gemini_backend_uploads_large_audio_and_cleans_up(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
-def test_gemini_backend_fails_fast_on_invalid_request_without_burning_keys(monkeypatch) -> None:
+def test_gemini_backend_fails_fast_on_invalid_request_without_burning_keys(
+    monkeypatch, override_settings
+) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
+        override_settings(
+            transcription_backends,
             transcription=TranscriptionSettings(
                 gemini=GeminiTranscriptionSettings(
                     api_keys={"k1": "secret-1", "k2": "secret-2", "k3": "secret-3"},
                 )
             ),
         )
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
 
         attempts = 0
 
@@ -561,7 +545,7 @@ def test_gemini_backend_respects_chat_scoped_provider_pool(monkeypatch, override
     asyncio.run(scenario())
 
 
-def test_groq_backend_request_and_rate_limit_cooldown(monkeypatch) -> None:
+def test_groq_backend_request_and_rate_limit_cooldown(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
         providers = {
             "chat_groq": ProviderSettings(
@@ -572,10 +556,9 @@ def test_groq_backend_request_and_rate_limit_cooldown(monkeypatch) -> None:
                 model="llama-3.3-70b-versatile",
             )
         }
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(base.ai, providers=providers, primary="chat_groq", fallbacks=()),
+        override_settings(
+            transcription_backends,
+            ai=replace(get_settings().ai, providers=providers, primary="chat_groq", fallbacks=()),
             transcription=TranscriptionSettings(
                 groq=GroqTranscriptionSettings(
                     model="whisper-large-v3",
@@ -585,7 +568,6 @@ def test_groq_backend_request_and_rate_limit_cooldown(monkeypatch) -> None:
                 )
             ),
         )
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
 
         recorded: list[dict] = []
         fail_next = False
@@ -623,7 +605,7 @@ def test_groq_backend_request_and_rate_limit_cooldown(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
-def test_groq_backend_skips_when_unconfigured(monkeypatch) -> None:
+def test_groq_backend_skips_when_unconfigured(override_settings) -> None:
     async def scenario() -> None:
         providers = {
             "deepseek": ProviderSettings(
@@ -634,13 +616,11 @@ def test_groq_backend_skips_when_unconfigured(monkeypatch) -> None:
                 model="deepseek-chat",
             )
         }
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(base.ai, providers=providers, primary="deepseek", fallbacks=()),
+        override_settings(
+            transcription_backends,
+            ai=replace(get_settings().ai, providers=providers, primary="deepseek", fallbacks=()),
             transcription=TranscriptionSettings(groq=GroqTranscriptionSettings(api_key=None)),
         )
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
 
         with pytest.raises(transcription_backends.BackendUnavailable, match="No Groq API key"):
             await transcription_backends.transcribe_with_groq(b"voice", "audio/ogg")

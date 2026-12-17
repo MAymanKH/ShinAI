@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from shin_ai.providers import registry
-from shin_ai.settings import ProviderSettings, get_settings, parse_settings
+from shin_ai.settings import ProviderSettings, parse_settings
 
 
 def _config(chats):
@@ -62,7 +62,7 @@ def test_invalid_chat_assignments_are_rejected(chats):
 
 
 @pytest.fixture
-def configured_providers(monkeypatch):
+def configured_providers(override_settings):
     providers = {
         "shared": ProviderSettings(name="shared", type="openai"),
         "dedicated": ProviderSettings(name="dedicated", type="gemini", chats={"telegram": ("10", "20")}),
@@ -71,19 +71,14 @@ def configured_providers(monkeypatch):
         ),
         "fallback": ProviderSettings(name="fallback", type="gemini"),
     }
-    base = get_settings()
-    settings = replace(
-        base,
-        ai=replace(
-            base.ai,
-            providers=providers,
-            primary="shared",
-            fallbacks=("dedicated", "fallback"),
-            rotation="failover",
-        ),
+    return override_settings(
+        registry,
+        "ai",
+        providers=providers,
+        primary="shared",
+        fallbacks=("dedicated", "fallback"),
+        rotation="failover",
     )
-    monkeypatch.setattr(registry, "get_settings", lambda: settings)
-    return settings
 
 
 @pytest.mark.parametrize(
@@ -103,19 +98,15 @@ def test_assigned_providers_take_priority_only_in_their_chats(
     assert [p.name for p in registry.get_provider_chain(platform, chat_id)] == expected
 
 
-def test_round_robin_keeps_assigned_providers_first(configured_providers, monkeypatch):
-    settings = replace(configured_providers, ai=replace(configured_providers.ai, rotation="round_robin"))
-    monkeypatch.setattr(registry, "get_settings", lambda: settings)
+def test_round_robin_keeps_assigned_providers_first(configured_providers, override_settings):
+    override_settings(registry, ai=replace(configured_providers.ai, rotation="round_robin"))
     chains = [registry.get_provider_chain("telegram", 10) for _ in range(2)]
     assert all([p.name for p in chain[:2]] == ["dedicated", "second"] for chain in chains)
     assert {chain[2].name for chain in chains} == {"shared", "fallback"}
 
 
-def test_scoped_primary_is_unavailable_outside_its_chats(configured_providers, monkeypatch):
-    settings = replace(
-        configured_providers, ai=replace(configured_providers.ai, primary="dedicated", fallbacks=())
-    )
-    monkeypatch.setattr(registry, "get_settings", lambda: settings)
+def test_scoped_primary_is_unavailable_outside_its_chats(configured_providers, override_settings):
+    override_settings(registry, ai=replace(configured_providers.ai, primary="dedicated", fallbacks=()))
     assert registry.get_provider_chain("telegram", 99) == []
     assert [p.name for p in registry.get_provider_chain("telegram", 20)] == ["dedicated"]
 

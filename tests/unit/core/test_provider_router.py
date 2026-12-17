@@ -62,7 +62,7 @@ def test_router_accepts_tool_only_response() -> None:
     assert actions == [{"type": "reaction", "emoji": "👍"}]
 
 
-def test_router_lets_a_slow_provider_finish_its_own_rotation() -> None:
+def test_router_lets_a_slow_provider_finish_its_own_rotation(monkeypatch) -> None:
     """The router must not cut a provider off: rotation is the provider's job.
 
     The executor takes longer than the attempt timeout, which previously killed
@@ -70,9 +70,14 @@ def test_router_lets_a_slow_provider_finish_its_own_rotation() -> None:
     """
 
     async def scenario() -> None:
+        now = 0.0
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+
         async def execute(_provider, _msg, _system, _prompt, _platform, **kwargs):
-            assert kwargs["attempt_timeout_seconds"] == 0.05
-            await asyncio.sleep(0.2)
+            nonlocal now
+            assert kwargs["attempt_timeout_seconds"] == 1
+            now += 4
+            await asyncio.sleep(0)
             return "finished", []
 
         answer, _ = await call_ai_provider(
@@ -82,7 +87,8 @@ def test_router_lets_a_slow_provider_finish_its_own_rotation() -> None:
             provider_chain=[_provider("gemini", "gemini")],
             executor=execute,
             max_retries=1,
-            attempt_timeout_seconds=0.05,
+            attempt_timeout_seconds=1,
+            clock=lambda: now,
             global_timeout_seconds=10,
         )
 

@@ -221,9 +221,12 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
     monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
     monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=None))
 
+    now = 0.0
+
     async def slow_dispatch(_provider, tool_name, _args, _context):
+        nonlocal now
         assert tool_name == "transcribe_audio"
-        await asyncio.sleep(0.08)
+        now += 50
         return "Whisper transcription:\nالسلام عليكم", None
 
     monkeypatch.setattr(tool_loop, "dispatch_tool", slow_dispatch)
@@ -235,12 +238,18 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
         api_key="test-key",
         model="test-model",
     )
+    from shin_ai.core.provider_router import call_ai_provider
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
     answer, actions = asyncio.run(
-        openai_compatible.openai_provider(
-            cfg,
-            "system",
-            "prompt",
-            attempt_timeout_seconds=0.03,
+        call_ai_provider(
+            msg=UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None),
+            provider_chain=[cfg],
+            system_prompt="system",
+            prompt="prompt",
+            attempt_timeout_seconds=3,
+            global_timeout_seconds=5,
+            clock=lambda: now,
         )
     )
     assert answer == "Heard it."
@@ -248,15 +257,14 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
     assert client.chat.completions.create.await_count == 2
 
     async def hung_completion(**_kwargs):
-        await asyncio.sleep(3600)
+        nonlocal now
+        now += 4
+        await asyncio.Event().wait()
 
-    client.chat.completions.create = AsyncMock(side_effect=hung_completion)
-    with pytest.raises(TimeoutError):
-        asyncio.run(
-            openai_compatible.openai_provider(
-                cfg,
-                "system",
-                "prompt",
-                attempt_timeout_seconds=0.02,
-            )
-        )
+    async def timeout_scenario():
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        client.chat.completions.create = AsyncMock(side_effect=hung_completion)
+        with pytest.raises(TimeoutError):
+            await openai_compatible.openai_provider(cfg, "system", "prompt", attempt_timeout_seconds=3)
+
+    asyncio.run(timeout_scenario())
