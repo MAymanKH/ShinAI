@@ -778,3 +778,54 @@ async def test_rotation_revisits_a_busy_model_after_another_attempt(monkeypatch)
     assert answer == "available now"
     assert attempts == ["model-a", "model-a", "model-b"]
     await busy[1].release()
+
+
+@pytest.mark.asyncio
+async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+    scheduler = _scheduler(3, ("older",))
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    load = AsyncMock(
+        return_value=[
+            dict(bytes=b"picture", mime_type="image/png", sender="u", position="1", media_type="photo")
+        ]
+    )
+    monkeypatch.setattr(chat_tools, "load_chat_images", load)
+    calls = []
+
+    def client(key):
+        async def generate_content(*, contents, config, **kwargs):
+            calls.append(key)
+            if config.tools is None:
+                if key != "secret-3":
+                    raise RuntimeError("429 quota")
+                return SimpleNamespace(text="a cat")
+            if len(contents) == 1:
+                parts = [
+                    types.Part.from_function_call(name="send_reaction", args={"emoji": "👍"}),
+                    types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"}),
+                ]
+                return types.GenerateContentResponse(
+                    candidates=[types.Candidate(content=types.Content(role="model", parts=parts))]
+                )
+            result = contents[-1].parts[0].function_response.response["result"]
+            return SimpleNamespace(text=result, function_calls=None)
+
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+    monkeypatch.setattr(gemini_module, "_get_genai_client", client)
+    answer, actions = await gemini_api(
+        "system", "question", scheduler=scheduler, tool_context=(platform, msg)
+    )
+    assert answer == "a cat"
+    assert len(actions) == 1
+    assert calls == ["secret-1", "secret-1", "secret-2", "secret-3", "secret-3"]
+    load.assert_awaited_once()
+    assert (await scheduler.health_snapshot()).models["older"].cooling_keys == 2

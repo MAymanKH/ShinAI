@@ -16,6 +16,7 @@ from google import genai
 from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.core.chat_tools import (
     IMAGE_ANALYSIS_INSTRUCTION,
+    MEDIA_RESULT_MAX_CHARS,
     ChatToolContext,
     ImageAnalyzer,
     dispatch_tool,
@@ -131,11 +132,20 @@ class _GenerationBudget:
 
 
 @dataclass(slots=True)
+class _ToolTurn:
+    response: genai.types.GenerateContentResponse
+    results: list[genai.types.Content] = field(default_factory=list)
+    actions: list[dict] = field(default_factory=list)
+    vision_contents: list | None = None
+
+
+@dataclass(slots=True)
 class _Conversation:
     contents: list
     pending_actions: list[dict] = field(default_factory=list)
     turn: int = 0
     first_turn_seconds: float = 0.0
+    pending_vision: _ToolTurn | None = None
 
 
 async def gemini_api(
@@ -223,6 +233,7 @@ async def gemini_api(
         tried[model].add(reservation.key_name)
         conversation = conversations.get(model)
         previous_turn = conversation.turn if conversation else 0
+        resuming_vision = conversation is not None and conversation.pending_vision is not None
         try:
             # Tool results and signed model turns can be reused on a new key
             # for this model, but must never be sent to a different model.
@@ -283,9 +294,12 @@ async def gemini_api(
                     if (
                         failure.kind == GeminiFailureKind.RATE_LIMIT
                         and conversation
-                        and conversation.turn > previous_turn
+                        and (
+                            conversation.turn > previous_turn
+                            or (conversation.pending_vision and not resuming_vision)
+                        )
                     ):
-                        # Retry a completed tool turn once before switching models.
+                        # Reuse a tool turn or a downloaded image once before switching models.
                         models.appendleft(model)
                     else:
                         models.append(model)
@@ -433,8 +447,7 @@ async def _run_gemini_generation_loop(
         )
         return await asyncio.wait_for(call, timeout=timeout)
 
-    async def analyze_image(question: str, images: list[dict]) -> str:
-        nonlocal tool_started
+    async def prepare_image(question: str, images: list[dict]) -> str:
         if _is_gemini_3_or_4(model) and all(
             image["mime_type"] in {"image/jpeg", "image/png", "image/webp"} for image in images
         ):
@@ -447,26 +460,9 @@ async def _run_gemini_generation_loop(
             ]
             return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}\n" + "\n".join(labels)
 
-        # Older models need a separate vision call on the reserved pair.
-        started = budget.clock()
-        download_elapsed = max(0.0, started - tool_started)
-        budget.deadline += download_elapsed
-        record_local_tool_seconds(download_elapsed)
-        try:
-            result = await _generate(
-                _build_gemini_contents(question, images),
-                _build_gemini_config(
-                    IMAGE_ANALYSIS_INSTRUCTION,
-                    model,
-                    allow_tools=False,
-                    image_analysis=True,
-                ),
-            )
-        finally:
-            tool_started = budget.clock()
-        duration_ms = round((budget.clock() - started) * 1_000)
-        _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
-        return _extract_gemini_text(result)
+        # Run the remote request outside the dispatcher's local tool error handler.
+        tools.vision_contents = _build_gemini_contents(question, images)
+        return "Image loaded for analysis."
 
     for current_turn in range(conversation.turn, tool_rounds + 1):
         can_call_tools = current_turn < tool_rounds
@@ -479,47 +475,74 @@ async def _run_gemini_generation_loop(
                     )
                 }
             )
-        started = budget.clock()
-        response = await _generate(contents, turn_config)
-        duration_ms = round((budget.clock() - started) * 1_000)
-        if current_turn == 0 and stage == "chat":
-            conversation.first_turn_seconds = duration_ms / 1_000
-        _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
+        tools = conversation.pending_vision
+        if tools is None:
+            started = budget.clock()
+            response = await _generate(contents, turn_config)
+            duration_ms = round((budget.clock() - started) * 1_000)
+            if current_turn == 0 and stage == "chat":
+                conversation.first_turn_seconds = duration_ms / 1_000
+            _log_gemini_usage(
+                response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms
+            )
 
-        if not can_call_tools or not response.function_calls:
-            return response, pending_actions
+            if not can_call_tools or not response.function_calls:
+                return response, pending_actions
+            tools = _ToolTurn(response)
 
-        model_content = response.candidates[0].content
-        tool_contents: list = []
-        turn_actions: list[dict] = []
-        for fn_call in response.function_calls:
-            tool_started = budget.clock()
+        for fn_call in tools.response.function_calls[len(tools.results) :]:
             image_parts = []
-            try:
-                tool_result_str, pending_action = await _dispatch_gemini_tool(
-                    fn_call, tool_context, analyze_image=analyze_image
+            pending_action = None
+            tool_result_str = ""
+            if tools.vision_contents is None:
+                tool_started = budget.clock()
+                try:
+                    tool_result_str, pending_action = await _dispatch_gemini_tool(
+                        fn_call, tool_context, analyze_image=prepare_image
+                    )
+                finally:
+                    tool_elapsed = max(0.0, budget.clock() - tool_started)
+                    budget.deadline += tool_elapsed
+                    record_local_tool_seconds(tool_elapsed)
+            if tools.vision_contents is not None:
+                conversation.pending_vision = tools
+                started = budget.clock()
+                result = await _generate(
+                    tools.vision_contents,
+                    _build_gemini_config(
+                        IMAGE_ANALYSIS_INSTRUCTION,
+                        model,
+                        allow_tools=False,
+                        image_analysis=True,
+                        thinking_level=config.thinking_config.thinking_level
+                        if config.thinking_config
+                        else "low",
+                    ),
                 )
-            finally:
-                tool_elapsed = max(0.0, budget.clock() - tool_started)
-                budget.deadline += tool_elapsed
-                record_local_tool_seconds(tool_elapsed)
+                duration_ms = round((budget.clock() - started) * 1_000)
+                _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
+                tool_result_str = (
+                    _extract_gemini_text(result)[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."
+                )
+                tools.vision_contents = None
+                conversation.pending_vision = None
             if pending_action is not None:
-                turn_actions.append(pending_action)
+                tools.actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
             tool_part = genai.types.Part.from_function_response(
                 name=fn_call.name,
                 response={"result": tool_result_str},
                 parts=image_parts or None,
             )
-            tool_contents.append(genai.types.Content(role="user", parts=[tool_part]))
+            tools.results.append(genai.types.Content(role="user", parts=[tool_part]))
         # Commit the tool turn atomically so a mid-tool error never leaves an
         # unanswered function_call in the conversation reused by the next key.
-        contents.append(model_content)
-        contents.extend(tool_contents)
-        pending_actions.extend(turn_actions)
+        contents.append(tools.response.candidates[0].content)
+        contents.extend(tools.results)
+        pending_actions.extend(tools.actions)
         conversation.turn += 1
 
-    return response, pending_actions
+    raise RuntimeError("Gemini exceeded its tool round limit")
 
 
 def _log_gemini_usage(

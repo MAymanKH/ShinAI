@@ -570,7 +570,9 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   taking at least six seconds moves that model behind alternatives for a minute.
 - A quota error cools the affected pair. The bot honors retry delays and waits
   until midnight Pacific for an explicit daily limit. A new key can resume a
-  completed tool turn on the same model. [Google applies limits per project](https://ai.google.dev/gemini-api/docs/rate-limits),
+  completed tool turn on the same model. If a separate vision call hits a quota
+  limit, another key can reuse the downloaded image and earlier tool results.
+  [Google applies limits per project](https://ai.google.dev/gemini-api/docs/rate-limits),
   so keys from the same project share quota.
 - A service error or timeout moves that model behind alternatives. After two
   such failures on one model, the bot stops trying it for this request. Invalid
