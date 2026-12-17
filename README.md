@@ -470,8 +470,9 @@ The buffer holds messages observed by this bot process under
 Chat prompts contain captions and attachment labels. When an image matters, the
 model calls `ask_gemini_about_image`. The tool downloads photos or static
 stickers on Telegram, WhatsApp, and Discord. It sends them to a Gemini provider
-assigned to the chat or available to every chat. Gemini chat requests reuse their current key and model for
-vision. The main provider receives the tool's text answer.
+assigned to the chat or available to every chat. Gemini 3 and 4 chat models
+receive JPEG, PNG, or WebP images directly in the tool result. This saves a
+separate vision request. Other providers receive a text description.
 
 Pass a message ID to inspect a specific image or to transcribe audio on a
 message or its reply chain. With no ID, the tools check the current message,

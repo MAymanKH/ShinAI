@@ -354,7 +354,8 @@ def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini
     assert attempts == []
 
 
-def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
+@pytest.mark.parametrize("model", ["test-model", "gemini-3.8-flash", "gemini-4-hydrogen"])
+def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch, model):
     from unittest.mock import AsyncMock
 
     from google.genai import types
@@ -365,7 +366,7 @@ def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
 
     msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
     provider = SimpleNamespace(is_available_for=lambda *_: True)
-    scheduler = _scheduler(keys=1, models=("test-model",))
+    scheduler = _scheduler(keys=1, models=(model,))
     platform = SimpleNamespace(
         supported_moderation_actions=frozenset(),
         supports_stickers=False,
@@ -381,7 +382,7 @@ def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
             response(
                 types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"})
             ),
-            response(types.Part(text="the vision result")),
+            *([response(types.Part(text="the vision result"))] if model == "test-model" else []),
             response(types.Part(text="the final answer")),
         ]
     )
@@ -416,6 +417,13 @@ def test_image_tool_works_while_single_gemini_pair_is_reserved(monkeypatch):
 
     assert answer == "the final answer"
     assert actions == []
+    if model != "test-model":
+        assert calls.await_count == 2
+        result = calls.await_args.kwargs["contents"][-1].parts[0].function_response
+        assert result.parts[0].inline_data.data == b"image"
+        assert result.parts[0].inline_data.mime_type == "image/png"
+        assert "what?" in result.response["result"]
+        return
     assert calls.await_count == 3
     assert calls.await_args_list[1].kwargs["config"].tools is None
     tool_result = calls.await_args_list[2].kwargs["contents"][-1].parts[0].function_response

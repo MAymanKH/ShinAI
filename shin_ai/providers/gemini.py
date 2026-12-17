@@ -395,6 +395,7 @@ async def _run_gemini_generation_loop(
     tool_rounds = 3 if allow_tools else 0
     contents = conversation.contents
     pending_actions = conversation.pending_actions
+    image_parts: list[genai.types.FunctionResponsePart] = []
 
     async def _generate(request_contents: list, request_config):
         timeout = min(budget.turn_timeout, budget.remaining())
@@ -410,6 +411,19 @@ async def _run_gemini_generation_loop(
 
     async def analyze_image(question: str, images: list[dict]) -> str:
         nonlocal tool_started
+        if ("gemini-3" in model or "gemini-4" in model) and all(
+            image["mime_type"] in {"image/jpeg", "image/png", "image/webp"} for image in images
+        ):
+            image_parts.extend(
+                genai.types.FunctionResponsePart.from_bytes(data=image["bytes"], mime_type=image["mime_type"])
+                for image in images
+            )
+            labels = [
+                f"{image['media_type']} from {image['sender']}, {image['position']}" for image in images
+            ]
+            return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}\n" + "\n".join(labels)
+
+        # Older models need a separate vision call on the reserved pair.
         started = time.monotonic()
         budget.deadline += started - tool_started
         try:
@@ -452,6 +466,7 @@ async def _run_gemini_generation_loop(
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
             tool_started = time.monotonic()
+            image_parts = []
             try:
                 tool_result_str, pending_action = await _dispatch_gemini_tool(
                     fn_call, tool_context, analyze_image=analyze_image
@@ -464,6 +479,7 @@ async def _run_gemini_generation_loop(
             tool_part = genai.types.Part.from_function_response(
                 name=fn_call.name,
                 response={"result": tool_result_str},
+                parts=image_parts or None,
             )
             contents.append(genai.types.Content(role="user", parts=[tool_part]))
         conversation.turn += 1
