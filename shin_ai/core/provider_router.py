@@ -107,84 +107,82 @@ async def call_ai_provider(
         # Gemini manages its reserve inside the rotation. OpenAI shares one
         # deadline across queueing, retries, tool turns and nested generation.
         fallback_reserve = 0.0 if rotates_keys else provider_start_remaining - provider_share
-        for attempt in range(1, attempts + 1):
-            remaining = budget.remaining() - fallback_reserve
-            if remaining <= 0:
-                if has_fallback:
-                    break
-                logger.error(
-                    "Global AI timeout exhausted during retry",
-                    extra={"event_name": "provider.deadline"},
-                )
-                break
-            attempt_cap = min(attempt_timeout_seconds, remaining)
-            options: dict[str, object] = {}
-            if preflight:
-                options["preflight"] = True
-            if rotates_keys:
-                options["rotation_budget_seconds"] = remaining / (len(chain) - index)
-            try:
-                with (
-                    capture_provider_execution() as attempt_info,
-                    bind_budget(budget, reserved=fallback_reserve),
-                ):
-                    answer, pending_actions = await execute(
-                        provider,
-                        msg,
-                        system_prompt,
-                        retry_prompt,
-                        platform,
-                        attempt_timeout_seconds=attempt_cap,
-                        **options,
+        with bind_budget(budget, reserved=fallback_reserve):
+            for attempt in range(1, attempts + 1):
+                remaining = budget.remaining()
+                if remaining <= 0:
+                    if has_fallback:
+                        break
+                    logger.error(
+                        "Global AI timeout exhausted during retry",
+                        extra={"event_name": "provider.deadline"},
                     )
-                if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
-                    raise RuntimeError("AI provider returned empty response")
-                used_provider = attempt_info["provider"] or provider.name
-                used_model = attempt_info["model"] or getattr(provider, "model", None)
-                record_provider_execution(used_provider, used_model)
-                logger.info(
-                    "AI provider succeeded — provider=%s model=%s attempt=%s",
-                    used_provider,
-                    used_model or "unknown",
-                    attempt,
-                    extra={
-                        "event_name": "provider.succeeded",
-                        "event_fields": {
-                            "provider": used_provider,
-                            "model": used_model,
-                            "attempt": attempt,
-                        },
-                    },
-                )
-                return answer, pending_actions
-            except TimeoutError as error:
-                last_error = error
-                retry_prompt = prompt
-            except Exception as error:
-                last_error = error
+                    break
+                attempt_cap = min(attempt_timeout_seconds, remaining)
+                options: dict[str, object] = {}
+                if preflight:
+                    options["preflight"] = True
                 if rotates_keys:
-                    break
-                policy = _openai_retry_policy(error, has_fallback=has_fallback)
-                if policy == "stop":
-                    break
-                if policy == "retry_clean":
-                    retry_prompt = prompt
-                    if attempt < attempts:
-                        available = budget.remaining() - fallback_reserve
-                        if available <= 0:
-                            break
-                        delay = min(0.5 * attempt, 1.5, available * 0.2)
-                        if delay > 0:
-                            await _retry_sleep(delay)
-                else:
-                    error_text = str(error).strip()[:400]
-                    retry_prompt = (
-                        f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
-                        f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
-                        "If needed, adapt your response approach to avoid the same failure."
+                    options["rotation_budget_seconds"] = provider_share
+                try:
+                    with capture_provider_execution() as attempt_info:
+                        answer, pending_actions = await execute(
+                            provider,
+                            msg,
+                            system_prompt,
+                            retry_prompt,
+                            platform,
+                            attempt_timeout_seconds=attempt_cap,
+                            **options,
+                        )
+                    if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
+                        raise RuntimeError("AI provider returned empty response")
+                    used_provider = attempt_info["provider"] or provider.name
+                    used_model = attempt_info["model"] or getattr(provider, "model", None)
+                    record_provider_execution(used_provider, used_model)
+                    logger.info(
+                        "AI provider succeeded — provider=%s model=%s attempt=%s",
+                        used_provider,
+                        used_model or "unknown",
+                        attempt,
+                        extra={
+                            "event_name": "provider.succeeded",
+                            "event_fields": {
+                                "provider": used_provider,
+                                "model": used_model,
+                                "attempt": attempt,
+                            },
+                        },
                     )
-            if attempt >= attempts:
-                break
+                    return answer, pending_actions
+                except TimeoutError as error:
+                    last_error = error
+                    retry_prompt = prompt
+                except Exception as error:
+                    last_error = error
+                    if rotates_keys:
+                        break
+                    policy = _openai_retry_policy(error, has_fallback=has_fallback)
+                    if policy == "stop":
+                        break
+                    if policy == "retry_clean":
+                        retry_prompt = prompt
+                        if attempt < attempts:
+                            available = budget.remaining()
+                            if available <= 0:
+                                break
+                            delay = min(0.5 * attempt, 1.5, available * 0.2)
+                            if delay > 0:
+                                await _retry_sleep(delay)
+                    else:
+                        error_text = str(error).strip()[:400]
+                        retry_prompt = (
+                            f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
+                            f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
+                            "If needed, adapt your response approach to avoid the same failure."
+                        )
+                if attempt >= attempts:
+                    break
 
         if index + 1 < len(chain):
             logger.warning(
