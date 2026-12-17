@@ -28,6 +28,7 @@ from shin_ai.core.chat_tools import (
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import ProviderBudget, bind_budget, current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
+    GeminiFailure,
     GeminiFailureKind,
     classify_gemini_error,
 )
@@ -151,16 +152,16 @@ class _LeaseSlot:
     scheduler: GeminiScheduler
     model: str
     reservation: GeminiReservation | None
-    preferred_key: str
+    last_key: str
     failed_keys: set[str]
     first_turn_seconds: float | None = None
 
+    @property
+    def key_name(self) -> str:
+        return self.reservation.key_name if self.reservation is not None else self.last_key
+
     async def release_for_tool(self) -> None:
-        if self.reservation is not None:
-            self.preferred_key = self.reservation.key_name
-            await self.reservation.succeeded(first_turn_seconds=self.first_turn_seconds)
-            self.first_turn_seconds = None
-            self.reservation = None
+        await self.succeeded()
 
     async def ensure_held(self, budget: _GenerationBudget, *, preflight: bool) -> GeminiReservation:
         if self.reservation is not None:
@@ -168,14 +169,51 @@ class _LeaseSlot:
         wait = _BusyWait()
         while True:
             result = await self.scheduler.try_reserve(
-                self.model, preferred_key=self.preferred_key, excluded_keys=self.failed_keys
+                self.model, preferred_key=self.last_key, excluded_keys=self.failed_keys
             )
             if isinstance(result, GeminiReservation):
                 self.reservation = result
-                self.preferred_key = result.key_name
+                self.last_key = result.key_name
                 return result
             if result is not ReservationMiss.BUSY or not await wait.pause(budget, preflight=preflight):
                 raise _LeaseUnavailableError(f"Gemini lease unavailable after tool on model {self.model}")
+
+    async def succeeded(self) -> None:
+        if self.reservation is None:
+            return
+        reservation = self.reservation
+        self.last_key = reservation.key_name
+        try:
+            await reservation.succeeded(first_turn_seconds=self.first_turn_seconds)
+        finally:
+            self.first_turn_seconds = None
+            self.reservation = None
+
+    async def release(self) -> None:
+        if self.reservation is None:
+            return
+        reservation = self.reservation
+        self.last_key = reservation.key_name
+        try:
+            await reservation.release()
+        finally:
+            self.reservation = None
+
+    async def failed(self, failure: GeminiFailure) -> str | None:
+        if self.reservation is None:
+            return None
+        reservation = self.reservation
+        self.last_key = reservation.key_name
+        self.failed_keys.add(reservation.key_name)
+        try:
+            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
+                # An unsupported parameter or model won't improve on key #20.
+                await reservation.release()
+                return None
+            await reservation.failed(failure)
+            return reservation.token if failure.can_retry_early else None
+        finally:
+            self.reservation = None
 
 
 @dataclass(slots=True)
@@ -361,7 +399,7 @@ async def gemini_api(
             scheduler=scheduler,
             model=model,
             reservation=reservation,
-            preferred_key=reservation.key_name,
+            last_key=reservation.key_name,
             failed_keys=failed_keys[model],
         )
         conversation = conversations.get(model)
@@ -401,14 +439,12 @@ async def gemini_api(
             if not response_text and not pending_actions:
                 raise RuntimeError("Gemini response contained neither text nor pending actions")
 
-            active_reservation = lease.reservation
-            if active_reservation is not None:
-                await active_reservation.succeeded(first_turn_seconds=lease.first_turn_seconds)
+            await lease.succeeded()
             record_provider_execution(provider_name, model)
             logger.info(
                 "Gemini answered — model=%s key=%s requests=%d",
                 model,
-                active_reservation.key_name if active_reservation is not None else lease.preferred_key,
+                lease.key_name,
                 budget.requests,
                 extra={
                     "event_name": "provider.pair",
@@ -418,8 +454,7 @@ async def gemini_api(
             _flush_pending_vision(conversations, fallback_error=last_exception)
             return response_text, pending_actions
         except asyncio.CancelledError:
-            if lease.reservation is not None:
-                await lease.reservation.release()
+            await lease.release()
             raise
         except _LeaseUnavailableError:
             if conversation is not None:
@@ -436,16 +471,9 @@ async def gemini_api(
             failure = classify_gemini_error(error)
             if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
                 shared.credit_quota_rejection(budget.failed_request_seconds)
-            active_reservation = lease.reservation
-            failed_keys[model].add(lease.preferred_key)
+            retry_token = await lease.failed(failure)
             requeued = False
-            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
-                # An unsupported parameter or model won't improve on key #20.
-                if active_reservation is not None:
-                    await active_reservation.release()
-            else:
-                if active_reservation is not None:
-                    await active_reservation.failed(failure)
+            if failure.kind != GeminiFailureKind.INVALID_REQUEST:
                 if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
                     service_failures[model] += 1
                 if len(failed_keys[model]) < len(scheduler.keys) and service_failures[model] < 2:
@@ -464,8 +492,7 @@ async def gemini_api(
                         models.append(model)
                 elif (
                     len(scheduler.keys) == 1
-                    and active_reservation is not None
-                    and failure.can_retry_early
+                    and retry_token is not None
                     and not preflight
                     and service_failures[model] < 2
                     and model not in retry_tokens
@@ -474,14 +501,14 @@ async def gemini_api(
                 ):
                     requeued = True
                     failed_keys[model].clear()
-                    retry_tokens[model] = active_reservation.token
+                    retry_tokens[model] = retry_token
                     models.append(model)
             if not requeued and conversation is not None:
                 _flush_pending_vision({model: conversation}, fallback_error=error)
             logger.info(
                 "Gemini failure — model=%s key=%s reason=%s status=%s requests=%d",
                 model,
-                active_reservation.key_name if active_reservation is not None else lease.preferred_key,
+                lease.key_name,
                 failure.kind.value,
                 failure.status_code,
                 budget.requests,

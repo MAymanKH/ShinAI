@@ -1569,3 +1569,39 @@ async def test_busy_wait_is_bounded_across_all_models(monkeypatch, preflight, re
     assert clock() == pytest.approx(limit)
     for pair in held:
         await pair.release()
+
+
+@pytest.mark.asyncio
+async def test_post_tool_error_without_active_lease_keeps_healthy_key_available(monkeypatch):
+    clock = FakeMonotonic()
+    store = InMemoryCoordinationStore(clock=clock)
+    scheduler = GeminiScheduler({"k": "secret"}, ["m"], store, clock=clock)
+    try_reserve = scheduler.try_reserve
+    glitched = False
+    calls = []
+
+    async def glitch_first_reclaim(model, **kwargs):
+        nonlocal glitched
+        if kwargs.get("preferred_key") == "k" and not glitched:
+            glitched = True
+            raise RuntimeError("transient store error")
+        return await try_reserve(model, **kwargs)
+
+    async def tool(*args, **kwargs):
+        return "result", None
+
+    async def generate(*, contents, **kwargs):
+        calls.append(len(contents))
+        if len(contents) == 1:
+            return _history_tool_request()
+        return SimpleNamespace(text="resumed after glitch", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(scheduler, "try_reserve", glitch_first_reclaim)
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", tool)
+
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, clock=clock)
+    assert answer == "resumed after glitch"
+    assert calls == [1, 3]
+    assert (await scheduler.pair_health("m", "k")).status == "healthy"
