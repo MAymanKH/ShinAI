@@ -160,12 +160,25 @@ class _LeaseSlot:
     def key_name(self) -> str:
         return self.reservation.key_name if self.reservation is not None else self.last_key
 
+    def record_first_turn(self, seconds: float) -> None:
+        self.first_turn_seconds = seconds
+
+    def _take(self) -> GeminiReservation | None:
+        reservation = self.reservation
+        if reservation is None:
+            return None
+        self.last_key = reservation.key_name
+        self.reservation = None
+        return reservation
+
     async def release_for_tool(self) -> None:
         await self.succeeded()
 
-    async def ensure_held(self, budget: _GenerationBudget, *, preflight: bool) -> GeminiReservation:
+    async def reclaim_if_released(
+        self, budget: _GenerationBudget, *, preflight: bool
+    ) -> GeminiReservation | None:
         if self.reservation is not None:
-            return self.reservation
+            return None
         wait = _BusyWait()
         while True:
             result = await self.scheduler.try_reserve(
@@ -179,41 +192,29 @@ class _LeaseSlot:
                 raise _LeaseUnavailableError(f"Gemini lease unavailable after tool on model {self.model}")
 
     async def succeeded(self) -> None:
-        if self.reservation is None:
+        reservation = self._take()
+        if reservation is None:
             return
-        reservation = self.reservation
-        self.last_key = reservation.key_name
-        try:
-            await reservation.succeeded(first_turn_seconds=self.first_turn_seconds)
-        finally:
-            self.first_turn_seconds = None
-            self.reservation = None
+        first_turn_seconds = self.first_turn_seconds
+        self.first_turn_seconds = None
+        await reservation.succeeded(first_turn_seconds=first_turn_seconds)
 
     async def release(self) -> None:
-        if self.reservation is None:
+        reservation = self._take()
+        if reservation is None:
             return
-        reservation = self.reservation
-        self.last_key = reservation.key_name
-        try:
-            await reservation.release()
-        finally:
-            self.reservation = None
+        self.first_turn_seconds = None
+        await reservation.release()
 
-    async def failed(self, failure: GeminiFailure) -> str | None:
-        if self.reservation is None:
+    async def record_failure(self, failure: GeminiFailure) -> str | None:
+        """Mark the held key failed and return its early-retry token, if any."""
+        reservation = self._take()
+        if reservation is None:
             return None
-        reservation = self.reservation
-        self.last_key = reservation.key_name
+        self.first_turn_seconds = None
         self.failed_keys.add(reservation.key_name)
-        try:
-            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
-                # An unsupported parameter or model won't improve on key #20.
-                await reservation.release()
-                return None
-            await reservation.failed(failure)
-            return reservation.token if failure.can_retry_early else None
-        finally:
-            self.reservation = None
+        await reservation.failed(failure)
+        return reservation.token if failure.can_retry_early else None
 
 
 @dataclass(slots=True)
@@ -471,9 +472,12 @@ async def gemini_api(
             failure = classify_gemini_error(error)
             if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
                 shared.credit_quota_rejection(budget.failed_request_seconds)
-            retry_token = await lease.failed(failure)
             requeued = False
-            if failure.kind != GeminiFailureKind.INVALID_REQUEST:
+            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
+                # An unsupported parameter or model won't improve on key #20.
+                await lease.release()
+            else:
+                retry_token = await lease.record_failure(failure)
                 if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
                     service_failures[model] += 1
                 if len(failed_keys[model]) < len(scheduler.keys) and service_failures[model] < 2:
@@ -647,9 +651,10 @@ async def _run_gemini_generation_loop(
 
     async def _generate(request_contents: list, request_config):
         nonlocal active_client
-        if lease is not None and lease.reservation is None:
-            reclaimed = await lease.ensure_held(budget, preflight=preflight)
-            active_client = _get_genai_client(reclaimed.api_key)
+        if lease is not None:
+            reclaimed = await lease.reclaim_if_released(budget, preflight=preflight)
+            if reclaimed is not None:
+                active_client = _get_genai_client(reclaimed.api_key)
         timeout = min(budget.turn_timeout, budget.remaining())
         if timeout <= 0:
             raise TimeoutError("Gemini generation budget exhausted")
@@ -699,7 +704,7 @@ async def _run_gemini_generation_loop(
             response = await _generate(contents, turn_config)
             duration_ms = round((budget.clock() - started) * 1_000)
             if current_turn == 0 and stage == "chat" and lease is not None:
-                lease.first_turn_seconds = duration_ms / 1_000
+                lease.record_first_turn(duration_ms / 1_000)
             _log_gemini_usage(
                 response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms
             )
