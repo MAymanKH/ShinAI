@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from google import genai
@@ -31,7 +32,11 @@ from shin_ai.providers.gemini_keys import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
-from shin_ai.providers.usage import log_generation_usage, record_provider_execution
+from shin_ai.providers.usage import (
+    log_generation_usage,
+    record_local_tool_seconds,
+    record_provider_execution,
+)
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
@@ -110,14 +115,19 @@ def _extract_gemini_text(response) -> str:
     return "\n".join(collected_parts).strip()
 
 
+def _is_gemini_3_or_4(model: str) -> bool:
+    return "gemini-3" in model or "gemini-4" in model
+
+
 @dataclass(slots=True)
 class _GenerationBudget:
     deadline: float
     turn_timeout: float
+    clock: Callable[[], float] = time.monotonic
     requests: int = 0
 
     def remaining(self) -> float:
-        return self.deadline - time.monotonic()
+        return self.deadline - self.clock()
 
 
 @dataclass(slots=True)
@@ -141,6 +151,7 @@ async def gemini_api(
     preflight: bool = False,
     attempt_timeout_seconds: float | None = None,
     rotation_budget_seconds: float | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> tuple[str, list[dict]]:
     """Call the Gemini API with tool support.
 
@@ -180,11 +191,16 @@ async def gemini_api(
     rotation_budget = (
         ai_settings.global_timeout_seconds if rotation_budget_seconds is None else rotation_budget_seconds
     )
+    now_clock = clock or time.monotonic
     models = deque(await scheduler.model_order())
-    # Give each available model a chance even when a single hung call would
-    # otherwise exhaust a short budget (especially during preflight).
+    # Cap a single turn at half the rotation budget when multiple models exist so
+    # one hung call still leaves time for an alternative without slicing chat
+    # timeouts below the slow-model threshold on multi-provider pools.
+    turn_cap = rotation_budget / 2 if len(models) > 1 else rotation_budget
     budget = _GenerationBudget(
-        time.monotonic() + rotation_budget, min(attempt_timeout, rotation_budget / max(1, len(models)))
+        deadline=now_clock() + rotation_budget,
+        turn_timeout=min(attempt_timeout, turn_cap),
+        clock=now_clock,
     )
     tried = {model: set() for model in models}
     service_failures = Counter()
@@ -192,6 +208,7 @@ async def gemini_api(
     last_exception = None
     stage = "preflight" if preflight else ("image" if media_list else "chat")
     provider_name = provider.name if provider else "gemini"
+    thinking_level = "low" if preflight else (getattr(provider, "thinking_level", "low") or "low")
 
     while models and budget.remaining() > 0:
         model = models.popleft()
@@ -214,6 +231,7 @@ async def gemini_api(
                 allow_tools=allow_tools,
                 image_analysis=bool(media_list),
                 preflight=preflight,
+                thinking_level=thinking_level,
             )
             response, pending_actions = await _run_gemini_generation_loop(
                 _get_genai_client(reservation.api_key),
@@ -317,6 +335,7 @@ def _build_gemini_config(
     allow_tools: bool = True,
     image_analysis: bool = False,
     preflight: bool = False,
+    thinking_level: str = "low",
 ):
     gemini_tools = (
         [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
@@ -324,8 +343,8 @@ def _build_gemini_config(
         else None
     )
     thinking_config = (
-        genai.types.ThinkingConfig(thinking_level="low")
-        if "gemini-3" in model or "gemini-4" in model
+        genai.types.ThinkingConfig(thinking_level="low" if preflight else thinking_level)
+        if _is_gemini_3_or_4(model)
         else None
     )
     return genai.types.GenerateContentConfig(
@@ -411,7 +430,7 @@ async def _run_gemini_generation_loop(
 
     async def analyze_image(question: str, images: list[dict]) -> str:
         nonlocal tool_started
-        if ("gemini-3" in model or "gemini-4" in model) and all(
+        if _is_gemini_3_or_4(model) and all(
             image["mime_type"] in {"image/jpeg", "image/png", "image/webp"} for image in images
         ):
             image_parts.extend(
@@ -424,8 +443,10 @@ async def _run_gemini_generation_loop(
             return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}\n" + "\n".join(labels)
 
         # Older models need a separate vision call on the reserved pair.
-        started = time.monotonic()
-        budget.deadline += started - tool_started
+        started = budget.clock()
+        download_elapsed = max(0.0, started - tool_started)
+        budget.deadline += download_elapsed
+        record_local_tool_seconds(download_elapsed)
         try:
             result = await _generate(
                 _build_gemini_contents(question, images),
@@ -437,8 +458,8 @@ async def _run_gemini_generation_loop(
                 ),
             )
         finally:
-            tool_started = time.monotonic()
-        duration_ms = round((time.monotonic() - started) * 1_000)
+            tool_started = budget.clock()
+        duration_ms = round((budget.clock() - started) * 1_000)
         _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
         return _extract_gemini_text(result)
 
@@ -453,9 +474,9 @@ async def _run_gemini_generation_loop(
                     )
                 }
             )
-        started = time.monotonic()
+        started = budget.clock()
         response = await _generate(contents, turn_config)
-        duration_ms = round((time.monotonic() - started) * 1_000)
+        duration_ms = round((budget.clock() - started) * 1_000)
         if current_turn == 0 and stage == "chat":
             conversation.first_turn_seconds = duration_ms / 1_000
         _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
@@ -463,25 +484,34 @@ async def _run_gemini_generation_loop(
         if not can_call_tools or not response.function_calls:
             return response, pending_actions
 
-        contents.append(response.candidates[0].content)
+        model_content = response.candidates[0].content
+        tool_contents: list = []
+        turn_actions: list[dict] = []
         for fn_call in response.function_calls:
-            tool_started = time.monotonic()
+            tool_started = budget.clock()
             image_parts = []
             try:
                 tool_result_str, pending_action = await _dispatch_gemini_tool(
                     fn_call, tool_context, analyze_image=analyze_image
                 )
             finally:
-                budget.deadline += time.monotonic() - tool_started
+                tool_elapsed = max(0.0, budget.clock() - tool_started)
+                budget.deadline += tool_elapsed
+                record_local_tool_seconds(tool_elapsed)
             if pending_action is not None:
-                pending_actions.append(pending_action)
+                turn_actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
             tool_part = genai.types.Part.from_function_response(
                 name=fn_call.name,
                 response={"result": tool_result_str},
                 parts=image_parts or None,
             )
-            contents.append(genai.types.Content(role="user", parts=[tool_part]))
+            tool_contents.append(genai.types.Content(role="user", parts=[tool_part]))
+        # Commit the tool turn atomically so a mid-tool error never leaves an
+        # unanswered function_call in the conversation reused by the next key.
+        contents.append(model_content)
+        contents.extend(tool_contents)
+        pending_actions.extend(turn_actions)
         conversation.turn += 1
 
     return response, pending_actions

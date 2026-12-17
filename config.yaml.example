@@ -220,7 +220,7 @@ ai:
     model: gemini-decision-2
     threshold: 0.6
     # Optional overrides for gemini_decision:
-    # timeout_seconds: 15.0
+    # timeout_seconds: 6.0
     # provider: my_gemini
     # fallback_to_provider: false
 
@@ -291,6 +291,9 @@ ai:
       models:
         - gemini-3.5-flash
         - gemini-3-flash
+      # Thinking effort for Gemini 3 and 4 chat models (minimal | low | medium | high).
+      # Defaults to low for faster replies; preflight always uses low.
+      # thinking_level: low
 
   # Which provider to use as the primary (must match a name above)
   primary: my_openrouter

@@ -31,9 +31,11 @@ def _minimal_config() -> dict:
 def test_parse_config_applies_stable_defaults() -> None:
     config = _parse_config(_minimal_config())
 
-    assert config.ai.timeout_seconds == 60
+    assert config.ai.timeout_seconds == 12
     assert config.ai.max_retries == 3
-    assert config.ai.global_timeout_seconds == 180
+    assert config.ai.global_timeout_seconds == 45
+    assert config.ai.preflight_timeout_seconds == 6
+    assert config.ai.providers["gemini"].thinking_level == "low"
     assert config.random_trigger_probability == 0.05
     assert config.transcription.local.model == "large-v3-turbo"
     assert config.transcription.local.timeout_seconds == 180
@@ -126,4 +128,14 @@ def test_parse_config_rejects_invalid_operational_limits(path, value, message) -
     raw.setdefault(section, {})[key] = value
 
     with pytest.raises(ValueError, match=message):
+        _parse_config(raw)
+
+
+def test_parse_config_validates_gemini_thinking_level() -> None:
+    raw = _minimal_config()
+    raw["ai"]["providers"][0]["thinking_level"] = "high"
+    assert _parse_config(raw).ai.providers["gemini"].thinking_level == "high"
+
+    raw["ai"]["providers"][0]["thinking_level"] = "turbo"
+    with pytest.raises(ValueError, match="thinking_level"):
         _parse_config(raw)

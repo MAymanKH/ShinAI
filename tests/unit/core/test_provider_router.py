@@ -151,3 +151,35 @@ def test_gemini_gets_one_rotation_and_leaves_time_for_fallback():
     )
     assert answer == "ok"
     assert calls == [("primary", 5), ("fallback", 7)]
+
+
+def test_router_excludes_local_tool_time_before_falling_back() -> None:
+    from shin_ai.providers.usage import record_local_tool_seconds
+
+    now = 0.0
+    calls = []
+
+    async def execute(provider, *_args, **kwargs):
+        nonlocal now
+        calls.append((provider.name, kwargs["rotation_budget_seconds"]))
+        if provider.name == "primary":
+            # 50s inside local Whisper plus 2s model failure should leave 8s for fallback.
+            now += 50.0
+            record_local_tool_seconds(50.0)
+            now += 2.0
+            raise RuntimeError("503 unavailable")
+        return "fallback ok", []
+
+    answer, _ = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("primary", "gemini"), _provider("fallback", "gemini")],
+            executor=execute,
+            global_timeout_seconds=10,
+            clock=lambda: now,
+        )
+    )
+    assert answer == "fallback ok"
+    assert calls == [("primary", 5.0), ("fallback", 8.0)]

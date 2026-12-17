@@ -53,10 +53,9 @@ def stub_gemini(monkeypatch):
     return _install
 
 
-def test_rejected_keys_do_not_consume_the_generation_budget(stub_gemini, monkeypatch) -> None:
+def test_rejected_keys_do_not_consume_the_generation_budget(stub_gemini) -> None:
     """A 429 answered instantly costs no budget, so every pair still gets a turn."""
     clock = FakeMonotonic()
-    monkeypatch.setattr(gemini_module, "time", SimpleNamespace(monotonic=clock))
 
     async def rejected(_model):
         raise RuntimeError("429 rate limit")
@@ -71,6 +70,7 @@ def test_rejected_keys_do_not_consume_the_generation_budget(stub_gemini, monkeyp
                 scheduler=_scheduler(),
                 attempt_timeout_seconds=60.0,
                 rotation_budget_seconds=1.0,
+                clock=clock,
             )
 
     asyncio.run(scenario())
@@ -79,9 +79,8 @@ def test_rejected_keys_do_not_consume_the_generation_budget(stub_gemini, monkeyp
     assert {model for model, _ in attempts} == {"model-a", "model-b"}
 
 
-def test_generation_time_is_what_exhausts_the_budget(stub_gemini, monkeypatch) -> None:
+def test_generation_time_is_what_exhausts_the_budget(stub_gemini) -> None:
     clock = FakeMonotonic()
-    monkeypatch.setattr(gemini_module, "time", SimpleNamespace(monotonic=clock))
 
     async def slow_failure(_model):
         clock.advance(0.5)
@@ -97,6 +96,7 @@ def test_generation_time_is_what_exhausts_the_budget(stub_gemini, monkeypatch) -
                 scheduler=_scheduler(),
                 attempt_timeout_seconds=60.0,
                 rotation_budget_seconds=1.0,
+                clock=clock,
             )
 
     asyncio.run(scenario())
@@ -460,9 +460,8 @@ def test_gemini_answers_with_tool_results_after_three_tool_rounds(monkeypatch):
 
 
 @pytest.mark.parametrize("keys", [2, 20])
-def test_unavailable_model_does_not_starve_healthy_fallback(keys, stub_gemini, monkeypatch):
+def test_unavailable_model_does_not_starve_healthy_fallback(keys, stub_gemini):
     clock = FakeMonotonic()
-    monkeypatch.setattr(gemini_module, "time", SimpleNamespace(monotonic=clock))
 
     async def generate(model):
         clock.advance(0.4)
@@ -478,6 +477,7 @@ def test_unavailable_model_does_not_starve_healthy_fallback(keys, stub_gemini, m
             scheduler=_scheduler(keys=keys),
             attempt_timeout_seconds=1,
             rotation_budget_seconds=0.8,
+            clock=clock,
         )
     )
     assert result == "answered"
@@ -586,6 +586,109 @@ def test_quota_after_tool_resumes_turn_on_new_key(monkeypatch):
     assert generate.await_count == 3
     assert generate.await_args.kwargs["model"] == "model-a"
     assert generate.await_args.kwargs["contents"][-1].parts[0].function_response.name == "send_reaction"
+
+
+def test_turn_timeout_stays_above_slow_threshold_on_four_model_split_budget(monkeypatch):
+    seen_timeouts: list[float] = []
+    clock = FakeMonotonic()
+
+    async def fake_wait_for(awaitable, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        clock.advance(7.0)
+        return await awaitable
+
+    async def generate(**_kwargs):
+        return SimpleNamespace(text="answered slowly", function_calls=None, usage_metadata=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module.asyncio, "wait_for", fake_wait_for)
+
+    scheduler = _scheduler(keys=2, models=("m1", "m2", "m3", "m4"))
+    answer, _ = asyncio.run(
+        gemini_api(
+            "system",
+            "prompt",
+            scheduler=scheduler,
+            attempt_timeout_seconds=12.0,
+            rotation_budget_seconds=22.5,
+            clock=clock,
+        )
+    )
+    assert answer == "answered slowly"
+    assert seen_timeouts == [11.25]
+    snapshot = asyncio.run(scheduler.health_snapshot())
+    assert snapshot.models["m1"].slow is True
+
+
+def test_mid_tool_failure_does_not_corrupt_reused_conversation_history(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    tool_a = types.Part.from_function_call(name="send_reaction", args={"emoji": "👍"})
+    tool_b = types.Part.from_function_call(name="search_chat_history", args={"query": "x"})
+    tool_response = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[tool_a, tool_b]))]
+    )
+    final_response = SimpleNamespace(text="recovered", function_calls=None, usage_metadata=None)
+
+    seen_contents_lengths: list[int] = []
+
+    async def generate(**kwargs):
+        seen_contents_lengths.append(len(kwargs["contents"]))
+        if len(seen_contents_lengths) <= 2:
+            return tool_response
+        return final_response
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    action = {"type": "reaction", "emoji": "👍"}
+    dispatch_calls = 0
+
+    async def dispatch(fn_call, *_args, **_kwargs):
+        nonlocal dispatch_calls
+        dispatch_calls += 1
+        if dispatch_calls == 1:
+            return "queued", action
+        if dispatch_calls == 2:
+            raise RuntimeError("429 quota during nested image tool")
+        if fn_call.name == "send_reaction":
+            return "queued", action
+        return "found", None
+
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", AsyncMock(side_effect=dispatch))
+
+    answer, actions = asyncio.run(gemini_api("system", "prompt", scheduler=_scheduler(2, models=("m",))))
+    assert answer == "recovered"
+    assert actions == [action]
+    # Second key starts clean with just [prompt], not an orphaned model function_call.
+    assert seen_contents_lengths == [1, 1, 4]
+
+
+def test_gemini_config_uses_provider_thinking_level_and_low_for_preflight(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from shin_ai.settings import ProviderSettings
+
+    generate = AsyncMock(return_value=SimpleNamespace(text="ok", function_calls=None, usage_metadata=None))
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    provider = ProviderSettings(
+        name="g",
+        type="gemini",
+        api_keys={"k": "secret"},
+        models=("gemini-4-hydrogen",),
+        thinking_level="high",
+    )
+    scheduler = _scheduler(1, models=("gemini-4-hydrogen",))
+    asyncio.run(gemini_api("system", "prompt", provider=provider, scheduler=scheduler))
+    assert generate.await_args.kwargs["config"].thinking_config.thinking_level == "HIGH"
+
+    asyncio.run(gemini_api("system", "prompt", provider=provider, scheduler=scheduler, preflight=True))
+    assert generate.await_args.kwargs["config"].thinking_config.thinking_level == "LOW"
 
 
 def test_gstats_excludes_busy_key_until_released(scoped_gemini, monkeypatch):

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from typing import Any
 
 from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
-from shin_ai.providers.usage import log_generation_usage
+from shin_ai.providers.usage import log_generation_usage, record_local_tool_seconds
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 
 
@@ -89,7 +89,11 @@ async def run_tool_calling_chat(
 
         messages.append(response_message.model_dump(exclude_unset=True))
         for tool_call in tool_calls:
-            tool_result, pending_action = await _execute_tool_call(provider_name, tool_call, tool_context)
+            tool_started = time.monotonic()
+            try:
+                tool_result, pending_action = await _execute_tool_call(provider_name, tool_call, tool_context)
+            finally:
+                record_local_tool_seconds(max(0.0, time.monotonic() - tool_started))
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result += POST_ACTION_TOOL_REMINDER

@@ -20,6 +20,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 
 
+ThinkingLevel = Literal["minimal", "low", "medium", "high"]
+_VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderSettings:
     name: str
@@ -31,6 +35,7 @@ class ProviderSettings:
     concurrency: int | None = None
     api_keys: dict[str, str] = field(default_factory=dict)
     chats: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    thinking_level: ThinkingLevel = "low"
 
     def is_available_for(self, platform: str | None, chat_id: int | str | None) -> bool:
         if not self.chats:
@@ -336,7 +341,7 @@ def _parse_preflight(raw: Any, providers: dict[str, ProviderSettings]) -> Prefli
     timeout_seconds = (
         None
         if timeout_raw is None
-        else _positive_float(timeout_raw, name="ai.preflight.timeout_seconds", default=15.0)
+        else _positive_float(timeout_raw, name="ai.preflight.timeout_seconds", default=6.0)
     )
 
     provider_name = _optional_string(raw.get("provider"))
@@ -581,6 +586,14 @@ def _parse_provider(raw: dict[str, Any]) -> ProviderSettings:
                 f"Provider '{name}': chats.{platform} chat IDs must be integers or non-empty strings."
             )
         chats[platform] = tuple(dict.fromkeys(normalize_chat_id(platform, chat_id) for chat_id in chat_ids))
+    thinking_raw = raw.get("thinking_level", "low")
+    thinking_level = str(thinking_raw or "low").strip().lower()
+    if thinking_level not in _VALID_THINKING_LEVELS:
+        raise ValueError(
+            f"Provider '{name}': thinking_level must be one of "
+            f"{sorted(_VALID_THINKING_LEVELS)}, got '{thinking_level}'."
+        )
+
     return ProviderSettings(
         name=name,
         type=provider_type,
@@ -591,6 +604,7 @@ def _parse_provider(raw: dict[str, Any]) -> ProviderSettings:
         concurrency=concurrency,
         api_keys=api_keys,
         chats=chats,
+        thinking_level=thinking_level,  # type: ignore[arg-type]
     )
 
 
@@ -853,18 +867,18 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     preflight = _parse_preflight(ai_raw.get("preflight"), providers)
     ai = AISettings(
         timeout_seconds=_positive_float(
-            ai_raw.get("timeout_seconds"), name="ai.timeout_seconds", default=60.0
+            ai_raw.get("timeout_seconds"), name="ai.timeout_seconds", default=12.0
         ),
         max_retries=_positive_int(ai_raw.get("max_retries"), name="ai.max_retries", default=3),
         global_timeout_seconds=_positive_float(
             ai_raw.get("global_timeout_seconds"),
             name="ai.global_timeout_seconds",
-            default=180.0,
+            default=45.0,
         ),
         preflight_timeout_seconds=_positive_float(
             ai_raw.get("preflight_timeout_seconds"),
             name="ai.preflight_timeout_seconds",
-            default=15.0,
+            default=6.0,
         ),
         providers=providers,
         primary=primary,
