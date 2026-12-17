@@ -10,14 +10,6 @@ from shin_ai.app import Application
 from shin_ai.settings import get_settings
 
 
-@pytest.fixture(autouse=True)
-def isolate_gemini_key_file(monkeypatch, tmp_path):
-    from shin_ai.providers import gemini_keys
-
-    monkeypatch.setattr(gemini_keys, "GEMINI_KEYS_FILE", tmp_path / "data" / "gemini_keys.json")
-    monkeypatch.setattr(gemini_keys, "_api_keys", None)
-
-
 class _Platform:
     def __init__(self, name, *, fail_start=False):
         self.name = name

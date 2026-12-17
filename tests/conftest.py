@@ -31,3 +31,14 @@ def override_settings(monkeypatch):
         return base
 
     return _override
+
+
+@pytest.fixture(autouse=True)
+def gemini_key_file(monkeypatch, tmp_path):
+    from shin_ai.providers import gemini_keys
+
+    path = tmp_path / "data" / "gemini_keys.json"
+    monkeypatch.setattr(gemini_keys, "GEMINI_KEYS_FILE", path)
+    monkeypatch.setattr(gemini_keys, "DATA_DIR", path.parent)
+    monkeypatch.setattr(gemini_keys, "_api_keys", None)
+    return path

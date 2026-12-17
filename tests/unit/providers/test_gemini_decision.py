@@ -1,6 +1,5 @@
 import asyncio
 import json
-from dataclasses import replace
 
 import httpx
 import pytest
@@ -8,7 +7,7 @@ import pytest
 from shin_ai.coordination import InMemoryCoordinationStore
 from shin_ai.providers import gemini_decision
 from shin_ai.providers import registry as registry_module
-from shin_ai.settings import PreflightSettings, ProviderSettings, get_settings
+from shin_ai.settings import PreflightSettings, ProviderSettings
 
 
 @pytest.fixture(autouse=True)
@@ -20,22 +19,20 @@ def _reset_decision_state(monkeypatch):
     gemini_decision._decision_schedulers.clear()
 
 
-def test_gemini_decision_sends_noul_payload_rotates_on_429_and_logs_usage(monkeypatch, caplog) -> None:
+def test_gemini_decision_sends_noul_payload_rotates_on_429_and_logs_usage(
+    monkeypatch, caplog, override_settings
+) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(
-                base.ai,
-                preflight=PreflightSettings(
-                    enabled=True,
-                    backend="gemini_decision",
-                    model="gemini-decision-2",
-                    api_keys={"k1": "secret-1", "k2": "secret-2"},
-                ),
+        override_settings(
+            gemini_decision,
+            "ai",
+            preflight=PreflightSettings(
+                enabled=True,
+                backend="gemini_decision",
+                model="gemini-decision-2",
+                api_keys={"k1": "secret-1", "k2": "secret-2"},
             ),
         )
-        monkeypatch.setattr(gemini_decision, "get_settings", lambda: settings)
 
         requests_seen: list[tuple[str, dict]] = []
 
@@ -92,20 +89,16 @@ def test_gemini_decision_sends_noul_payload_rotates_on_429_and_logs_usage(monkey
     asyncio.run(scenario())
 
 
-def test_gemini_decision_fails_fast_on_400_without_burning_keys(monkeypatch) -> None:
+def test_gemini_decision_fails_fast_on_400_without_burning_keys(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(
-                base.ai,
-                preflight=PreflightSettings(
-                    backend="gemini_decision",
-                    api_keys={"k1": "s1", "k2": "s2", "k3": "s3"},
-                ),
+        override_settings(
+            gemini_decision,
+            "ai",
+            preflight=PreflightSettings(
+                backend="gemini_decision",
+                api_keys={"k1": "s1", "k2": "s2", "k3": "s3"},
             ),
         )
-        monkeypatch.setattr(gemini_decision, "get_settings", lambda: settings)
 
         calls = 0
 
@@ -132,7 +125,7 @@ def test_gemini_decision_fails_fast_on_400_without_burning_keys(monkeypatch) -> 
     asyncio.run(scenario())
 
 
-def test_gemini_decision_respects_chat_scoped_provider(monkeypatch) -> None:
+def test_gemini_decision_respects_chat_scoped_provider(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
         providers = {
             "shared": ProviderSettings(
@@ -149,19 +142,15 @@ def test_gemini_decision_respects_chat_scoped_provider(monkeypatch) -> None:
                 chats={"telegram": ("77",)},
             ),
         }
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(
-                base.ai,
+        for module in (registry_module, gemini_decision):
+            override_settings(
+                module,
+                "ai",
                 providers=providers,
                 primary="shared",
                 fallbacks=(),
                 preflight=PreflightSettings(backend="gemini_decision"),
-            ),
-        )
-        monkeypatch.setattr(registry_module, "get_settings", lambda: settings)
-        monkeypatch.setattr(gemini_decision, "get_settings", lambda: settings)
+            )
         monkeypatch.setattr(
             gemini_decision,
             "get_api_keys",

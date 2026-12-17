@@ -112,7 +112,7 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None
         async def generate_content(*, model, **_kwargs):
             attempts.append((model, api_key))
             if model == "model-a":
-                await asyncio.sleep(3600)
+                raise TimeoutError
             return SimpleNamespace(text="answered", candidates=[], function_calls=None, usage_metadata=None)
 
         return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
@@ -125,7 +125,7 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None
             "system",
             "prompt",
             scheduler=_scheduler(),
-            attempt_timeout_seconds=0.02,
+            attempt_timeout_seconds=2,
             rotation_budget_seconds=600.0,
         )
         assert answer == "answered"
@@ -156,9 +156,11 @@ def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=calls)))
     monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
 
+    clock = FakeMonotonic()
+
     async def slow_tool(fn_call, _tool_context, *, analyze_image=None):
         assert fn_call.name == "transcribe_audio"
-        await asyncio.sleep(0.08)
+        clock.advance(80)
         return "Whisper transcription:\nالسلام عليكم", None
 
     monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", slow_tool)
@@ -168,8 +170,9 @@ def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
             "system",
             "prompt",
             scheduler=_scheduler(keys=1, models=("m",)),
-            attempt_timeout_seconds=0.03,
-            rotation_budget_seconds=0.05,
+            attempt_timeout_seconds=3,
+            rotation_budget_seconds=5,
+            clock=clock,
         )
     )
 
@@ -179,7 +182,7 @@ def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
 
 
 @pytest.fixture
-def scoped_gemini(monkeypatch):
+def scoped_gemini(monkeypatch, override_settings):
     from shin_ai.providers import gemini_stats, registry
     from shin_ai.settings import GeminiTranscriptionSettings, PreflightSettings, TranscriptionSettings
 
@@ -195,21 +198,19 @@ def scoped_gemini(monkeypatch):
             chats={"telegram": ("10",)},
         ),
     }
-    base = get_settings()
-    settings = replace(
-        base,
-        ai=replace(
-            base.ai,
-            providers=providers,
-            primary="shared",
-            fallbacks=("dedicated",),
-            preflight=PreflightSettings(enabled=False),
-        ),
-        transcription=TranscriptionSettings(gemini=GeminiTranscriptionSettings(enabled=False)),
+    ai = replace(
+        get_settings().ai,
+        providers=providers,
+        primary="shared",
+        fallbacks=("dedicated",),
+        preflight=PreflightSettings(enabled=False),
     )
-    monkeypatch.setattr(registry, "get_settings", lambda: settings)
-    monkeypatch.setattr(gemini_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(gemini_stats, "get_settings", lambda: settings)
+    for module in (registry, gemini_module, gemini_stats):
+        override_settings(
+            module,
+            ai=ai,
+            transcription=TranscriptionSettings(gemini=GeminiTranscriptionSettings(enabled=False)),
+        )
     monkeypatch.setattr(gemini_module, "_gemini_schedulers", {})
     monkeypatch.setattr(
         gemini_module,
@@ -549,22 +550,34 @@ def test_pool_wide_503_is_bounded(stub_gemini):
 
 
 def test_rotation_deadline_caps_in_flight_request(monkeypatch):
+    clock = FakeMonotonic()
+    timeouts = []
+
+    async def expire(call, **kwargs):
+        timeout = kwargs["timeout"]
+        call.close()
+        timeouts.append(timeout)
+        clock.advance(timeout)
+        raise TimeoutError
+
     async def generate(**_kwargs):
-        await asyncio.sleep(0.25)
-        return SimpleNamespace(text="late", function_calls=None)
+        pytest.fail("The simulated deadline should cancel the pending request")
 
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
     monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module.asyncio, "wait_for", expire)
     with pytest.raises(TimeoutError):
         asyncio.run(
             gemini_api(
                 "system",
                 "prompt",
                 scheduler=_scheduler(),
-                attempt_timeout_seconds=1,
-                rotation_budget_seconds=0.02,
+                attempt_timeout_seconds=12,
+                rotation_budget_seconds=6,
+                clock=clock,
             )
         )
+    assert timeouts == [3, 3]
 
 
 def test_quota_after_tool_resumes_turn_on_new_key(monkeypatch):
