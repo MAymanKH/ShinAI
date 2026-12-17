@@ -11,10 +11,6 @@ _last_execution: contextvars.ContextVar[dict[str, str | None] | None] = contextv
     "shinai_last_execution",
     default=None,
 )
-_local_tool_seconds: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar(
-    "shinai_local_tool_seconds",
-    default=None,
-)
 
 
 @contextmanager
@@ -26,26 +22,6 @@ def capture_provider_execution():
         yield info
     finally:
         _last_execution.reset(token)
-
-
-@contextmanager
-def capture_local_tool_seconds():
-    """Accumulate wall time spent inside local tools during a provider attempt."""
-    bucket = [0.0]
-    token = _local_tool_seconds.set(bucket)
-    try:
-        yield bucket
-    finally:
-        _local_tool_seconds.reset(token)
-
-
-def record_local_tool_seconds(seconds: float) -> None:
-    """Exclude local tool wall time from the outer provider router deadline."""
-    if seconds <= 0:
-        return
-    bucket = _local_tool_seconds.get()
-    if bucket is not None:
-        bucket[0] += seconds
 
 
 def record_provider_execution(provider: str | None, model: str | None) -> None:

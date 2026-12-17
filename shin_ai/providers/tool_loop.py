@@ -8,7 +8,8 @@ from collections.abc import Callable
 from typing import Any
 
 from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
-from shin_ai.providers.usage import log_generation_usage, record_local_tool_seconds
+from shin_ai.providers.budget import current_budget, provider_time
+from shin_ai.providers.usage import log_generation_usage
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 
 
@@ -38,11 +39,16 @@ async def run_tool_calling_chat(
     ]
     options = {} if preflight else {"tools": tools_for_context(tool_context), "tool_choice": "auto"}
 
+    budget = current_budget()
+    clock = budget.clock if budget else time.monotonic
     response = None
     pending_actions: list[dict] = []
 
     for turn in range(1, (1 if preflight else max_turns) + 1):
-        started = time.monotonic()
+        started = clock()
+        timeout = min(turn_timeout, budget.remaining()) if budget else turn_timeout
+        if timeout <= 0:
+            raise TimeoutError("Provider generation budget exhausted")
         if inspect.iscoroutinefunction(create_completion):
             response = await asyncio.wait_for(
                 create_completion(
@@ -51,7 +57,7 @@ async def run_tool_calling_chat(
                     **options,
                     **completion_kwargs,
                 ),
-                timeout=turn_timeout,
+                timeout=timeout,
             )
         else:
             response = await asyncio.wait_for(
@@ -62,12 +68,12 @@ async def run_tool_calling_chat(
                     **options,
                     **completion_kwargs,
                 ),
-                timeout=turn_timeout,
+                timeout=timeout,
             )
 
         if inspect.isawaitable(response):
-            response = await asyncio.wait_for(response, timeout=turn_timeout)
-        duration_ms = round((time.monotonic() - started) * 1_000)
+            response = await asyncio.wait_for(response, timeout=max(0.0, timeout - (clock() - started)))
+        duration_ms = round((clock() - started) * 1_000)
 
         usage = getattr(response, "usage", None)
         if usage is not None:
@@ -89,11 +95,8 @@ async def run_tool_calling_chat(
 
         messages.append(response_message.model_dump(exclude_unset=True))
         for tool_call in tool_calls:
-            tool_started = time.monotonic()
-            try:
+            with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(provider_name, tool_call, tool_context)
-            finally:
-                record_local_tool_seconds(max(0.0, time.monotonic() - tool_started))
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result += POST_ACTION_TOOL_REMINDER

@@ -7,9 +7,9 @@ from collections.abc import Awaitable, Callable, Sequence
 
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.providers.budget import ProviderBudget, bind_budget
 from shin_ai.providers.registry import ProviderSettings, get_provider_chain
 from shin_ai.providers.usage import (
-    capture_local_tool_seconds,
     capture_provider_execution,
     record_provider_execution,
 )
@@ -17,24 +17,6 @@ from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
 ProviderExecutor = Callable[..., Awaitable[tuple[str, list[dict]]]]
-
-
-def _provider_attempt_policy(
-    provider: ProviderSettings,
-    *,
-    max_retries: int,
-    remaining: float,
-    remaining_providers: int,
-    preflight: bool,
-) -> tuple[int, dict[str, object]]:
-    options: dict[str, object] = {}
-    if preflight:
-        options["preflight"] = True
-    if provider.type == "gemini":
-        # Gemini rotates its own key/model pairs once within its share of the budget.
-        options["rotation_budget_seconds"] = remaining / remaining_providers
-        return 1, options
-    return max(1, max_retries), options
 
 
 async def call_ai_provider(
@@ -69,12 +51,10 @@ async def call_ai_provider(
     )
     execute = executor or execute_provider_once
     last_error: BaseException | None = None
-    chain_started = clock()
-    excluded_tool_seconds = 0.0
+    budget = ProviderBudget(clock, clock() + global_timeout_seconds, attempt_timeout_seconds)
 
     for index, provider in enumerate(chain):
-        elapsed = max(0.0, (clock() - chain_started) - excluded_tool_seconds)
-        if elapsed > global_timeout_seconds:
+        if budget.remaining() <= 0:
             logger.error(
                 "Global AI timeout exhausted — budget=%.0fs",
                 global_timeout_seconds,
@@ -83,44 +63,32 @@ async def call_ai_provider(
             break
 
         retry_prompt = prompt
-        remaining = global_timeout_seconds - elapsed
-        attempts, _ = _provider_attempt_policy(
-            provider,
-            max_retries=max_retries,
-            remaining=remaining,
-            remaining_providers=len(chain) - index,
-            preflight=preflight,
-        )
+        rotates_keys = provider.type == "gemini"
+        attempts = 1 if rotates_keys else max(1, max_retries)
         for attempt in range(1, attempts + 1):
-            elapsed = max(0.0, (clock() - chain_started) - excluded_tool_seconds)
-            remaining = global_timeout_seconds - elapsed
+            remaining = budget.remaining()
             if remaining <= 0:
                 logger.error(
                     "Global AI timeout exhausted during retry",
                     extra={"event_name": "provider.deadline"},
                 )
                 break
-            _, options = _provider_attempt_policy(
-                provider,
-                max_retries=max_retries,
-                remaining=remaining,
-                remaining_providers=len(chain) - index,
-                preflight=preflight,
-            )
+            options: dict[str, object] = {}
+            if preflight:
+                options["preflight"] = True
+            if rotates_keys:
+                options["rotation_budget_seconds"] = remaining / (len(chain) - index)
             try:
-                with capture_provider_execution() as attempt_info, capture_local_tool_seconds() as tool_time:
-                    try:
-                        answer, pending_actions = await execute(
-                            provider,
-                            msg,
-                            system_prompt,
-                            retry_prompt,
-                            platform,
-                            attempt_timeout_seconds=min(attempt_timeout_seconds, remaining),
-                            **options,
-                        )
-                    finally:
-                        excluded_tool_seconds += tool_time[0]
+                with capture_provider_execution() as attempt_info, bind_budget(budget):
+                    answer, pending_actions = await execute(
+                        provider,
+                        msg,
+                        system_prompt,
+                        retry_prompt,
+                        platform,
+                        attempt_timeout_seconds=min(attempt_timeout_seconds, remaining),
+                        **options,
+                    )
                 if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
                     raise RuntimeError("AI provider returned empty response")
                 used_provider = attempt_info["provider"] or provider.name

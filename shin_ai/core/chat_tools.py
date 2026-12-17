@@ -9,6 +9,7 @@ from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queu
 from shin_ai.core.request_context import claim_media_tool_call
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.providers.budget import provider_time
 from shin_ai.services.media import load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
 from shin_ai.utils.context_manager import (
@@ -158,14 +159,17 @@ async def ask_gemini_about_image(
             return "No eligible Gemini provider is configured for images in this chat."
 
         async def analyze(question: str, images: list[dict]) -> str:
-            answer, _ = await gemini_api(
-                IMAGE_ANALYSIS_INSTRUCTION,
-                question,
-                media_list=images,
-                provider=provider,
-                msg=msg,
-                allow_tools=False,
-            )
+            with provider_time(local=False) as budget:
+                answer, _ = await gemini_api(
+                    IMAGE_ANALYSIS_INSTRUCTION,
+                    question,
+                    media_list=images,
+                    provider=provider,
+                    msg=msg,
+                    allow_tools=False,
+                    rotation_budget_seconds=budget.remaining() if budget else None,
+                    attempt_timeout_seconds=budget.turn_timeout if budget else None,
+                )
             return answer
 
     images = await load_chat_images(platform, msg, message_id)

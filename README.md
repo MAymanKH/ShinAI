@@ -533,7 +533,8 @@ compatible with the Whisper decoder.
 - `ai.timeout_seconds` caps each model turn. The example allows 12 seconds per
   turn, 45 seconds across providers (`ai.global_timeout_seconds`), and a separate
   6 seconds for speculative preflight. Local tools such as Whisper have their own
-  limits, so an interaction that needs tools can take longer.
+  limits, so an interaction that needs tools can take longer. A Gemini image
+  request inside an OpenAI-compatible tool uses the remaining generation time.
 - Each Gemini provider gets one rotation and a share of the remaining budget.
   Unused time passes to the next provider. `ai.max_retries` controls attempts
   for OpenAI-compatible providers.

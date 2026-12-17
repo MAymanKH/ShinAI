@@ -154,7 +154,7 @@ def test_gemini_gets_one_rotation_and_leaves_time_for_fallback():
 
 
 def test_router_excludes_local_tool_time_before_falling_back() -> None:
-    from shin_ai.providers.usage import record_local_tool_seconds
+    from shin_ai.providers.budget import provider_time
 
     now = 0.0
     calls = []
@@ -164,8 +164,8 @@ def test_router_excludes_local_tool_time_before_falling_back() -> None:
         calls.append((provider.name, kwargs["rotation_budget_seconds"]))
         if provider.name == "primary":
             # 50s inside local Whisper plus 2s model failure should leave 8s for fallback.
-            now += 50.0
-            record_local_tool_seconds(50.0)
+            with provider_time(local=True):
+                now += 50.0
             now += 2.0
             raise RuntimeError("503 unavailable")
         return "fallback ok", []
@@ -183,3 +183,78 @@ def test_router_excludes_local_tool_time_before_falling_back() -> None:
     )
     assert answer == "fallback ok"
     assert calls == [("primary", 5.0), ("fallback", 8.0)]
+
+
+def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from shin_ai.coordination import InMemoryCoordinationStore
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import gemini, openai_compatible, registry
+    from shin_ai.providers.gemini_scheduler import GeminiScheduler
+    from shin_ai.settings import ProviderSettings
+
+    now = 0
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    primary = ProviderSettings(name="openai", type="openai", model="chat", api_key="key", base_url="url")
+    vision = ProviderSettings(name="vision", type="gemini", models=("vision",), api_keys={"k": "secret"})
+    scheduler = GeminiScheduler(vision.api_keys, vision.models, InMemoryCoordinationStore())
+    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: vision)
+    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
+    calls = []
+    timeouts = []
+
+    async def wait_for(call, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return await call
+
+    async def download(*args):
+        nonlocal now
+        now += 50
+        return [dict(bytes=b"x", mime_type="image/png", sender="u", position="1", media_type="photo")]
+
+    async def analyze(**kwargs):
+        nonlocal now
+        calls.append("vision")
+        now += 3
+        return SimpleNamespace(text="a cat", function_calls=None)
+
+    async def complete(**kwargs):
+        nonlocal now
+        calls.append("chat")
+        now += 2
+        if len(calls) > 1:
+            raise RuntimeError("unexpected extra generation")
+        function = SimpleNamespace(name="ask_gemini_about_image", arguments='{"question":"what?"}')
+        message = SimpleNamespace(
+            tool_calls=[SimpleNamespace(id="id", function=function)], model_dump=lambda **_: {}
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(chat_tools, "load_chat_images", download)
+    monkeypatch.setattr(
+        gemini,
+        "_get_genai_client",
+        lambda _: SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=analyze))),
+    )
+    answer, _ = run(
+        call_ai_provider(
+            msg=msg,
+            platform=platform,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[primary, vision],
+            max_retries=1,
+            attempt_timeout_seconds=12,
+            global_timeout_seconds=5,
+            clock=lambda: now,
+        )
+    )
+    assert answer is None
+    assert calls == ["chat", "vision"]
+    assert timeouts == [5, 3]

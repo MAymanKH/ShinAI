@@ -23,6 +23,7 @@ from shin_ai.core.chat_tools import (
     tools_for_context,
 )
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
     GeminiFailureKind,
     classify_gemini_error,
@@ -35,7 +36,6 @@ from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import get_first_gemini_provider
 from shin_ai.providers.usage import (
     log_generation_usage,
-    record_local_tool_seconds,
     record_provider_execution,
 )
 from shin_ai.settings import ProviderSettings, get_settings
@@ -201,14 +201,18 @@ async def gemini_api(
     rotation_budget = (
         ai_settings.global_timeout_seconds if rotation_budget_seconds is None else rotation_budget_seconds
     )
-    now_clock = clock or time.monotonic
+    shared = current_budget()
+    now_clock = clock or (shared.clock if shared else time.monotonic)
+    deadline = now_clock() + rotation_budget
+    if shared:
+        deadline = min(deadline, shared.deadline)
     models = deque(await scheduler.model_order())
     # Cap a single turn at half the rotation budget when multiple models exist so
     # one hung call still leaves time for an alternative without slicing chat
     # timeouts below the slow-model threshold on multi-provider pools.
     turn_cap = rotation_budget / 2 if len(models) > 1 else rotation_budget
     budget = _GenerationBudget(
-        deadline=now_clock() + rotation_budget,
+        deadline=deadline,
         turn_timeout=min(attempt_timeout, turn_cap),
         clock=now_clock,
     )
@@ -497,13 +501,13 @@ async def _run_gemini_generation_loop(
             if tools.vision_contents is None:
                 tool_started = budget.clock()
                 try:
-                    tool_result_str, pending_action = await _dispatch_gemini_tool(
-                        fn_call, tool_context, analyze_image=prepare_image
-                    )
+                    with provider_time(local=True):
+                        tool_result_str, pending_action = await _dispatch_gemini_tool(
+                            fn_call, tool_context, analyze_image=prepare_image
+                        )
                 finally:
                     tool_elapsed = max(0.0, budget.clock() - tool_started)
                     budget.deadline += tool_elapsed
-                    record_local_tool_seconds(tool_elapsed)
             if tools.vision_contents is not None:
                 conversation.pending_vision = tools
                 started = budget.clock()
