@@ -64,11 +64,11 @@ def load_keys() -> dict[str, str]:
     }
 
 
-async def get_gemini_stats_message(detailed: bool = False) -> str:
+async def get_gemini_stats_message(detailed: bool = False, *, include_auxiliary: bool = False) -> str:
     """Compatibility wrapper forwarding to shin_ai.providers.gemini_stats."""
     from shin_ai.providers.gemini_stats import get_gemini_stats_message as _get_stats_message
 
-    return await _get_stats_message(detailed=detailed)
+    return await _get_stats_message(detailed=detailed, include_auxiliary=include_auxiliary)
 
 
 _api_keys: dict[str, str] | None = None

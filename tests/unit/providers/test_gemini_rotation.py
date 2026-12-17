@@ -317,13 +317,12 @@ def test_gemini_health_reports_separate_provider_pools(scoped_gemini):
     from shin_ai.providers import gemini_stats
 
     report = asyncio.run(gemini_stats.get_gemini_stats_message())
-    shared, dedicated = report.split("**Provider: dedicated**")
-    assert "**Provider: shared**" in shared
+    shared, dedicated = report.split("**dedicated**")
+    assert "**shared**" in shared
     assert "shared-model" in shared and "dedicated-model" not in shared
     assert "dedicated-model" in dedicated and "shared-model" not in dedicated
-    assert report.count("Eligible keys: 1/1") == 2
-    assert shared.count("```") == 2
-    assert dedicated.count("```") == 2
+    assert report.count("1/1 eligible") == 2
+    assert "```" not in report
     assert "shared-secret" not in report and "dedicated-secret" not in report
 
 
@@ -339,11 +338,11 @@ def test_detailed_gemini_health_keeps_key_issues_in_their_provider_block(scoped_
         return await gemini_stats.get_gemini_stats_message(detailed=True)
 
     report = asyncio.run(scenario())
-    shared, dedicated = report.split("**Provider: dedicated**")
+    shared, dedicated = report.split("**dedicated**")
     assert "shared-key: rate_limit" in shared and "dedicated-key" not in shared
     assert "dedicated-key: rate_limit" in dedicated and "shared-key" not in dedicated
-    assert shared.count("```") == dedicated.count("```") == 2
-    assert report.count("Eligible keys: 0/1") == 2
+    assert "```" not in report
+    assert report.count("0/1 eligible · 1 cooling") == 2
 
 
 def test_image_tool_does_not_download_without_an_eligible_provider(scoped_gemini, stub_gemini, monkeypatch):
@@ -728,13 +727,12 @@ def test_gstats_excludes_busy_key_until_released(scoped_gemini):
         reservation = await scheduler.reserve("shared-model")
         assert await scheduler.reserve("shared-model") is None
         report = await gemini_stats.get_gemini_stats_message()
-        shared, dedicated = report.split("**Provider: dedicated**")
-        assert "Eligible keys: 0/1" in shared
-        assert "Busy: 1" in shared
-        assert "(busy)" in shared
-        assert "Eligible keys: 1/1" in dedicated
+        shared, dedicated = report.split("**dedicated**")
+        assert "0/1 eligible · 1 busy" in shared
+        assert "· busy" in shared
+        assert "1/1 eligible" in dedicated
         await reservation.release()
-        assert (await gemini_stats.get_gemini_stats_message()).count("Eligible keys: 1/1") == 2
+        assert (await gemini_stats.get_gemini_stats_message()).count("1/1 eligible") == 2
 
     asyncio.run(scenario())
 
@@ -756,8 +754,8 @@ def test_gstats_distinguishes_unknown_recovered_and_slow_keys():
         clock.advance(11)
         snapshot = await scheduler.health_snapshot()
         report = "\n".join(line for model in format_model_health(snapshot, detailed=True) for line in model)
-        assert report.index("Model: second") < report.index("Model: first")
-        assert "Last OK: 1" in report and "Unknown: 1" in report and "Retryable: 1" in report
+        assert report.index("#1 second") < report.index("#2 first")
+        assert "1 ok, 1 unknown, 1 retryable" in report
         assert "slow" in report
         assert "rate_limit until" not in report
 

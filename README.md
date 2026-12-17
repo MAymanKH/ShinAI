@@ -591,15 +591,15 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   and there is no key count limit. Startup regenerates `data/gemini_keys.json` from these mappings,
   and runtime rotation reads that file. Use unique aliases across providers unless
   they refer to the same key.
-- `/gstats` lists chat models in current rotation order for each Gemini provider,
-  plus configured Gemini preflight (`gemini-decision-2`) and transcription
-  (`gemini-transcribe-1`) pools. When these inherit chat credentials, the report
-  includes every reachable shared and chat-specific pool. It counts eligible, busy, and cooling keys
-  separately. Eligible keys include those whose last request succeeded, keys with
-  no recorded outcome, and keys ready to retry after a cooldown. The command reads
-  shared state without calling Gemini, so it cannot measure remaining quota or
-  guarantee success. Admins can use `/gstats_details` for key aliases, failure
-  categories, redacted error summaries, and cooldown expiry times in UTC.
+- `/gstats` lists chat models in current rotation order for each Gemini provider.
+  Pass `/gstats all` to also include configured Gemini preflight (`gemini-decision-2`)
+  and transcription (`gemini-transcribe-1`) pools, including every reachable shared
+  and chat-specific pool when they inherit chat credentials. Each model shows eligible,
+  busy, and cooling key counts, breaking down eligible keys into last OK, unknown,
+  and retryable after cooldown. The command reads shared state without calling Gemini,
+  so it cannot measure remaining quota or guarantee success. Admins can use
+  `/gstats_details` (or `/gstats_details all`) for key aliases, failure categories,
+  redacted error summaries, and cooldown expiry times in UTC.
 - Configured using the `gemini` provider type in `config.yaml`.
 
 ### OpenAI-Compatible APIs
