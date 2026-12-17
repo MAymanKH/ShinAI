@@ -18,13 +18,11 @@ from shin_ai.providers.gemini_errors import (
     GeminiFailureKind,
     classify_gemini_error,
 )
-from shin_ai.providers.gemini_keys import get_api_keys
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
-from shin_ai.providers.registry import get_first_gemini_provider
+from shin_ai.providers.registry import resolve_gemini_pool
 from shin_ai.settings import (
     GeminiTranscriptionSettings,
     GroqTranscriptionSettings,
-    ProviderSettings,
     get_settings,
 )
 from shin_ai.utils.logger_config import logger
@@ -109,42 +107,6 @@ def _keys_fingerprint(keys: dict[str, str]) -> str:
         for alias, val in sorted(keys.items())
     )
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
-
-
-def _resolve_gemini_pool(
-    gemini_cfg: GeminiTranscriptionSettings,
-    *,
-    platform: str | None = None,
-    chat_id: int | str | None = None,
-) -> tuple[str, dict[str, str]]:
-    if not gemini_cfg.enabled:
-        raise BackendUnavailable("Gemini transcription is disabled")
-
-    if gemini_cfg.api_keys:
-        return "transcription:gemini", dict(gemini_cfg.api_keys)
-
-    settings = get_settings()
-    provider: ProviderSettings | None
-    if gemini_cfg.provider is not None:
-        provider = settings.ai.providers.get(gemini_cfg.provider)
-        if provider is None or provider.type != "gemini":
-            raise BackendUnavailable(f"Gemini transcription provider '{gemini_cfg.provider}' not found")
-        if not provider.is_available_for(platform, chat_id):
-            raise BackendUnavailable(
-                f"Gemini transcription provider '{gemini_cfg.provider}' is not eligible for this chat"
-            )
-    else:
-        provider = get_first_gemini_provider(platform, chat_id)
-        if provider is None:
-            raise BackendUnavailable("No eligible Gemini provider configured for this chat")
-
-    loaded = get_api_keys()
-    keys = {alias: loaded[alias] for alias in provider.api_keys if alias in loaded}
-    if not keys:
-        keys = dict(provider.api_keys)
-    if not keys:
-        raise BackendUnavailable(f"Gemini provider '{provider.name}' has no API keys")
-    return provider.name, keys
 
 
 def _get_gemini_transcription_scheduler(pool_name: str, keys: dict[str, str], model: str) -> GeminiScheduler:
@@ -278,8 +240,16 @@ async def transcribe_with_gemini(
     chat_id: int | str | None = None,
 ) -> str:
     """Transcribe audio with Gemini Transcribe using the shared key scheduler."""
-    gemini_cfg = get_settings().transcription.gemini
-    pool_name, keys = _resolve_gemini_pool(gemini_cfg, platform=platform, chat_id=chat_id)
+    settings = get_settings()
+    gemini_cfg = settings.transcription.gemini
+    if not gemini_cfg.enabled:
+        raise BackendUnavailable("Gemini transcription is disabled")
+    pool = resolve_gemini_pool(settings.ai, gemini_cfg, platform=platform, chat_id=chat_id)
+    if pool is None:
+        raise BackendUnavailable("No eligible Gemini transcription provider with keys for this chat")
+    pool_name, keys = pool
+    if gemini_cfg.api_keys:
+        pool_name = "transcription:gemini"
     scheduler = _get_gemini_transcription_scheduler(pool_name, keys, gemini_cfg.model)
 
     tried_keys: set[str] = set()

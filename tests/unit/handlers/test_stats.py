@@ -76,6 +76,7 @@ async def test_gstats_includes_preflight_and_transcription_gemini_pools(
         models=("gemini-4-hydrogen",),
     )
     store = InMemoryCoordinationStore("stats-aux-test")
+    monkeypatch.setattr(gemini_stats, "get_coordination_store", lambda: store)
     base = override_settings(gemini_stats)
     override_settings(
         gemini_stats,
@@ -121,3 +122,51 @@ async def test_gstats_includes_preflight_and_transcription_gemini_pools(
     assert "Eligible keys: 0/1 | Busy: 1 | Cooling: 0" in report
     assert "secret-1" not in report
     await transcribe_pair.release()
+
+
+@pytest.mark.asyncio
+async def test_stats_show_reachable_chat_assignments_and_respect_auxiliary_overrides(
+    override_settings, monkeypatch
+):
+    shared = ProviderSettings(name="shared", type="gemini", api_keys={"a": "shared-secret"})
+    scoped = ProviderSettings(
+        name="scoped", type="gemini", api_keys={"b": "scoped-secret"}, chats={"telegram": ("10", "11")}
+    )
+    shadowed = replace(scoped, name="shadowed", api_keys={"c": "other-secret"})
+    providers = {p.name: p for p in (shared, scoped, shadowed)}
+    store = InMemoryCoordinationStore()
+    monkeypatch.setattr(
+        gemini, "get_gemini_scheduler", lambda p: GeminiScheduler(p.api_keys, p.models, store)
+    )
+    monkeypatch.setattr(gemini_stats, "get_coordination_store", lambda: store)
+    base = override_settings(gemini_stats)
+    decision = PreflightSettings(backend="gemini_decision")
+    transcription = GeminiTranscriptionSettings()
+    for model in (decision.model, transcription.model):
+        pair = await GeminiScheduler(scoped.api_keys, [model], store).reserve(model)
+        await pair.failed(classify_gemini_error(RuntimeError("429 quota")))
+
+    async def sections(preflight, audio):
+        override_settings(
+            gemini_stats,
+            ai=replace(base.ai, primary="shared", providers=providers, preflight=preflight),
+            transcription=replace(base.transcription, providers=("gemini",), gemini=audio),
+        )
+        return [
+            (section.title, model.eligible_keys)
+            for section in await gemini_stats.collect_gemini_stats()
+            for model in section.snapshot.models.values()
+        ]
+
+    assert await sections(decision, transcription) == [
+        ("Preflight (shared)", 1),
+        ("Preflight (scoped)", 0),
+        ("Transcription (shared)", 1),
+        ("Transcription (scoped)", 0),
+    ]
+    assert await sections(
+        replace(decision, provider="scoped"), replace(transcription, api_keys={"x": "dedicated-secret"})
+    ) == [
+        ("Preflight (scoped)", 0),
+        ("Transcription (dedicated)", 1),
+    ]

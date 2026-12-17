@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from shin_ai.coordination import InMemoryCoordinationStore
-from shin_ai.providers import registry as registry_module
 from shin_ai.services import audio_transcriber, transcription_backends
 from shin_ai.services.audio_transcriber import (
     WhisperProcessManager,
@@ -511,7 +510,7 @@ def test_gemini_backend_fails_fast_on_invalid_request_without_burning_keys(monke
     asyncio.run(scenario())
 
 
-def test_gemini_backend_respects_chat_scoped_provider_pool(monkeypatch) -> None:
+def test_gemini_backend_respects_chat_scoped_provider_pool(monkeypatch, override_settings) -> None:
     async def scenario() -> None:
         providers = {
             "shared": ProviderSettings(
@@ -528,18 +527,10 @@ def test_gemini_backend_respects_chat_scoped_provider_pool(monkeypatch) -> None:
                 chats={"telegram": ("42",)},
             ),
         }
-        base = get_settings()
-        settings = replace(
-            base,
-            ai=replace(base.ai, providers=providers, primary="shared", fallbacks=()),
-            transcription=TranscriptionSettings(),
-        )
-        monkeypatch.setattr(registry_module, "get_settings", lambda: settings)
-        monkeypatch.setattr(transcription_backends, "get_settings", lambda: settings)
-        monkeypatch.setattr(
+        override_settings(
             transcription_backends,
-            "get_api_keys",
-            lambda: {"shared_k": "shared-secret", "ded_k": "dedicated-secret"},
+            ai=replace(get_settings().ai, providers=providers, primary="shared", fallbacks=()),
+            transcription=TranscriptionSettings(),
         )
 
         used_keys: list[str] = []

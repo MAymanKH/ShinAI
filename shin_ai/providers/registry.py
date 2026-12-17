@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import itertools
 import threading
+from collections.abc import Iterator
 
+from shin_ai.providers.gemini_keys import get_api_keys
 from shin_ai.settings import (
     AISettings,
     FirecrawlSettings,
+    GeminiTranscriptionSettings,
     LocalTranscriptionSettings,
     PlatformSettings,
+    PreflightSettings,
     ProviderSettings,
     ShinAISettings,
     TranscriptionSettings,
@@ -66,12 +70,60 @@ def get_provider_chain(
 def get_first_gemini_provider(
     platform: str | None = None, chat_id: int | str | None = None
 ) -> ProviderSettings | None:
+    return _first_gemini_provider(get_settings().ai, platform, chat_id)
+
+
+def _first_gemini_provider(
+    ai: AISettings, platform: str | None, chat_id: int | str | None
+) -> ProviderSettings | None:
     eligible = [
         provider
-        for provider in get_settings().ai.providers.values()
+        for provider in ai.providers.values()
         if provider.type == "gemini" and provider.is_available_for(platform, chat_id)
     ]
     return next(
         (provider for provider in eligible if provider.chats),
         eligible[0] if eligible else None,
     )
+
+
+def resolve_gemini_pool(
+    ai: AISettings,
+    config: PreflightSettings | GeminiTranscriptionSettings,
+    *,
+    platform: str | None,
+    chat_id: int | str | None,
+) -> tuple[str, dict[str, str]] | None:
+    """Use dedicated keys, an explicit provider, or the chat's first eligible Gemini provider."""
+    if config.api_keys:
+        return "dedicated", dict(config.api_keys)
+    if config.provider is None:
+        provider = _first_gemini_provider(ai, platform, chat_id)
+    else:
+        provider = ai.providers.get(config.provider)
+        if provider is not None and not provider.is_available_for(platform, chat_id):
+            return None
+    if provider is None or provider.type != "gemini":
+        return None
+    loaded = get_api_keys()
+    keys = {alias: loaded[alias] for alias in provider.api_keys if alias in loaded} or dict(provider.api_keys)
+    return (provider.name, keys) if keys else None
+
+
+def reachable_gemini_pools(
+    ai: AISettings, config: PreflightSettings | GeminiTranscriptionSettings
+) -> Iterator[tuple[str, dict[str, str]]]:
+    """Resolve the default chat and each configured assignment using the runtime rules."""
+    scopes: list[tuple[str | None, str | None]] = [(None, None)]
+    if not config.api_keys:
+        for provider in ai.providers.values():
+            if provider.type == "gemini":
+                for platform, ids in provider.chats.items():
+                    scopes.extend((platform, chat_id) for chat_id in ids)
+
+    seen: set[str] = set()
+    for platform, chat_id in dict.fromkeys(scopes):
+        pool = resolve_gemini_pool(ai, config, platform=platform, chat_id=chat_id)
+        if pool and pool[0] not in seen:
+            yield pool
+            seen.add(pool[0])

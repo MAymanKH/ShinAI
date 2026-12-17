@@ -6,7 +6,6 @@ import pytest
 
 from shin_ai.coordination import InMemoryCoordinationStore
 from shin_ai.providers import gemini_decision
-from shin_ai.providers import registry as registry_module
 from shin_ai.settings import PreflightSettings, ProviderSettings
 
 
@@ -142,19 +141,13 @@ def test_gemini_decision_respects_chat_scoped_provider(monkeypatch, override_set
                 chats={"telegram": ("77",)},
             ),
         }
-        for module in (registry_module, gemini_decision):
-            override_settings(
-                module,
-                "ai",
-                providers=providers,
-                primary="shared",
-                fallbacks=(),
-                preflight=PreflightSettings(backend="gemini_decision"),
-            )
-        monkeypatch.setattr(
+        override_settings(
             gemini_decision,
-            "get_api_keys",
-            lambda: {"sk": "shared-secret", "dk": "dedicated-secret"},
+            "ai",
+            providers=providers,
+            primary="shared",
+            fallbacks=(),
+            preflight=PreflightSettings(backend="gemini_decision"),
         )
 
         used_keys: list[str] = []

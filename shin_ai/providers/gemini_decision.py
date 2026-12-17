@@ -17,11 +17,10 @@ from shin_ai.providers.gemini_errors import (
     GeminiFailureKind,
     classify_gemini_error,
 )
-from shin_ai.providers.gemini_keys import get_api_keys
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
-from shin_ai.providers.registry import get_first_gemini_provider
+from shin_ai.providers.registry import resolve_gemini_pool
 from shin_ai.providers.usage import log_generation_usage
-from shin_ai.settings import PreflightSettings, ProviderSettings, get_settings
+from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
 GEMINI_DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
@@ -56,39 +55,6 @@ def _keys_fingerprint(keys: dict[str, str]) -> str:
         for alias, val in sorted(keys.items())
     )
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
-
-
-def _resolve_decision_pool(
-    preflight_cfg: PreflightSettings,
-    *,
-    platform: str | None = None,
-    chat_id: int | str | None = None,
-) -> tuple[str, dict[str, str]]:
-    if preflight_cfg.api_keys:
-        return "preflight:gemini", dict(preflight_cfg.api_keys)
-
-    settings = get_settings()
-    provider: ProviderSettings | None
-    if preflight_cfg.provider is not None:
-        provider = settings.ai.providers.get(preflight_cfg.provider)
-        if provider is None or provider.type != "gemini":
-            raise ValueError(f"Gemini preflight provider '{preflight_cfg.provider}' not found.")
-        if not provider.is_available_for(platform, chat_id):
-            raise ValueError(
-                f"Gemini preflight provider '{preflight_cfg.provider}' is not eligible for this chat."
-            )
-    else:
-        provider = get_first_gemini_provider(platform, chat_id)
-        if provider is None:
-            raise ValueError("No eligible Gemini provider configured for this chat.")
-
-    loaded = get_api_keys()
-    keys = {alias: loaded[alias] for alias in provider.api_keys if alias in loaded}
-    if not keys:
-        keys = dict(provider.api_keys)
-    if not keys:
-        raise ValueError(f"Gemini provider '{provider.name}' has no API keys.")
-    return provider.name, keys
 
 
 def _get_decision_scheduler(pool_name: str, keys: dict[str, str], model: str) -> GeminiScheduler:
@@ -224,7 +190,12 @@ async def evaluate_gemini_decision(
         if timeout_seconds is not None
         else (preflight_cfg.timeout_seconds or ai_settings.preflight_timeout_seconds)
     )
-    pool_name, keys = _resolve_decision_pool(preflight_cfg, platform=platform, chat_id=chat_id)
+    pool = resolve_gemini_pool(ai_settings, preflight_cfg, platform=platform, chat_id=chat_id)
+    if pool is None:
+        raise ValueError("No eligible Gemini preflight provider with keys for this chat.")
+    pool_name, keys = pool
+    if preflight_cfg.api_keys:
+        pool_name = "preflight:gemini"
     scheduler = _get_decision_scheduler(pool_name, keys, preflight_cfg.model)
 
     payload: dict[str, Any] = {

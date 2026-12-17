@@ -12,7 +12,8 @@ from shin_ai.providers.gemini_scheduler import (
     SchedulerHealthSnapshot,
     _redact_secrets,
 )
-from shin_ai.settings import ProviderSettings, get_settings
+from shin_ai.providers.registry import reachable_gemini_pools
+from shin_ai.settings import get_settings
 
 STATS_HEADER = "**Gemini rotation**\nEligible keys can be tried now. Remaining Google quota is unknown."
 
@@ -28,57 +29,6 @@ def sanitize_stats_label(value: str, *, max_length: int = 160) -> str:
     return " ".join(value.split()).replace("`", "'")[:max_length]
 
 
-def _resolve_provider_keys(provider: ProviderSettings) -> dict[str, str]:
-    loaded = get_api_keys()
-    keys = {alias: loaded[alias] for alias in provider.api_keys if alias in loaded}
-    return keys or dict(provider.api_keys)
-
-
-def _default_gemini_provider(providers: dict[str, ProviderSettings], primary: str) -> ProviderSettings | None:
-    primary_provider = providers.get(primary)
-    if primary_provider is not None and primary_provider.type == "gemini" and not primary_provider.chats:
-        return primary_provider
-    for provider in providers.values():
-        if provider.type == "gemini" and not provider.chats:
-            return provider
-    for provider in providers.values():
-        if provider.type == "gemini":
-            return provider
-    return None
-
-
-def _auxiliary_pool_scheduler(
-    *,
-    configured_keys: dict[str, str],
-    configured_provider_name: str | None,
-    model: str,
-    providers: dict[str, ProviderSettings],
-    primary: str,
-    lease_seconds: float,
-    chat_schedulers: dict[str, GeminiScheduler],
-) -> tuple[str, GeminiScheduler] | None:
-    if configured_keys:
-        store = next(iter(chat_schedulers.values())).store if chat_schedulers else get_coordination_store()
-        return "dedicated", GeminiScheduler(
-            configured_keys, (model,), store, reservation_seconds=lease_seconds
-        )
-
-    provider = (
-        providers.get(configured_provider_name)
-        if configured_provider_name is not None
-        else _default_gemini_provider(providers, primary)
-    )
-    if provider is None or provider.type != "gemini":
-        return None
-
-    keys = _resolve_provider_keys(provider)
-    if not keys:
-        return None
-    base_scheduler = chat_schedulers.get(provider.name)
-    store = base_scheduler.store if base_scheduler is not None else get_coordination_store()
-    return provider.name, GeminiScheduler(keys, (model,), store, reservation_seconds=lease_seconds)
-
-
 async def collect_gemini_stats() -> list[ProviderStatsSection]:
     """Read shared health across chat, preflight, and transcription Gemini pools."""
     from shin_ai.providers.gemini import get_gemini_scheduler
@@ -86,12 +36,10 @@ async def collect_gemini_stats() -> list[ProviderStatsSection]:
     settings = get_settings()
     ai = settings.ai
     chat_providers = [provider for provider in ai.providers.values() if provider.type == "gemini"]
-    chat_schedulers: dict[str, GeminiScheduler] = {}
     sections: list[ProviderStatsSection] = []
 
     for provider in chat_providers:
         scheduler = get_gemini_scheduler(provider)
-        chat_schedulers[provider.name] = scheduler
         sections.append(
             ProviderStatsSection(
                 title=f"Provider: {sanitize_stats_label(provider.name)}",
@@ -99,43 +47,24 @@ async def collect_gemini_stats() -> list[ProviderStatsSection]:
             )
         )
 
-    lease_seconds = settings.coordination.lease_seconds
-    preflight = ai.preflight
-    if preflight.enabled and preflight.backend == "gemini_decision":
-        resolved = _auxiliary_pool_scheduler(
-            configured_keys=preflight.api_keys,
-            configured_provider_name=preflight.provider,
-            model=preflight.model,
-            providers=ai.providers,
-            primary=ai.primary,
-            lease_seconds=lease_seconds,
-            chat_schedulers=chat_schedulers,
-        )
-        if resolved is not None:
-            pool_label, scheduler = resolved
-            sections.append(
-                ProviderStatsSection(
-                    title=f"Preflight ({sanitize_stats_label(pool_label)})",
-                    snapshot=await scheduler.health_snapshot(),
-                )
-            )
-
+    auxiliary = []
+    if ai.preflight.enabled and ai.preflight.backend == "gemini_decision":
+        auxiliary.append(("Preflight", ai.preflight))
     transcription = settings.transcription
     if "gemini" in transcription.providers and transcription.gemini.enabled:
-        resolved = _auxiliary_pool_scheduler(
-            configured_keys=transcription.gemini.api_keys,
-            configured_provider_name=transcription.gemini.provider,
-            model=transcription.gemini.model,
-            providers=ai.providers,
-            primary=ai.primary,
-            lease_seconds=lease_seconds,
-            chat_schedulers=chat_schedulers,
-        )
-        if resolved is not None:
-            pool_label, scheduler = resolved
+        auxiliary.append(("Transcription", transcription.gemini))
+
+    for title, config in auxiliary:
+        for name, keys in reachable_gemini_pools(ai, config):
+            scheduler = GeminiScheduler(
+                keys,
+                (config.model,),
+                get_coordination_store(),
+                reservation_seconds=settings.coordination.lease_seconds,
+            )
             sections.append(
                 ProviderStatsSection(
-                    title=f"Transcription ({sanitize_stats_label(pool_label)})",
+                    title=f"{title} ({sanitize_stats_label(name)})",
                     snapshot=await scheduler.health_snapshot(),
                 )
             )

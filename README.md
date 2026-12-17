@@ -584,7 +584,8 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   they refer to the same key.
 - `/gstats` lists chat models in current rotation order for each Gemini provider,
   plus configured Gemini preflight (`gemini-decision-2`) and transcription
-  (`gemini-transcribe-1`) pools. It counts eligible, busy, and cooling keys
+  (`gemini-transcribe-1`) pools. When these inherit chat credentials, the report
+  includes every reachable shared and chat-specific pool. It counts eligible, busy, and cooling keys
   separately. Eligible keys include those whose last request succeeded, keys with
   no recorded outcome, and keys ready to retry after a cooldown. The command reads
   shared state without calling Gemini, so it cannot measure remaining quota or
