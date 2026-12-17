@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum, auto
 
 from dateutil.tz import gettz
 
@@ -80,6 +81,7 @@ class PairHealth:
     last_error: str | None = None
     last_success_at: float | None = None
     slow_until: float = 0.0
+    retry_token: str | None = None
 
     @classmethod
     def decode(cls, raw: str | None) -> PairHealth:
@@ -96,6 +98,7 @@ class PairHealth:
                 last_error=data.get("last_error"),
                 last_success_at=data.get("last_success_at"),
                 slow_until=float(data.get("slow_until", 0.0)),
+                retry_token=data.get("retry_token"),
             )
         except (TypeError, ValueError, json.JSONDecodeError):
             return cls()
@@ -109,6 +112,7 @@ class PairHealth:
                 "last_error": self.last_error,
                 "last_success_at": self.last_success_at,
                 "slow_until": self.slow_until,
+                "retry_token": self.retry_token,
             },
             separators=(",", ":"),
         )
@@ -121,9 +125,10 @@ class GeminiReservation:
     api_key: str
     model: str
     token: str
+    slow_until: float = 0.0
     _released: bool = False
 
-    async def succeeded(self, *, first_turn_seconds: float = 0.0) -> None:
+    async def succeeded(self, *, first_turn_seconds: float | None = None) -> None:
         if self._released:
             return
         await self.scheduler.record_success(self, first_turn_seconds=first_turn_seconds)
@@ -140,6 +145,11 @@ class GeminiReservation:
             return
         await self.scheduler.release(self)
         self._released = True
+
+
+class ReservationMiss(Enum):
+    BUSY = auto()
+    UNAVAILABLE = auto()
 
 
 class GeminiScheduler:
@@ -226,45 +236,76 @@ class GeminiScheduler:
         model: str,
         *,
         excluded_keys: set[str] | None = None,
-        allow_transient_cooldown: bool = False,
     ) -> GeminiReservation | None:
-        if model not in self.models or not self.keys:
-            return None
+        result = await self.try_reserve(model, excluded_keys=excluded_keys)
+        return result if isinstance(result, GeminiReservation) else None
+
+    async def try_reserve(
+        self,
+        model: str,
+        *,
+        excluded_keys: set[str] | None = None,
+        preferred_key: str | None = None,
+        retry_token: str | None = None,
+    ) -> GeminiReservation | ReservationMiss:
+        """Report contention at claim time, even if the lease is immediately released."""
+        if model not in self.models:
+            return ReservationMiss.UNAVAILABLE
         excluded = excluded_keys or set()
-        key_names = list(self.keys)
+        names = [name for name in self.keys if name not in excluded]
+        if not names:
+            return ReservationMiss.UNAVAILABLE
+        eligible = await self._eligible_pairs(model, names, retry_token)
+        miss = ReservationMiss.UNAVAILABLE
+
+        # Resume a tool turn on its original key without advancing the cursor.
+        if preferred_key is not None and preferred_key in eligible:
+            result = await self._claim_pair(model, preferred_key, retry_token)
+            if isinstance(result, GeminiReservation):
+                return result
+            miss = result
+            del eligible[preferred_key]
+        if not eligible:
+            return miss
+
         cursor = await self.store.increment(f"gemini:cursor:{self.pool_id}:{self._safe_component(model)}")
+        key_names = list(self.keys)
         start = (cursor - 1) % len(key_names)
-        ordered = key_names[start:] + key_names[:start]
-        now = self.clock()
-
-        state_keys = []
-        for key_name in ordered:
-            if key_name in excluded:
-                continue
-            state_keys.append(self._key_health_key(key_name))
-            state_keys.append(self._pair_key("health", model, key_name))
-        state = await self.store.get_many(state_keys)
-
-        eligible = []
-        for key_name in ordered:
-            if key_name in excluded or self._key_health_key(key_name) in state:
-                continue
-            health = PairHealth.decode(state.get(self._pair_key("health", model, key_name)))
-            if health.cooldown_until > now and not (
-                allow_transient_cooldown and health.status == GeminiFailureKind.TRANSIENT.value
-            ):
-                continue
-
-            eligible.append((health.consecutive_failures, key_name))
-
+        ordered = [name for name in key_names[start:] + key_names[:start] if name in eligible]
         # Keep round-robin order within a tier, using recovered pairs as reserves.
-        for _, key_name in sorted(eligible, key=lambda item: item[0]):
-            reservation = await self._claim_pair(model, key_name)
-            if reservation is not None:
-                return reservation
-        return None
+        for name in sorted(ordered, key=lambda name: eligible[name].consecutive_failures):
+            result = await self._claim_pair(model, name, retry_token)
+            if isinstance(result, GeminiReservation):
+                return result
+            if result is ReservationMiss.BUSY:
+                miss = result
+        return miss
 
-    async def _claim_pair(self, model: str, key_name: str) -> GeminiReservation | None:
+    async def _eligible_pairs(
+        self, model: str, names: list[str], retry_token: str | None
+    ) -> dict[str, PairHealth]:
+        state = await self.store.get_many(
+            [
+                key
+                for name in names
+                for key in (self._key_health_key(name), self._pair_key("health", model, name))
+            ]
+        )
+        now = self.clock()
+        eligible = {}
+        for name in names:
+            if self._key_health_key(name) in state:
+                continue
+            health = PairHealth.decode(state.get(self._pair_key("health", model, name)))
+            # Only the caller that triggered a local cooldown can retry early.
+            if health.cooldown_until > now and (not retry_token or retry_token != health.retry_token):
+                continue
+            eligible[name] = health
+        return eligible
+
+    async def _claim_pair(
+        self, model: str, key_name: str, retry_token: str | None
+    ) -> GeminiReservation | ReservationMiss:
         token = f"{self.owner_id}:{uuid.uuid4().hex}"
         claimed = await self.store.claim(
             self._pair_key("lease", model, key_name),
@@ -272,82 +313,25 @@ class GeminiScheduler:
             ttl_seconds=self.reservation_seconds,
         )
         if not claimed:
-            return None
-        return GeminiReservation(
+            return ReservationMiss.BUSY
+        reservation = GeminiReservation(
             scheduler=self,
             key_name=key_name,
             api_key=self.keys[key_name],
             model=model,
             token=token,
         )
-
-    async def reclaim(
-        self,
-        model: str,
-        *,
-        preferred_key: str | None = None,
-        excluded_keys: set[str] | None = None,
-        allow_transient_cooldown: bool = False,
-    ) -> GeminiReservation | None:
-        """Re-acquire the preferred key after a local tool without advancing the cursor."""
-        if model not in self.models or not self.keys:
-            return None
-        excluded = excluded_keys or set()
-        if preferred_key is not None and preferred_key in self.keys and preferred_key not in excluded:
-            state = await self.store.get_many(
-                [self._key_health_key(preferred_key), self._pair_key("health", model, preferred_key)]
-            )
-            if self._key_health_key(preferred_key) not in state:
-                health = PairHealth.decode(state.get(self._pair_key("health", model, preferred_key)))
-                if health.cooldown_until <= self.clock() or (
-                    allow_transient_cooldown and health.status == GeminiFailureKind.TRANSIENT.value
-                ):
-                    reservation = await self._claim_pair(model, preferred_key)
-                    if reservation is not None:
-                        return reservation
-        return await self.reserve(
-            model,
-            excluded_keys=excluded,
-            allow_transient_cooldown=allow_transient_cooldown,
-        )
-
-    async def has_busy_pair(
-        self,
-        models: Iterable[str],
-        *,
-        excluded_by_model: dict[str, set[str]] | None = None,
-        allow_transient_models: set[str] | None = None,
-    ) -> bool:
-        """Return True when any untried, non-cooling pair for these models is only busy."""
-        targets = [model for model in models if model in self.models]
-        if not targets or not self.keys:
-            return False
-        allow_transient = allow_transient_models or set()
-        state_keys: list[str] = []
-        for key_name in self.keys:
-            state_keys.append(self._key_health_key(key_name))
-        for model in targets:
-            excluded = excluded_by_model.get(model, set()) if excluded_by_model else set()
-            for key_name in self.keys:
-                if key_name in excluded:
-                    continue
-                state_keys.append(self._pair_key("health", model, key_name))
-                state_keys.append(self._pair_key("lease", model, key_name))
-        state = await self.store.get_many(state_keys)
-        now = self.clock()
-        for model in targets:
-            excluded = excluded_by_model.get(model, set()) if excluded_by_model else set()
-            for key_name in self.keys:
-                if key_name in excluded or self._key_health_key(key_name) in state:
-                    continue
-                health = PairHealth.decode(state.get(self._pair_key("health", model, key_name)))
-                if health.cooldown_until > now and not (
-                    model in allow_transient and health.status == GeminiFailureKind.TRANSIENT.value
-                ):
-                    continue
-                if self._pair_key("lease", model, key_name) in state:
-                    return True
-        return False
+        # The previous owner may have published a cooldown just before release.
+        try:
+            eligible = await self._eligible_pairs(model, [key_name], retry_token)
+        except BaseException:
+            await reservation.release()
+            raise
+        if key_name not in eligible:
+            await reservation.release()
+            return ReservationMiss.UNAVAILABLE
+        reservation.slow_until = eligible[key_name].slow_until
+        return reservation
 
     def _cooldown_seconds(self, failure: GeminiFailure, failures: int) -> float:
         if failure.daily_quota:
@@ -372,16 +356,21 @@ class GeminiScheduler:
         return min(300.0, 15.0 * 2 ** min(failures - 1, 4))
 
     async def record_success(
-        self, reservation: GeminiReservation, *, first_turn_seconds: float = 0.0
+        self, reservation: GeminiReservation, *, first_turn_seconds: float | None = None
     ) -> None:
         now = self.clock()
+        if first_turn_seconds is None:
+            # A continuation has no new first-turn latency sample for this pair.
+            slow_until = reservation.slow_until
+        else:
+            slow_until = now + 60.0 if first_turn_seconds >= 6.0 else 0.0
         health = PairHealth(
             status="healthy",
             cooldown_until=0.0,
             consecutive_failures=0,
             last_error=None,
             last_success_at=now,
-            slow_until=now + 60.0 if first_turn_seconds >= 6.0 else 0.0,
+            slow_until=slow_until,
         )
         await self.store.set(
             self._pair_key("health", reservation.model, reservation.key_name),
@@ -406,6 +395,7 @@ class GeminiScheduler:
             consecutive_failures=failures,
             last_error=safe_error,
             last_success_at=previous.last_success_at,
+            retry_token=reservation.token if failure.can_retry_early else None,
         )
         await self.store.set(
             self._pair_key("health", reservation.model, reservation.key_name),

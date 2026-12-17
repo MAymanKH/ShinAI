@@ -35,7 +35,7 @@ from shin_ai.providers.gemini_keys import get_api_keys
 from shin_ai.providers.gemini_keys import (
     get_gemini_stats_message as get_gemini_stats_message,
 )
-from shin_ai.providers.gemini_scheduler import GeminiReservation, GeminiScheduler
+from shin_ai.providers.gemini_scheduler import GeminiReservation, GeminiScheduler, ReservationMiss
 from shin_ai.providers.registry import get_first_gemini_provider
 from shin_ai.providers.usage import (
     log_generation_usage,
@@ -152,73 +152,54 @@ class _LeaseSlot:
     model: str
     reservation: GeminiReservation | None
     preferred_key: str
-    allow_transient_cooldown: bool = False
+    failed_keys: set[str]
+    first_turn_seconds: float | None = None
 
     async def release_for_tool(self) -> None:
         if self.reservation is not None:
             self.preferred_key = self.reservation.key_name
-            await self.reservation.release()
+            await self.reservation.succeeded(first_turn_seconds=self.first_turn_seconds)
+            self.first_turn_seconds = None
             self.reservation = None
 
     async def ensure_held(self, budget: _GenerationBudget, *, preflight: bool) -> GeminiReservation:
         if self.reservation is not None:
             return self.reservation
-        reservation = await self.scheduler.reclaim(
-            self.model,
-            preferred_key=self.preferred_key,
-            allow_transient_cooldown=self.allow_transient_cooldown,
-        )
-        if reservation is None:
-            reservation = await _wait_for_reclaim(self, budget, preflight=preflight)
-        if reservation is None:
-            raise _LeaseUnavailableError(f"Gemini lease unavailable after tool on model {self.model}")
-        self.reservation = reservation
-        self.preferred_key = reservation.key_name
-        return reservation
+        wait = _BusyWait()
+        while True:
+            result = await self.scheduler.try_reserve(
+                self.model, preferred_key=self.preferred_key, excluded_keys=self.failed_keys
+            )
+            if isinstance(result, GeminiReservation):
+                self.reservation = result
+                self.preferred_key = result.key_name
+                return result
+            if result is not ReservationMiss.BUSY or not await wait.pause(budget, preflight=preflight):
+                raise _LeaseUnavailableError(f"Gemini lease unavailable after tool on model {self.model}")
 
 
-def _busy_wait_limit(budget: _GenerationBudget, *, preflight: bool) -> float:
-    remaining = budget.remaining()
-    if remaining <= 0:
-        return 0.0
-    if preflight:
-        return min(0.5, remaining * 0.25)
-    if budget.reserved > 0:
-        return min(2.0, remaining * 0.25)
-    return min(6.0, remaining * 0.5)
+@dataclass(slots=True)
+class _BusyWait:
+    remaining: float | None = None
+    step: float = 0.05
 
-
-async def _wait_for_reclaim(
-    lease: _LeaseSlot,
-    budget: _GenerationBudget,
-    *,
-    preflight: bool,
-) -> GeminiReservation | None:
-    wait_limit = _busy_wait_limit(budget, preflight=preflight)
-    waited = 0.0
-    step = 0.05
-    while waited < wait_limit and budget.remaining() > 0:
-        if not await lease.scheduler.has_busy_pair(
-            (lease.model,),
-            allow_transient_models={lease.model} if lease.allow_transient_cooldown else None,
-        ):
-            return None
-        sleep_for = min(step, wait_limit - waited, budget.remaining())
-        if sleep_for <= 0:
-            return None
+    async def pause(self, budget: _GenerationBudget, *, preflight: bool) -> bool:
+        available = budget.remaining()
+        if self.remaining is None:
+            if preflight:
+                self.remaining = min(0.5, available * 0.25)
+            elif budget.reserved > 0:
+                self.remaining = min(2.0, available * 0.25)
+            else:
+                self.remaining = min(6.0, available * 0.5)
+        delay = min(self.step, self.remaining, available)
+        if delay <= 0:
+            return False
         before = budget.clock()
-        await _retry_sleep(sleep_for)
-        elapsed = max(0.0, budget.clock() - before)
-        waited += max(sleep_for, elapsed)
-        step = min(0.5, step * 2)
-        reservation = await lease.scheduler.reclaim(
-            lease.model,
-            preferred_key=lease.preferred_key,
-            allow_transient_cooldown=lease.allow_transient_cooldown,
-        )
-        if reservation is not None:
-            return reservation
-    return None
+        await _retry_sleep(delay)
+        self.remaining -= max(delay, budget.clock() - before)
+        self.step = min(0.5, self.step * 2)
+        return budget.remaining() > 0
 
 
 @dataclass(slots=True)
@@ -237,7 +218,6 @@ class _Conversation:
     contents: list
     pending_actions: list[dict] = field(default_factory=list)
     turn: int = 0
-    first_turn_seconds: float = 0.0
     pending_vision: _ToolTurn | None = None
 
 
@@ -335,13 +315,12 @@ async def gemini_api(
         turn_timeout=min(attempt_timeout, turn_cap),
         reserved=reserved,
     )
-    tried = {model: set() for model in models}
+    failed_keys = {model: set() for model in models}
     initial_model_count = len(models)
-    transient_retried: set[str] = set()
+    retry_tokens: dict[str, str] = {}
     transient_backed_off: set[str] = set()
     deferred: list[str] = []
-    busy_waited = 0.0
-    busy_step = 0.05
+    busy_wait = _BusyWait()
     service_failures = Counter()
     conversations: dict[str, _Conversation] = {}
     last_exception = None
@@ -351,53 +330,39 @@ async def gemini_api(
 
     while budget.remaining() > 0:
         if not models:
-            if not deferred:
+            if not deferred or not await busy_wait.pause(budget, preflight=preflight):
                 break
-            wait_limit = _busy_wait_limit(budget, preflight=preflight)
-            if busy_waited >= wait_limit or not await scheduler.has_busy_pair(
-                deferred,
-                excluded_by_model={m: set() if m in transient_retried else tried[m] for m in deferred},
-                allow_transient_models=transient_retried,
-            ):
-                break
-            sleep_for = min(busy_step, wait_limit - busy_waited, budget.remaining())
-            if sleep_for <= 0:
-                break
-            before = budget.clock()
-            await _retry_sleep(sleep_for)
-            elapsed = max(0.0, budget.clock() - before)
-            busy_waited += max(sleep_for, elapsed)
-            busy_step = min(0.5, busy_step * 2)
             models.extend(deferred)
             deferred.clear()
             continue
 
         model = models.popleft()
-        is_transient_retry = model in transient_retried
-        if is_transient_retry:
-            if model not in transient_backed_off:
-                transient_backed_off.add(model)
-                backoff = min(0.5, budget.remaining() * 0.2)
-                if backoff > 0:
-                    await _retry_sleep(backoff)
-                if budget.remaining() <= 0:
-                    break
-            reservation = await scheduler.reserve(model, allow_transient_cooldown=True)
-        else:
-            reservation = await scheduler.reserve(model, excluded_keys=tried[model])
-        if reservation is None:
+        if model in retry_tokens and model not in transient_backed_off:
+            transient_backed_off.add(model)
+            backoff = min(0.5, budget.remaining() * 0.2)
+            if backoff > 0:
+                await _retry_sleep(backoff)
+            if budget.remaining() <= 0:
+                break
+        reservation = await scheduler.try_reserve(
+            model,
+            excluded_keys=failed_keys[model],
+            retry_token=retry_tokens.get(model),
+        )
+        if reservation is ReservationMiss.BUSY:
             deferred.append(model)
+            continue
+        if reservation is ReservationMiss.UNAVAILABLE:
             continue
         # Recheck leases after another attempt, never spin on an all-busy pool.
         models.extend(deferred)
         deferred.clear()
-        tried[model].add(reservation.key_name)
         lease = _LeaseSlot(
             scheduler=scheduler,
             model=model,
             reservation=reservation,
             preferred_key=reservation.key_name,
-            allow_transient_cooldown=is_transient_retry,
+            failed_keys=failed_keys[model],
         )
         conversation = conversations.get(model)
         budget.failed_request_seconds = 0.0
@@ -438,8 +403,7 @@ async def gemini_api(
 
             active_reservation = lease.reservation
             if active_reservation is not None:
-                tried[model].add(active_reservation.key_name)
-                await active_reservation.succeeded(first_turn_seconds=conversation.first_turn_seconds)
+                await active_reservation.succeeded(first_turn_seconds=lease.first_turn_seconds)
             record_provider_execution(provider_name, model)
             logger.info(
                 "Gemini answered — model=%s key=%s requests=%d",
@@ -473,8 +437,7 @@ async def gemini_api(
             if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
                 shared.credit_quota_rejection(budget.failed_request_seconds)
             active_reservation = lease.reservation
-            if active_reservation is not None:
-                tried[model].add(active_reservation.key_name)
+            failed_keys[model].add(lease.preferred_key)
             requeued = False
             if failure.kind == GeminiFailureKind.INVALID_REQUEST:
                 # An unsupported parameter or model won't improve on key #20.
@@ -485,7 +448,7 @@ async def gemini_api(
                     await active_reservation.failed(failure)
                 if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
                     service_failures[model] += 1
-                if len(tried[model]) < len(scheduler.keys) and service_failures[model] < 2:
+                if len(failed_keys[model]) < len(scheduler.keys) and service_failures[model] < 2:
                     requeued = True
                     if (
                         failure.kind == GeminiFailureKind.RATE_LIMIT
@@ -501,15 +464,17 @@ async def gemini_api(
                         models.append(model)
                 elif (
                     len(scheduler.keys) == 1
-                    and failure.kind == GeminiFailureKind.TRANSIENT
+                    and active_reservation is not None
+                    and failure.can_retry_early
                     and not preflight
                     and service_failures[model] < 2
-                    and model not in transient_retried
+                    and model not in retry_tokens
                     and (initial_model_count == 1 or budget.reserved == 0.0)
                     and budget.remaining() > 2.0
                 ):
                     requeued = True
-                    transient_retried.add(model)
+                    failed_keys[model].clear()
+                    retry_tokens[model] = active_reservation.token
                     models.append(model)
             if not requeued and conversation is not None:
                 _flush_pending_vision({model: conversation}, fallback_error=error)
@@ -706,8 +671,8 @@ async def _run_gemini_generation_loop(
             started = budget.clock()
             response = await _generate(contents, turn_config)
             duration_ms = round((budget.clock() - started) * 1_000)
-            if current_turn == 0 and stage == "chat":
-                conversation.first_turn_seconds = duration_ms / 1_000
+            if current_turn == 0 and stage == "chat" and lease is not None:
+                lease.first_turn_seconds = duration_ms / 1_000
             _log_gemini_usage(
                 response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms
             )

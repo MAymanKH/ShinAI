@@ -1329,10 +1329,17 @@ async def test_single_key_four_models_hands_off_to_fallback_and_retries_when_sta
     assert len(sleeps) == 1
 
 
-@pytest.mark.asyncio
-async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims(monkeypatch):
+def _history_tool_request():
     from google.genai import types
 
+    part = types.Part.from_function_call(name="search_chat_history", args={"query": "hi"})
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims(monkeypatch):
     scheduler = _scheduler(1, ("solo",))
     tool_entered = asyncio.Event()
     allow_tool_finish = asyncio.Event()
@@ -1340,10 +1347,7 @@ async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims
     async def generate_content(*, contents, **_kwargs):
         first = contents[0]
         if first == "chat-a" and len(contents) == 1:
-            part = types.Part.from_function_call(name="search_chat_history", args={"query": "hi"})
-            return types.GenerateContentResponse(
-                candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
-            )
+            return _history_tool_request()
         if first == "chat-a":
             return SimpleNamespace(text="chat-a done", function_calls=None)
         return SimpleNamespace(text="chat-b done", function_calls=None)
@@ -1373,12 +1377,17 @@ async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims
 async def test_busy_single_key_waits_for_in_flight_request_and_skips_wait_when_cooling(monkeypatch):
     from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
 
-    scheduler = _scheduler(1, ("solo",))
+    clock = FakeMonotonic()
+    scheduler = GeminiScheduler(
+        {"k": "secret"}, ["solo"], InMemoryCoordinationStore(clock=clock), clock=clock
+    )
     held = await scheduler.reserve("solo")
     assert held is not None
+    sleeps = []
 
-    async def release_soon() -> None:
-        await asyncio.sleep(0.03)
+    async def release_during_wait(seconds):
+        sleeps.append(seconds)
+        clock.advance(seconds)
         await held.release()
 
     async def generate_content(**_kwargs):
@@ -1386,23 +1395,177 @@ async def test_busy_single_key_waits_for_in_flight_request_and_skips_wait_when_c
 
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
     monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
-
-    releaser = asyncio.create_task(release_soon())
-    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0)
-    await releaser
+    monkeypatch.setattr(gemini_module, "_retry_sleep", release_during_wait)
+    answer, _ = await gemini_api(
+        "system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0, clock=clock
+    )
     assert answer == "served after wait"
+    assert sleeps == [0.05]
 
-    # When the only key is cooling (not busy), fail immediately without sleeping.
-    sleeps: list[float] = []
-
-    async def record_sleep(seconds: float) -> None:
-        sleeps.append(seconds)
-
-    monkeypatch.setattr(gemini_module, "_retry_sleep", record_sleep)
+    sleeps.clear()
     pair = await scheduler.reserve("solo")
     assert pair is not None
     await pair.failed(GeminiFailure(GeminiFailureKind.RATE_LIMIT, 429, 60.0, "429 quota"))
 
     with pytest.raises(RuntimeError, match="No eligible Gemini key/model pair"):
-        await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0)
+        await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0, clock=clock)
     assert sleeps == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", ["same_key", "switch", "switch_then_quota"])
+async def test_tool_handoff_tracks_health_and_reuses_successful_keys(monkeypatch, handoff):
+    clock = FakeMonotonic()
+    scheduler = GeminiScheduler(
+        {"key-1": "secret-1", "key-2": "secret-2"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock
+    )
+    held = None
+    calls = []
+
+    async def tool(*args, **kwargs):
+        nonlocal held
+        if handoff != "same_key":
+            held = await scheduler.reserve("m", excluded_keys={"key-2"})
+            assert held is not None
+        return "result", None
+
+    def client(key):
+        async def generate(*, contents, **kwargs):
+            calls.append(key)
+            if len(contents) == 1:
+                clock.advance(7)
+                return _history_tool_request()
+            if key == "secret-2":
+                await held.release()
+                if handoff == "switch_then_quota":
+                    raise RuntimeError("429 quota")
+            return SimpleNamespace(text="resumed", function_calls=None)
+
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+
+    monkeypatch.setattr(gemini_module, "_get_genai_client", client)
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", tool)
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, clock=clock)
+    assert answer == "resumed"
+    expected = {
+        "same_key": ["secret-1", "secret-1"],
+        "switch": ["secret-1", "secret-2"],
+        "switch_then_quota": ["secret-1", "secret-2", "secret-1"],
+    }
+    assert calls == expected[handoff]
+    assert (await scheduler.pair_health("m", "key-1")).slow_until == 67
+    assert (await scheduler.pair_health("m", "key-2")).slow_until == 0
+
+
+@pytest.mark.asyncio
+async def test_single_key_respects_explicit_503_retry_after(monkeypatch, stub_gemini):
+    clock = FakeMonotonic()
+    scheduler = GeminiScheduler({"k": "secret"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock)
+
+    async def unavailable(model):
+        error = RuntimeError("503 UNAVAILABLE")
+        error.response = SimpleNamespace(status_code=503, headers={"Retry-After": "60"})
+        raise error
+
+    async def sleep(seconds):
+        clock.advance(seconds)
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", sleep)
+    attempts = stub_gemini(unavailable)
+    with pytest.raises(RuntimeError, match="503"):
+        await gemini_api("system", "prompt", scheduler=scheduler, clock=clock)
+    assert len(attempts) == 1
+    assert clock() == 0
+    assert (await scheduler.pair_health("m", "k")).cooldown_until == 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_tool", [False, True])
+async def test_lease_freed_as_claim_fails_is_retried(monkeypatch, during_tool):
+    clock = FakeMonotonic()
+    store = InMemoryCoordinationStore(clock=clock)
+    scheduler = GeminiScheduler({"k": "secret"}, ["m"], store, clock=clock)
+    held = None if during_tool else await scheduler.reserve("m")
+    claim = store.claim
+    contended = False
+
+    async def release_on_contention(*args, **kwargs):
+        nonlocal contended
+        claimed = await claim(*args, **kwargs)
+        if not claimed:
+            if contended or not during_tool:
+                await held.release()
+            contended = True
+        return claimed
+
+    async def tool(*args, **kwargs):
+        nonlocal held
+        held = await scheduler.reserve("m")
+        return "result", None
+
+    async def generate(*, contents, **kwargs):
+        if during_tool and len(contents) == 1:
+            return _history_tool_request()
+        return SimpleNamespace(text="answered", function_calls=None)
+
+    async def sleep(seconds):
+        clock.advance(seconds)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(store, "claim", release_on_contention)
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", tool)
+    monkeypatch.setattr(gemini_module, "_retry_sleep", sleep)
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, clock=clock)
+    assert answer == "answered"
+
+
+@pytest.mark.asyncio
+async def test_queued_retry_cannot_bypass_another_chats_retry_after(monkeypatch, stub_gemini):
+    from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
+
+    clock = FakeMonotonic()
+    scheduler = GeminiScheduler({"k": "secret"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock)
+
+    async def unavailable(model):
+        raise RuntimeError("503 UNAVAILABLE")
+
+    async def another_chat_during_backoff(seconds):
+        clock.advance(6)
+        other = await scheduler.reserve("m")
+        assert other is not None
+        await other.failed(GeminiFailure(GeminiFailureKind.TRANSIENT, 503, 60, "busy"))
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", another_chat_during_backoff)
+    attempts = stub_gemini(unavailable)
+    with pytest.raises(RuntimeError, match="503"):
+        await gemini_api("system", "prompt", scheduler=scheduler, clock=clock)
+    assert len(attempts) == 1
+    assert (await scheduler.pair_health("m", "k")).cooldown_until == 66
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("preflight", "reserved", "limit"), [(True, 0, 0.5), (False, 20, 2), (False, 0, 6)])
+async def test_busy_wait_is_bounded_across_all_models(monkeypatch, preflight, reserved, limit):
+    from shin_ai.providers.budget import ProviderBudget, bind_budget
+
+    clock = FakeMonotonic()
+    scheduler = GeminiScheduler(
+        {"k": "secret"}, ["m1", "m2"], InMemoryCoordinationStore(clock=clock), clock=clock
+    )
+    held = [await scheduler.reserve(model) for model in scheduler.models]
+
+    async def sleep(seconds):
+        clock.advance(seconds)
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", sleep)
+    with (
+        bind_budget(ProviderBudget(clock, 20 + reserved, 12)),
+        pytest.raises(RuntimeError, match="No eligible"),
+    ):
+        await gemini_api(
+            "system", "prompt", scheduler=scheduler, preflight=preflight, rotation_budget_seconds=20
+        )
+    assert clock() == pytest.approx(limit)
+    for pair in held:
+        await pair.release()

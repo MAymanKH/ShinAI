@@ -2,7 +2,7 @@ import asyncio
 
 from shin_ai.coordination import InMemoryCoordinationStore, SQLiteCoordinationStore
 from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
-from shin_ai.providers.gemini_scheduler import GeminiScheduler
+from shin_ai.providers.gemini_scheduler import GeminiReservation, GeminiScheduler, ReservationMiss
 
 
 class FakeClock:
@@ -514,12 +514,12 @@ def test_reclaim_prefers_previous_key_and_falls_back_when_busy() -> None:
         assert first is not None and first.key_name == "k1"
         await first.release()
 
-        reclaimed = await scheduler.reclaim("m", preferred_key="k1")
-        assert reclaimed is not None and reclaimed.key_name == "k1"
+        reclaimed = await scheduler.try_reserve("m", preferred_key="k1")
+        assert isinstance(reclaimed, GeminiReservation) and reclaimed.key_name == "k1"
 
         # While k1 is busy, another caller reclaiming k1 falls back to k2.
-        fallback = await scheduler.reclaim("m", preferred_key="k1")
-        assert fallback is not None and fallback.key_name == "k2"
+        fallback = await scheduler.try_reserve("m", preferred_key="k1")
+        assert isinstance(fallback, GeminiReservation) and fallback.key_name == "k2"
 
         await reclaimed.release()
         await fallback.release()
@@ -527,19 +527,37 @@ def test_reclaim_prefers_previous_key_and_falls_back_when_busy() -> None:
     run(scenario())
 
 
-def test_has_busy_pair_distinguishes_busy_from_cooling_pairs() -> None:
+def test_reservation_distinguishes_busy_from_excluded_and_cooling_pairs() -> None:
     async def scenario() -> None:
         clock = FakeClock()
         scheduler = GeminiScheduler({"k1": "s1"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock)
 
-        assert await scheduler.has_busy_pair(["m"]) is False
-
         pair = await scheduler.reserve("m")
         assert pair is not None
-        assert await scheduler.has_busy_pair(["m"]) is True
-        assert await scheduler.has_busy_pair(["m"], excluded_by_model={"m": {"k1"}}) is False
+        assert await scheduler.try_reserve("m") is ReservationMiss.BUSY
+        assert await scheduler.try_reserve("m", excluded_keys={"k1"}) is ReservationMiss.UNAVAILABLE
 
         await pair.failed(failure(GeminiFailureKind.TRANSIENT))
-        assert await scheduler.has_busy_pair(["m"]) is False
+        assert await scheduler.try_reserve("m") is ReservationMiss.UNAVAILABLE
+
+    run(scenario())
+
+
+def test_cooldown_set_during_claim_prevents_use_and_releases_lease(monkeypatch):
+    async def scenario():
+        clock = FakeClock()
+        store = InMemoryCoordinationStore(clock=clock)
+        scheduler = GeminiScheduler({"k": "secret"}, ["m"], store, clock=clock)
+        held = await scheduler.reserve("m")
+        claim = store.claim
+
+        async def finish_before_claim(*args, **kwargs):
+            await held.failed(failure(GeminiFailureKind.TRANSIENT, retry_after=60))
+            return await claim(*args, **kwargs)
+
+        monkeypatch.setattr(store, "claim", finish_before_claim)
+        assert await scheduler.try_reserve("m") is ReservationMiss.UNAVAILABLE
+        clock.advance(60)
+        assert await scheduler.reserve("m") is not None
 
     run(scenario())

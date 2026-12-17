@@ -576,6 +576,10 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   Gemini 3 and 4 default to `thinking_level: low` for faster replies (override
   per provider in `config.yaml`; preflight always uses `low`). A first chat turn
   taking at least six seconds moves that model behind alternatives for a minute.
+- Local tools release the key. The next turn prefers the same key and can
+  continue on another free key for that model. If all eligible keys are busy,
+  the bot waits up to 0.5 seconds during preflight, 2 seconds with a fallback,
+  or 6 seconds otherwise, subject to the remaining budget.
 - A quota error cools the affected pair. The bot honors retry delays and waits
   until midnight Pacific for an explicit daily limit. A new key can resume a
   completed tool turn on the same model. If a separate vision call hits a quota
@@ -585,8 +589,11 @@ generate a reply for that chat. Gemini providers use their own configured keys a
 - A service error or timeout moves that model behind alternatives. After two
   such failures on one model, the bot stops trying it for this request. Invalid
   requests skip the model immediately. Quota errors do not count toward this
-  cutoff. The `provider.pair` log shows how many generation requests the
-  successful Gemini rotation used, including failed attempts and tool turns.
+  cutoff. With one key, the bot can retry a transient error once after a
+  short delay when only one model is available or there is no fallback.
+  An explicit `Retry-After` prevents that early retry. The `provider.pair` log
+  shows how many generation requests the successful Gemini rotation used,
+  including failed attempts and tool turns.
 - Define an `api_keys` mapping of aliases to API keys under each Gemini provider
   in `config.yaml`. Add as many entries as you need; aliases are arbitrary names
   and there is no key count limit. Startup regenerates `data/gemini_keys.json` from these mappings,

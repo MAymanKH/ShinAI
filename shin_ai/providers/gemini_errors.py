@@ -37,6 +37,10 @@ class GeminiFailure:
     key_invalid: bool = False
 
     @property
+    def can_retry_early(self) -> bool:
+        return self.kind == GeminiFailureKind.TRANSIENT and self.retry_after_seconds is None
+
+    @property
     def disables_key(self) -> bool:
         # A project can lack access to just the requested model or endpoint.
         if self.kind != GeminiFailureKind.AUTHENTICATION:
