@@ -33,6 +33,8 @@ class PairHealth:
             return cls()
         try:
             data = json.loads(raw)
+            if not isinstance(data, dict):
+                return cls()
             return cls(
                 status=str(data.get("status", "unknown")),
                 cooldown_until=float(data.get("cooldown_until", 0.0)),
@@ -142,11 +144,15 @@ class GeminiScheduler:
     async def model_order(self) -> list[str]:
         """Try unaffected models first. A service failure never disables other keys."""
         snapshot = await self.health_snapshot()
+        return snapshot["model_order"]
+
+    @staticmethod
+    def _model_order(models: dict[str, Any]) -> list[str]:
         ready, limited, degraded = [], [], []
-        for model, state in snapshot["models"].items():
+        for model, state in models.items():
             if not state["available"]:
                 continue
-            cooling = {pair["status"] for pair in state["pairs"] if not pair["eligible"]}
+            cooling = {pair["status"] for pair in state["pairs"] if pair["cooling"]}
             eligible = [pair for pair in state["pairs"] if pair["eligible"]]
             if cooling & {GeminiFailureKind.TRANSIENT, GeminiFailureKind.TIMEOUT} or any(
                 pair["slow"] for pair in eligible
@@ -271,7 +277,7 @@ class GeminiScheduler:
         if failure.disables_key:
             await self.store.set(
                 self._key_health_key(reservation.key_name),
-                failure.message[:200],
+                health.encode(),
                 ttl_seconds=cooldown,
             )
         await self.release(reservation)
@@ -283,38 +289,54 @@ class GeminiScheduler:
         )
 
     async def health_snapshot(self) -> dict[str, Any]:
-        now = self.clock()
+        """Read leases and cooldowns without claiming keys or advancing cursors."""
         state_keys = []
         for key_name in self.keys:
             state_keys.append(self._key_health_key(key_name))
             for model in self.models:
                 state_keys.append(self._pair_key("health", model, key_name))
+                state_keys.append(self._pair_key("lease", model, key_name))
         state = await self.store.get_many(state_keys)
+        now = self.clock()
+        disabled = {
+            name: PairHealth.decode(state[key])
+            for name in self.keys
+            if (key := self._key_health_key(name)) in state
+        }
 
         models: dict[str, Any] = {}
         for model in self.models:
             pairs = []
-            available = 0
-            for key_name in self.keys:
-                disabled = self._key_health_key(key_name) in state
-                health = PairHealth.decode(state.get(self._pair_key("health", model, key_name)))
-                eligible = not disabled and health.cooldown_until <= now
-                if eligible:
-                    available += 1
+            for name in self.keys:
+                health = PairHealth.decode(state.get(self._pair_key("health", model, name)))
+                key_block = disabled.get(name)
+                cooling = key_block is not None or health.cooldown_until > now
+                busy = not cooling and self._pair_key("lease", model, name) in state
+                # Old key-wide blocks contain only an error string. The store
+                # still enforces their TTL even when the timestamp is unknown.
+                status = health.status
+                if key_block and (
+                    health.cooldown_until <= now or key_block.cooldown_until >= health.cooldown_until
+                ):
+                    status = "authentication"
+                    health = key_block
                 pairs.append(
                     {
-                        "key": key_name,
-                        "status": "authentication" if disabled else health.status,
-                        "eligible": eligible,
-                        "cooldown_until": health.cooldown_until,
+                        "key": name,
+                        "status": status,
+                        "eligible": not cooling and not busy,
+                        "busy": busy,
+                        "cooling": cooling,
+                        "cooldown_until": health.cooldown_until if cooling else 0.0,
                         "last_error": health.last_error,
                         "slow": health.slow_until > now,
                     }
                 )
+            available = sum(pair["eligible"] for pair in pairs)
             models[model] = {
                 "available": available > 0,
                 "eligible_keys": available,
                 "total_keys": len(self.keys),
                 "pairs": pairs,
             }
-        return {"models": models, "total_keys": len(self.keys)}
+        return {"models": models, "total_keys": len(self.keys), "model_order": self._model_order(models)}

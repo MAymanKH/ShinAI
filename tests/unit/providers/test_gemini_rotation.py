@@ -586,3 +586,48 @@ def test_quota_after_tool_resumes_turn_on_new_key(monkeypatch):
     assert generate.await_count == 3
     assert generate.await_args.kwargs["model"] == "model-a"
     assert generate.await_args.kwargs["contents"][-1].parts[0].function_response.name == "send_reaction"
+
+
+def test_gstats_excludes_busy_key_until_released(scoped_gemini, monkeypatch):
+    from shin_ai.providers import gemini_keys
+
+    monkeypatch.setattr(gemini_keys, "get_settings", gemini_module.get_settings)
+
+    async def scenario():
+        scheduler = gemini_module.get_gemini_scheduler(scoped_gemini["shared"])
+        reservation = await scheduler.reserve("shared-model")
+        assert await scheduler.reserve("shared-model") is None
+        report = await gemini_keys.get_gemini_stats_message()
+        shared, dedicated = report.split("**Provider: dedicated**")
+        assert "Eligible keys: 0/1" in shared
+        assert "Busy: 1" in shared
+        assert "Eligible keys: 1/1" in dedicated
+        await reservation.release()
+        assert (await gemini_keys.get_gemini_stats_message()).count("Eligible keys: 1/1") == 2
+
+    asyncio.run(scenario())
+
+
+def test_gstats_distinguishes_unknown_recovered_and_slow_keys():
+    from shin_ai.providers.gemini_errors import classify_gemini_error
+    from shin_ai.providers.gemini_keys import _format_model_health
+
+    async def scenario():
+        store = InMemoryCoordinationStore()
+        clock = FakeMonotonic()
+        scheduler = GeminiScheduler(
+            {"a": "one", "b": "two", "c": "three"}, ["first", "second"], store, clock=clock
+        )
+        first = await scheduler.reserve("first")
+        await first.succeeded(first_turn_seconds=8)
+        second = await scheduler.reserve("first")
+        await second.failed(classify_gemini_error(RuntimeError("429 quota retry after 10s")))
+        clock.advance(11)
+        snapshot = await scheduler.health_snapshot()
+        report = "\n".join(line for model in _format_model_health(snapshot, detailed=True) for line in model)
+        assert report.index("Model: second") < report.index("Model: first")
+        assert "Last OK: 1" in report and "Unknown: 1" in report and "Retryable: 1" in report
+        assert "slow" in report
+        assert "rate_limit until" not in report
+
+    asyncio.run(scenario())

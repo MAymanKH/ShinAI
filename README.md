@@ -580,9 +580,14 @@ generate a reply for that chat. Gemini providers use their own configured keys a
   in `config.yaml`. Add as many entries as you need; aliases are arbitrary names
   and there is no key count limit. Startup regenerates `data/gemini_keys.json` from these mappings,
   and runtime rotation reads that file. Use unique aliases across providers unless
-  they refer to the same key. Inspect current health via `/gstats`, which shows
-  each provider's model and key health in a separate block. `/gstats_details`
-  includes key aliases, cooldowns, and errors in those blocks for admins.
+  they refer to the same key.
+- `/gstats` lists chat models in current rotation order for each provider. It
+  counts eligible, busy, and cooling keys separately. Eligible keys include
+  those whose last request succeeded, keys with no recorded outcome, and keys
+  ready to retry after a cooldown. The command reads shared state without
+  calling Gemini, so it cannot measure remaining quota or guarantee success.
+  Admins can use `/gstats_details` for key aliases, failure categories, and
+  cooldown expiry times in UTC.
 - Configured using the `gemini` provider type in `config.yaml`.
 
 ### OpenAI-Compatible APIs

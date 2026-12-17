@@ -44,3 +44,46 @@ def test_startup_creates_key_file_and_clears_keys_without_gemini_providers(key_f
 
     assert json.loads(key_file.read_text()) == {}
     assert gemini_keys.get_api_keys() == {}
+
+
+@pytest.mark.asyncio
+async def test_gstats_details_delivers_all_80_cooldowns_without_disclosing_secrets(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from pyrogram.parser import Parser
+
+    from shin_ai.coordination import InMemoryCoordinationStore
+    from shin_ai.handlers import stats
+    from shin_ai.providers import gemini
+    from shin_ai.providers.gemini_errors import classify_gemini_error
+    from shin_ai.providers.gemini_scheduler import GeminiScheduler
+
+    provider = ProviderSettings(
+        name="shared",
+        type="gemini",
+        api_keys={f"key_{n}": f"secret-{n}" for n in range(20)},
+        models=tuple(f"model-{n}" for n in range(4)),
+    )
+    base = get_settings()
+    settings = replace(base, ai=replace(base.ai, providers={provider.name: provider}))
+    monkeypatch.setattr(gemini_keys, "get_settings", lambda: settings)
+    scheduler = GeminiScheduler(provider.api_keys, provider.models, InMemoryCoordinationStore())
+    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
+    for model in provider.models:
+        for _ in provider.api_keys:
+            pair = await scheduler.reserve(model)
+            await pair.failed(classify_gemini_error(RuntimeError(f"429 quota on {pair.api_key}")))
+    msg = AsyncMock()
+    await stats._reply_with_stats(msg, detailed=True)
+    pages = [call.args[0] for call in msg.reply_text.await_args_list]
+    assert len(pages) > 1
+    for page in pages:
+        assert len(page.encode("utf-16-le")) <= 8192
+        assert "secret-" not in page
+        assert page.count("```") == 2
+        assert "**Provider: shared**" in page
+        await Parser(None).parse(page)
+    report = "\n".join(pages)
+    assert report.count("Eligible keys: 0/20") == 4
+    assert report.count("rate_limit until") == 80
+    assert report.count(" UTC") == 80

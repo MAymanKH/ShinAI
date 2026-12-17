@@ -2,15 +2,14 @@ from pyrogram import Client, StopPropagation, filters
 from pyrogram.types import Message
 
 from shin_ai.handlers.common import COMMAND_HANDLER_GROUP
-from shin_ai.providers.gemini import get_gemini_stats_message
+from shin_ai.providers.gemini_keys import get_gemini_stats_pages
 from shin_ai.settings import get_settings
 from shin_ai.utils.rate_limit import check_gstats_rate_limit
 
 
 async def _reply_with_stats(msg: Message, *, detailed: bool) -> None:
-    status_msg = await msg.reply_text("Reading shared Gemini health...")
-    stats_msg = await get_gemini_stats_message(detailed=detailed)
-    await status_msg.edit_text(stats_msg)
+    for page in await get_gemini_stats_pages(detailed=detailed):
+        await msg.reply_text(page)
 
 
 def register(client) -> None:

@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from shin_ai.paths import DATA_DIR
@@ -66,46 +66,89 @@ def load_keys() -> dict[str, str]:
 
 
 async def get_gemini_stats_message(detailed: bool = False) -> str:
-    """Render shared passive health without firing quota-consuming probe calls."""
+    """Return the complete report for callers without a message size limit."""
+    return "\n\n".join(await get_gemini_stats_pages(detailed))
+
+
+async def get_gemini_stats_pages(detailed: bool = False) -> list[str]:
+    """Keep each Telegram page readable without probing Gemini or taking a lease."""
     from shin_ai.providers.gemini import get_gemini_scheduler
 
-    blocks = ["**Gemini Key/Model Health (shared runtime state)**"]
-    for provider in get_settings().ai.providers.values():
-        if provider.type != "gemini":
-            continue
+    providers = [provider for provider in get_settings().ai.providers.values() if provider.type == "gemini"]
+    if not providers:
+        return ["No Gemini chat providers configured."]
+
+    pages = ["**Gemini chat rotation**\nEligible keys can be tried now. Remaining Google quota is unknown."]
+    for provider in providers:
         snapshot = await get_gemini_scheduler(provider).health_snapshot()
-        health = "\n\n".join(_format_model_health(snapshot, detailed))
-        blocks.append(f"**Provider: {provider.name}**\n```\n{health}\n```")
-    return "\n\n".join(blocks)
+        header = f"**Provider: {_label(provider.name)}**\n```\n"
+        footer = "\n```"
+        block = ""
+        for model_lines in _format_model_health(snapshot, detailed):
+            # Keep the model summary together. Repeat its name if the list
+            # of key issues continues on another page.
+            for index, line in enumerate(model_lines):
+                separator = "\n" if index else "\n\n"
+                candidate = block + separator + line if block else header + line
+                if len((pages[-1] + "\n\n" + candidate + footer).encode("utf-16-le")) > 8_000:
+                    if block:
+                        pages[-1] = (pages[-1] + "\n\n" + block + footer).strip()
+                    pages.append("")
+                    title = model_lines[0].splitlines()[0] + "\n" if index else ""
+                    block = header + title + line
+                else:
+                    block = candidate
+        if block:
+            pages[-1] = (pages[-1] + "\n\n" + block + footer).strip()
+    return pages
 
 
-def _format_model_health(snapshot: dict, detailed: bool) -> list[str]:
+def _label(value: str) -> str:
+    return " ".join(value.split()).replace("`", "'")[:160]
+
+
+def _format_model_health(snapshot: dict, detailed: bool) -> list[list[str]]:
     lines = []
-    for model, model_data in snapshot["models"].items():
-        total = model_data["total_keys"]
-        eligible = model_data["eligible_keys"]
-        lines.append(
-            f"Model: {model}\n"
-            f"Health: {'Available' if model_data['available'] else 'Unavailable'}\n"
-            f"✅ Eligible keys: {eligible}/{total}"
+    models = snapshot["models"]
+    order = snapshot["model_order"]
+    unavailable = [name for name, data in models.items() if not data["available"]]
+    for rank, model in enumerate(order + unavailable, 1):
+        data = models[model]
+        pairs = data["pairs"]
+        eligible = [pair for pair in pairs if pair["eligible"]]
+        healthy = sum(pair["status"] == "healthy" for pair in eligible)
+        unknown = sum(pair["status"] == "unknown" for pair in eligible)
+        busy = sum(pair["busy"] for pair in pairs)
+        cooling = sum(pair["cooling"] for pair in pairs)
+        priority = f"#{rank}" if eligible else "unavailable"
+        if any(pair["slow"] for pair in eligible):
+            priority += " · slow"
+        summary = (
+            f"Model: {_label(model)} ({priority})\n"
+            f"Eligible keys: {len(eligible)}/{data['total_keys']} | Busy: {busy} | Cooling: {cooling}\n"
+            f"  Last OK: {healthy} | Unknown: {unknown} | Retryable: {len(eligible) - healthy - unknown}"
         )
+        model_lines = [summary]
         if detailed:
-            issues = []
-            for pair in model_data["pairs"]:
-                if pair["eligible"]:
+            for pair in pairs:
+                if pair["busy"]:
+                    reason = "busy"
+                elif pair["cooling"]:
+                    expiry = pair["cooldown_until"]
+                    when = (
+                        datetime.fromtimestamp(expiry, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+                        if expiry
+                        else None
+                    )
+                    reason = pair["status"] + (f" until {when}" if when else " (temporary)")
+                elif pair["slow"]:
+                    reason = "slow, eligible"
+                elif pair["status"] not in {"unknown", "healthy"}:
+                    reason = f"retryable after {pair['status']}"
+                else:
                     continue
-                cooldown = pair["cooldown_until"]
-                until = (
-                    datetime.fromtimestamp(cooldown).strftime("%Y-%m-%d %H:%M:%S")
-                    if cooldown
-                    else "manual recovery"
-                )
-                issue = f"• {pair['key']}: {pair['status']} until {until}"
-                if pair["last_error"]:
-                    issue += f" — {pair['last_error'][:80]}"
-                issues.append(issue)
-            if issues:
-                lines.append("Issues:\n" + "\n".join(issues))
+                model_lines.append(f"• {_label(pair['key'])}: {reason}")
+        lines.append(model_lines)
     return lines
 
 

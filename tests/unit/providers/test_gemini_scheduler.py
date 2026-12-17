@@ -42,10 +42,14 @@ def test_failed_key_does_not_cool_healthy_keys_or_model() -> None:
         second = await scheduler.reserve("model", excluded_keys={first.key_name})
         assert second is not None
         assert second.key_name != first.key_name
+        busy = (await scheduler.health_snapshot())["models"]["model"]
+        assert busy["eligible_keys"] == 0
+        assert sum(pair["cooling"] for pair in busy["pairs"]) == 1
+        assert sum(pair["busy"] for pair in busy["pairs"]) == 1
+        await second.release()
         snapshot = await scheduler.health_snapshot()
         assert snapshot["models"]["model"]["available"] is True
         assert snapshot["models"]["model"]["eligible_keys"] == 1
-        await second.release()
 
     run(scenario())
 
@@ -326,5 +330,46 @@ def test_model_permission_denied_does_not_disable_the_key_for_chat():
         await pair.failed(classify_gemini_error(ClientError(403, {"message": "PERMISSION_DENIED"})))
         assert await scheduler.reserve("decision") is None
         assert await scheduler.reserve("chat") is not None
+
+    run(scenario())
+
+
+def test_cross_model_auth_report_uses_key_expiry_and_recovers():
+    async def scenario():
+        clock = FakeClock()
+        scheduler = GeminiScheduler(
+            {"a": "one"}, ["first", "second"], InMemoryCoordinationStore(clock=clock), clock=clock
+        )
+        first = await scheduler.reserve("first")
+        await first.failed(failure(GeminiFailureKind.AUTHENTICATION, retry_after=120))
+        snapshot = await scheduler.health_snapshot()
+        pair = snapshot["models"]["second"]["pairs"][0]
+        assert pair["status"] == "authentication"
+        assert pair["cooldown_until"] == clock.now + 120
+        clock.advance(120)
+        assert await scheduler.model_order() == ["first", "second"]
+
+    run(scenario())
+
+
+def test_snapshot_tracks_shared_lease_expiry_without_changing_rotation(tmp_path):
+    async def scenario():
+        clock = FakeClock()
+        path = tmp_path / "health.sqlite3"
+        first = SQLiteCoordinationStore(path, "shared", clock=clock)
+        second = SQLiteCoordinationStore(path, "shared", clock=clock)
+        try:
+            worker = GeminiScheduler({"alias": "one"}, ["m"], first, clock=clock, reservation_seconds=5)
+            reader = GeminiScheduler({"a": "one", "b": "two"}, ["m"], second, clock=clock)
+            assert await worker.reserve("m") is not None
+            snapshot = await reader.health_snapshot()
+            assert snapshot["models"]["m"]["eligible_keys"] == 1
+            assert snapshot["models"]["m"]["pairs"][0]["busy"]
+            clock.advance(5)
+            assert (await reader.health_snapshot())["models"]["m"]["eligible_keys"] == 2
+            assert (await reader.reserve("m")).key_name == "a"
+        finally:
+            await first.close()
+            await second.close()
 
     run(scenario())
