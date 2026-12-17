@@ -459,3 +459,87 @@ def test_in_flight_success_cannot_clear_a_newer_invalid_key_block():
         assert await scheduler.reserve("c") is not None
 
     run(scenario())
+
+
+def test_transient_cooldown_scales_with_pool_redundancy() -> None:
+    async def scenario() -> None:
+        clock = FakeClock()
+
+        # 1 key x 1 model: 5s -> 15s -> 30s
+        solo = GeminiScheduler({"k1": "s1"}, ["m1"], InMemoryCoordinationStore(clock=clock), clock=clock)
+        for expected in (5.0, 15.0, 30.0):
+            pair = await solo.reserve("m1")
+            assert pair is not None
+            await pair.failed(failure(GeminiFailureKind.TRANSIENT))
+            health = await solo.pair_health("m1", "k1")
+            assert health.cooldown_until == clock.now + expected
+            clock.advance(expected + 1.0)
+
+        # 1 key x 4 models: 15s -> 30s -> 60s
+        single_key_multi = GeminiScheduler(
+            {"k1": "s1"}, ["m1", "m2", "m3", "m4"], InMemoryCoordinationStore(clock=clock), clock=clock
+        )
+        for expected in (15.0, 30.0, 60.0):
+            pair = await single_key_multi.reserve("m1")
+            assert pair is not None
+            await pair.failed(failure(GeminiFailureKind.TRANSIENT))
+            health = await single_key_multi.pair_health("m1", "k1")
+            assert health.cooldown_until == clock.now + expected
+            clock.advance(expected + 1.0)
+
+        # 3+ keys: 30s -> 60s -> 120s
+        wide = GeminiScheduler(
+            {"k1": "s1", "k2": "s2", "k3": "s3"},
+            ["m1"],
+            InMemoryCoordinationStore(clock=clock),
+            clock=clock,
+        )
+        for expected in (30.0, 60.0, 120.0):
+            pair = await wide.reserve("m1", excluded_keys={"k2", "k3"})
+            assert pair is not None
+            await pair.failed(failure(GeminiFailureKind.TIMEOUT))
+            health = await wide.pair_health("m1", "k1")
+            assert health.cooldown_until == clock.now + expected
+            clock.advance(expected + 1.0)
+
+    run(scenario())
+
+
+def test_reclaim_prefers_previous_key_and_falls_back_when_busy() -> None:
+    async def scenario() -> None:
+        store = InMemoryCoordinationStore()
+        scheduler = GeminiScheduler({"k1": "s1", "k2": "s2"}, ["m"], store)
+
+        first = await scheduler.reserve("m")
+        assert first is not None and first.key_name == "k1"
+        await first.release()
+
+        reclaimed = await scheduler.reclaim("m", preferred_key="k1")
+        assert reclaimed is not None and reclaimed.key_name == "k1"
+
+        # While k1 is busy, another caller reclaiming k1 falls back to k2.
+        fallback = await scheduler.reclaim("m", preferred_key="k1")
+        assert fallback is not None and fallback.key_name == "k2"
+
+        await reclaimed.release()
+        await fallback.release()
+
+    run(scenario())
+
+
+def test_has_busy_pair_distinguishes_busy_from_cooling_pairs() -> None:
+    async def scenario() -> None:
+        clock = FakeClock()
+        scheduler = GeminiScheduler({"k1": "s1"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock)
+
+        assert await scheduler.has_busy_pair(["m"]) is False
+
+        pair = await scheduler.reserve("m")
+        assert pair is not None
+        assert await scheduler.has_busy_pair(["m"]) is True
+        assert await scheduler.has_busy_pair(["m"], excluded_by_model={"m": {"k1"}}) is False
+
+        await pair.failed(failure(GeminiFailureKind.TRANSIENT))
+        assert await scheduler.has_busy_pair(["m"]) is False
+
+    run(scenario())

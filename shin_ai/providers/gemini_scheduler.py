@@ -226,6 +226,7 @@ class GeminiScheduler:
         model: str,
         *,
         excluded_keys: set[str] | None = None,
+        allow_transient_cooldown: bool = False,
     ) -> GeminiReservation | None:
         if model not in self.models or not self.keys:
             return None
@@ -249,28 +250,104 @@ class GeminiScheduler:
             if key_name in excluded or self._key_health_key(key_name) in state:
                 continue
             health = PairHealth.decode(state.get(self._pair_key("health", model, key_name)))
-            if health.cooldown_until > now:
+            if health.cooldown_until > now and not (
+                allow_transient_cooldown and health.status == GeminiFailureKind.TRANSIENT.value
+            ):
                 continue
 
             eligible.append((health.consecutive_failures, key_name))
 
         # Keep round-robin order within a tier, using recovered pairs as reserves.
         for _, key_name in sorted(eligible, key=lambda item: item[0]):
-            token = f"{self.owner_id}:{uuid.uuid4().hex}"
-            claimed = await self.store.claim(
-                self._pair_key("lease", model, key_name),
-                token,
-                ttl_seconds=self.reservation_seconds,
-            )
-            if claimed:
-                return GeminiReservation(
-                    scheduler=self,
-                    key_name=key_name,
-                    api_key=self.keys[key_name],
-                    model=model,
-                    token=token,
-                )
+            reservation = await self._claim_pair(model, key_name)
+            if reservation is not None:
+                return reservation
         return None
+
+    async def _claim_pair(self, model: str, key_name: str) -> GeminiReservation | None:
+        token = f"{self.owner_id}:{uuid.uuid4().hex}"
+        claimed = await self.store.claim(
+            self._pair_key("lease", model, key_name),
+            token,
+            ttl_seconds=self.reservation_seconds,
+        )
+        if not claimed:
+            return None
+        return GeminiReservation(
+            scheduler=self,
+            key_name=key_name,
+            api_key=self.keys[key_name],
+            model=model,
+            token=token,
+        )
+
+    async def reclaim(
+        self,
+        model: str,
+        *,
+        preferred_key: str | None = None,
+        excluded_keys: set[str] | None = None,
+        allow_transient_cooldown: bool = False,
+    ) -> GeminiReservation | None:
+        """Re-acquire the preferred key after a local tool without advancing the cursor."""
+        if model not in self.models or not self.keys:
+            return None
+        excluded = excluded_keys or set()
+        if preferred_key is not None and preferred_key in self.keys and preferred_key not in excluded:
+            state = await self.store.get_many(
+                [self._key_health_key(preferred_key), self._pair_key("health", model, preferred_key)]
+            )
+            if self._key_health_key(preferred_key) not in state:
+                health = PairHealth.decode(state.get(self._pair_key("health", model, preferred_key)))
+                if health.cooldown_until <= self.clock() or (
+                    allow_transient_cooldown and health.status == GeminiFailureKind.TRANSIENT.value
+                ):
+                    reservation = await self._claim_pair(model, preferred_key)
+                    if reservation is not None:
+                        return reservation
+        return await self.reserve(
+            model,
+            excluded_keys=excluded,
+            allow_transient_cooldown=allow_transient_cooldown,
+        )
+
+    async def has_busy_pair(
+        self,
+        models: Iterable[str],
+        *,
+        excluded_by_model: dict[str, set[str]] | None = None,
+        allow_transient_models: set[str] | None = None,
+    ) -> bool:
+        """Return True when any untried, non-cooling pair for these models is only busy."""
+        targets = [model for model in models if model in self.models]
+        if not targets or not self.keys:
+            return False
+        allow_transient = allow_transient_models or set()
+        state_keys: list[str] = []
+        for key_name in self.keys:
+            state_keys.append(self._key_health_key(key_name))
+        for model in targets:
+            excluded = excluded_by_model.get(model, set()) if excluded_by_model else set()
+            for key_name in self.keys:
+                if key_name in excluded:
+                    continue
+                state_keys.append(self._pair_key("health", model, key_name))
+                state_keys.append(self._pair_key("lease", model, key_name))
+        state = await self.store.get_many(state_keys)
+        now = self.clock()
+        for model in targets:
+            excluded = excluded_by_model.get(model, set()) if excluded_by_model else set()
+            for key_name in self.keys:
+                if key_name in excluded or self._key_health_key(key_name) in state:
+                    continue
+                health = PairHealth.decode(state.get(self._pair_key("health", model, key_name)))
+                if health.cooldown_until > now and not (
+                    model in allow_transient and health.status == GeminiFailureKind.TRANSIENT.value
+                ):
+                    continue
+                if self._pair_key("lease", model, key_name) in state:
+                    return True
+        return False
 
     def _cooldown_seconds(self, failure: GeminiFailure, failures: int) -> float:
         if failure.daily_quota:
@@ -287,6 +364,10 @@ class GeminiScheduler:
         if failure.kind == GeminiFailureKind.INVALID_REQUEST:
             return 300.0
         if failure.kind in {GeminiFailureKind.TIMEOUT, GeminiFailureKind.TRANSIENT}:
+            if len(self.keys) == 1 and len(self.models) == 1:
+                return (5.0, 15.0, 30.0)[min(failures - 1, 2)]
+            if len(self.keys) <= 2:
+                return min(60.0, 15.0 * 2 ** min(failures - 1, 2))
             return min(120.0, 30.0 * 2 ** min(failures - 1, 2))
         return min(300.0, 15.0 * 2 ** min(failures - 1, 4))
 

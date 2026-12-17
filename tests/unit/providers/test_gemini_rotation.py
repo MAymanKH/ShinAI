@@ -1223,3 +1223,186 @@ async def test_explicit_clock_cannot_bypass_active_parent_budget(monkeypatch):
             clock=clock.__call__,
         )
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_single_key_single_model_retries_once_on_transient_503(monkeypatch):
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", fake_sleep)
+
+    attempts = 0
+
+    async def recover_on_second(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("503 UNAVAILABLE")
+        return SimpleNamespace(text="recovered", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=recover_on_second)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    scheduler = _scheduler(1, ("solo",))
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0)
+    assert answer == "recovered"
+    assert attempts == 2
+    assert len(sleeps) == 1
+    assert (await scheduler.pair_health("solo", "key-1")).status == "healthy"
+
+    # A persistent 503 still stops after 2 attempts instead of looping.
+    attempts = 0
+    sleeps.clear()
+
+    async def always_503(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("503 UNAVAILABLE")
+
+    bad_client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=always_503)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: bad_client)
+    with pytest.raises(RuntimeError, match="503"):
+        await gemini_api("system", "prompt", scheduler=_scheduler(1, ("solo",)), rotation_budget_seconds=10.0)
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_single_key_four_models_hands_off_to_fallback_and_retries_when_standalone(monkeypatch):
+    from shin_ai.providers.budget import ProviderBudget, bind_budget
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", fake_sleep)
+
+    models = ("m1", "m2", "m3", "m4")
+    seen_with_fallback: list[str] = []
+
+    async def all_503(*, model, **_kwargs):
+        seen_with_fallback.append(model)
+        raise RuntimeError("503 UNAVAILABLE")
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=all_503)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    # With a fallback provider reserved, stop after trying all 4 models once.
+    clock = FakeMonotonic()
+    parent = ProviderBudget(clock, 45.0, 12.0, quota_retry_remaining=0.0)
+    with bind_budget(parent), pytest.raises(RuntimeError, match="503"):
+        await gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(1, models),
+            rotation_budget_seconds=22.5,
+            clock=clock,
+        )
+    assert seen_with_fallback == list(models)
+    assert sleeps == []
+
+    # Standalone (no fallback reserve): retry after backoff when all 4 models hit a 503 blip.
+    standalone_seen: list[str] = []
+
+    async def recover_on_second_pass(*, model, **_kwargs):
+        standalone_seen.append(model)
+        if len(standalone_seen) <= len(models):
+            raise RuntimeError("503 UNAVAILABLE")
+        return SimpleNamespace(text="recovered on pass 2", function_calls=None)
+
+    client2 = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=recover_on_second_pass))
+    )
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client2)
+    answer, _ = await gemini_api(
+        "system",
+        "prompt",
+        scheduler=_scheduler(1, models),
+        rotation_budget_seconds=20.0,
+        clock=FakeMonotonic(),
+    )
+    assert answer == "recovered on pass 2"
+    assert standalone_seen == ["m1", "m2", "m3", "m4", "m1"]
+    assert len(sleeps) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims(monkeypatch):
+    from google.genai import types
+
+    scheduler = _scheduler(1, ("solo",))
+    tool_entered = asyncio.Event()
+    allow_tool_finish = asyncio.Event()
+
+    async def generate_content(*, contents, **_kwargs):
+        first = contents[0]
+        if first == "chat-a" and len(contents) == 1:
+            part = types.Part.from_function_call(name="search_chat_history", args={"query": "hi"})
+            return types.GenerateContentResponse(
+                candidates=[types.Candidate(content=types.Content(role="model", parts=[part]))]
+            )
+        if first == "chat-a":
+            return SimpleNamespace(text="chat-a done", function_calls=None)
+        return SimpleNamespace(text="chat-b done", function_calls=None)
+
+    async def slow_tool(_fn_call, _tool_context, *, analyze_image=None):
+        tool_entered.set()
+        await allow_tool_finish.wait()
+        return "tool result", None
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", slow_tool)
+
+    task_a = asyncio.create_task(gemini_api("system", "chat-a", scheduler=scheduler))
+    await tool_entered.wait()
+
+    # While Chat A runs a local tool, Chat B uses the exact same single key immediately.
+    answer_b, _ = await gemini_api("system", "chat-b", scheduler=scheduler)
+    assert answer_b == "chat-b done"
+
+    allow_tool_finish.set()
+    answer_a, _ = await task_a
+    assert answer_a == "chat-a done"
+
+
+@pytest.mark.asyncio
+async def test_busy_single_key_waits_for_in_flight_request_and_skips_wait_when_cooling(monkeypatch):
+    from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
+
+    scheduler = _scheduler(1, ("solo",))
+    held = await scheduler.reserve("solo")
+    assert held is not None
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.03)
+        await held.release()
+
+    async def generate_content(**_kwargs):
+        return SimpleNamespace(text="served after wait", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    releaser = asyncio.create_task(release_soon())
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0)
+    await releaser
+    assert answer == "served after wait"
+
+    # When the only key is cooling (not busy), fail immediately without sleeping.
+    sleeps: list[float] = []
+
+    async def record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(gemini_module, "_retry_sleep", record_sleep)
+    pair = await scheduler.reserve("solo")
+    assert pair is not None
+    await pair.failed(GeminiFailure(GeminiFailureKind.RATE_LIMIT, 429, 60.0, "429 quota"))
+
+    with pytest.raises(RuntimeError, match="No eligible Gemini key/model pair"):
+        await gemini_api("system", "prompt", scheduler=scheduler, rotation_budget_seconds=10.0)
+    assert sleeps == []
