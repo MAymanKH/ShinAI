@@ -205,11 +205,9 @@ def test_gemini_decision_respects_chat_scoped_provider(monkeypatch) -> None:
     asyncio.run(scenario())
 
 
-def test_preflight_leaves_room_for_a_second_key(monkeypatch):
-    base = get_settings()
+def test_preflight_leaves_room_for_a_second_key(override_settings, monkeypatch):
     preflight = PreflightSettings(backend="gemini_decision", api_keys={"a": "one", "b": "two"})
-    settings = replace(base, ai=replace(base.ai, preflight=preflight))
-    monkeypatch.setattr(gemini_decision, "get_settings", lambda: settings)
+    override_settings(gemini_decision, "ai", preflight=preflight)
     attempts = []
 
     async def post(key, _payload, *, timeout_seconds):
