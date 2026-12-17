@@ -146,6 +146,8 @@ class _ToolTurn:
     actions: list[dict] = field(default_factory=list)
     vision_contents: list | None = None
     vision_started: float | None = None
+    vision_tool_name: str | None = None
+    vision_error: BaseException | None = None
 
 
 @dataclass(slots=True)
@@ -155,6 +157,26 @@ class _Conversation:
     turn: int = 0
     first_turn_seconds: float = 0.0
     pending_vision: _ToolTurn | None = None
+
+
+def _flush_pending_vision(
+    conversations: dict[str, _Conversation],
+    *,
+    fallback_error: BaseException | None = None,
+) -> None:
+    """Emit tool.failed for any deferred vision request that will not be retried."""
+    for conversation in conversations.values():
+        pending = conversation.pending_vision
+        if pending is None:
+            continue
+        conversation.pending_vision = None
+        pending.vision_contents = None
+        log_tool_failed(
+            "Gemini",
+            pending.vision_tool_name or "ask_gemini_about_image",
+            started=pending.vision_started or time.monotonic(),
+            exc_info=pending.vision_error or fallback_error or True,
+        )
 
 
 async def gemini_api(
@@ -297,6 +319,7 @@ async def gemini_api(
                     "event_fields": {"model": model, "requests": budget.requests, "stage": stage},
                 },
             )
+            _flush_pending_vision(conversations, fallback_error=last_exception)
             return response_text, pending_actions
         except asyncio.CancelledError:
             await reservation.release()
@@ -306,6 +329,7 @@ async def gemini_api(
             failure = classify_gemini_error(error)
             if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
                 shared.credit_quota_rejection(budget.failed_request_seconds)
+            requeued = False
             if failure.kind == GeminiFailureKind.INVALID_REQUEST:
                 # An unsupported parameter or model won't improve on key #20.
                 await reservation.release()
@@ -314,6 +338,7 @@ async def gemini_api(
                 if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
                     service_failures[model] += 1
                 if len(tried[model]) < len(scheduler.keys) and service_failures[model] < 2:
+                    requeued = True
                     if (
                         failure.kind == GeminiFailureKind.RATE_LIMIT
                         and conversation
@@ -326,6 +351,8 @@ async def gemini_api(
                         models.appendleft(model)
                     else:
                         models.append(model)
+            if not requeued and conversation is not None:
+                _flush_pending_vision({model: conversation}, fallback_error=error)
             logger.info(
                 "Gemini failure — model=%s key=%s reason=%s status=%s requests=%d",
                 model,
@@ -335,6 +362,8 @@ async def gemini_api(
                 budget.requests,
                 extra={"event_name": "provider.retry"},
             )
+
+    _flush_pending_vision(conversations, fallback_error=last_exception)
 
     if budget.remaining() <= 0:
         logger.warning(
@@ -533,6 +562,8 @@ async def _run_gemini_generation_loop(
                 except DeferredImageAnalysis as deferred:
                     tools.vision_contents = _build_gemini_contents(deferred.question, deferred.images)
                     tools.vision_started = deferred.started
+                    tools.vision_tool_name = fn_call.name
+                    tools.vision_error = None
             if tools.vision_contents is not None:
                 conversation.pending_vision = tools
                 started = budget.clock()
@@ -551,8 +582,10 @@ async def _run_gemini_generation_loop(
                     )
                 except Exception as error:
                     if classify_gemini_error(error).kind != GeminiFailureKind.INVALID_REQUEST:
+                        tools.vision_error = error
                         raise
                     tools.vision_contents = None
+                    tools.vision_error = None
                     conversation.pending_vision = None
                     tool_result_str = log_tool_failed(
                         "Gemini", fn_call.name, started=tools.vision_started or time.monotonic()
@@ -562,6 +595,7 @@ async def _run_gemini_generation_loop(
                     _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
                     tool_result_str = format_image_analysis(_extract_gemini_text(result))
                     tools.vision_contents = None
+                    tools.vision_error = None
                     conversation.pending_vision = None
                     log_tool_completed(
                         "Gemini",

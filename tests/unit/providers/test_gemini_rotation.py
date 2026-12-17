@@ -925,6 +925,126 @@ async def test_vision_invalid_request_returns_tool_error_without_dropping_model(
 
 
 @pytest.mark.asyncio
+async def test_vision_exhausted_retries_emits_tool_failed(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+    scheduler = _scheduler(2, ("older",))
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    load = AsyncMock(
+        return_value=[dict(bytes=b"img", mime_type="image/png", sender="u", position="1", media_type="photo")]
+    )
+    monkeypatch.setattr(chat_tools, "load_chat_images", load)
+
+    async def generate_content(*, config, **_kwargs):
+        if config.tools is None:
+            raise TimeoutError("vision failed")
+        fn = types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"})
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[fn]))]
+        )
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+
+    with caplog.at_level("INFO"), pytest.raises(TimeoutError, match="vision failed"):
+        await gemini_api("system", "question", scheduler=scheduler, tool_context=(platform, msg))
+
+    image_records = [
+        r for r in caplog.records if getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+    ]
+    assert [getattr(r, "event_name", None) for r in image_records] == ["tool.requested", "tool.failed"]
+    assert image_records[1].exc_info is not None
+    assert isinstance(image_records[1].exc_info[1], TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_vision_abandoned_when_budget_expires_or_fallback_model_wins_emits_tool_failed(
+    monkeypatch, caplog
+):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    load = AsyncMock(
+        return_value=[dict(bytes=b"img", mime_type="image/png", sender="u", position="1", media_type="photo")]
+    )
+    monkeypatch.setattr(chat_tools, "load_chat_images", load)
+
+    # Case 1: Re-enqueued vision model cannot retry because the generation budget expires.
+    clock = FakeMonotonic()
+
+    async def timeout_on_vision(*, config, **_kwargs):
+        if config.tools is None:
+            clock.advance(5.0)
+            raise TimeoutError("vision timeout")
+        fn = types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"})
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[fn]))]
+        )
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=timeout_on_vision)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    with caplog.at_level("INFO"), pytest.raises(TimeoutError, match="vision timeout"):
+        await gemini_api(
+            "system",
+            "question",
+            scheduler=_scheduler(2, ("older",)),
+            tool_context=(platform, msg),
+            rotation_budget_seconds=5.0,
+            clock=clock,
+        )
+    events = [
+        getattr(r, "event_name", None)
+        for r in caplog.records
+        if getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+    ]
+    assert events == ["tool.requested", "tool.failed"]
+
+    # Case 2: Model A fails vision and is re-enqueued behind Model B, which succeeds.
+    caplog.clear()
+
+    async def fallback_model_answers(*, model, config, **_kwargs):
+        if model == "older-b":
+            return SimpleNamespace(text="answered by b", function_calls=None)
+        if config.tools is None:
+            raise TimeoutError("vision timeout on a")
+        fn = types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"})
+        return types.GenerateContentResponse(
+            candidates=[types.Candidate(content=types.Content(role="model", parts=[fn]))]
+        )
+
+    client_b = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fallback_model_answers))
+    )
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client_b)
+    with caplog.at_level("INFO"):
+        answer, _ = await gemini_api(
+            "system",
+            "question",
+            scheduler=_scheduler(2, ("older-a", "older-b")),
+            tool_context=(platform, msg),
+        )
+    assert answer == "answered by b"
+    events = [
+        getattr(r, "event_name", None)
+        for r in caplog.records
+        if getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+    ]
+    assert events == ["tool.requested", "tool.failed"]
+
+
+@pytest.mark.asyncio
 async def test_slow_quota_rejections_can_reach_the_last_pair(monkeypatch):
     clock = FakeMonotonic()
     attempted = set()

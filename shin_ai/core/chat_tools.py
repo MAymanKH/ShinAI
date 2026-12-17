@@ -361,14 +361,21 @@ async def _dispatch_tool_inner(
     return f"Unknown tool: {tool_name}", None, "unknown_tool"
 
 
-def log_tool_failed(provider_name: str, tool_name: str, *, started: float) -> str:
+def log_tool_failed(
+    provider_name: str,
+    tool_name: str,
+    *,
+    started: float,
+    exc_info: BaseException | bool = True,
+) -> str:
     """Log an unhandled tool error and return the standard unavailable message."""
     duration_ms = round((time.monotonic() - started) * 1_000)
-    logger.exception(
+    logger.error(
         "Tool failed (provider=%s tool=%s duration_ms=%d)",
         provider_name,
         tool_name,
         duration_ms,
+        exc_info=exc_info,
         extra={
             "event_name": "tool.failed",
             "event_fields": {
