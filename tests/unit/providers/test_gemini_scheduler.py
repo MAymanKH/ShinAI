@@ -437,3 +437,25 @@ def test_record_failure_redacts_api_keys_before_persisting() -> None:
         assert "[REDACTED]" in health.last_error
 
     run(scenario())
+
+
+def test_in_flight_success_cannot_clear_a_newer_invalid_key_block():
+    from shin_ai.providers.gemini_errors import classify_gemini_error
+
+    async def scenario():
+        clock = FakeClock()
+        scheduler = GeminiScheduler(
+            {"key": "secret"}, ["a", "b", "c"], InMemoryCoordinationStore(clock=clock), clock=clock
+        )
+        older = await scheduler.reserve("a")
+        newer = await scheduler.reserve("b")
+        error = RuntimeError("API key expired")
+        error.status_code = 403
+        await newer.failed(classify_gemini_error(error))
+        await older.succeeded()
+        clock.advance(3599)
+        assert await scheduler.reserve("c") is None
+        clock.advance(1)
+        assert await scheduler.reserve("c") is not None
+
+    run(scenario())

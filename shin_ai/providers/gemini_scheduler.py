@@ -307,7 +307,7 @@ class GeminiScheduler:
             health.encode(),
             ttl_seconds=604_800.0,
         )
-        await self.store.delete(self._key_health_key(reservation.key_name))
+        # An in-flight success can predate a key-wide block. Only its TTL clears it.
         await self.release(reservation)
 
     async def record_failure(
