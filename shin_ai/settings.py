@@ -868,6 +868,8 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         raise ValueError(f"ai.rotation must be 'failover' or 'round_robin', got '{rotation}'.")
     preflight = _parse_preflight(ai_raw.get("preflight"), providers)
     quota_raw = ai_raw.get("quota_retry_seconds")
+    if isinstance(quota_raw, bool):
+        raise ValueError("ai.quota_retry_seconds must be a finite non-negative number.")
     quota_retry_seconds = DEFAULT_QUOTA_RETRY_SECONDS if quota_raw is None else float(quota_raw)
     if not math.isfinite(quota_retry_seconds) or quota_retry_seconds < 0:
         raise ValueError("ai.quota_retry_seconds must be a finite non-negative number.")

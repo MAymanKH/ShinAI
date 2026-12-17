@@ -142,7 +142,7 @@ def test_parse_config_validates_gemini_thinking_level() -> None:
         _parse_config(raw)
 
 
-@pytest.mark.parametrize("seconds", [-1, float("inf"), float("nan")])
+@pytest.mark.parametrize("seconds", [-1, float("inf"), float("nan"), True, False])
 def test_quota_allowance_must_be_finite_and_nonnegative(seconds):
     raw = _minimal_config()
     raw["ai"]["quota_retry_seconds"] = seconds

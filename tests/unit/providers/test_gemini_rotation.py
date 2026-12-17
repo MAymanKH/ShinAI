@@ -974,3 +974,29 @@ async def test_quota_allowance_is_shared_across_providers_and_disabled_for_prefl
     assert answer is None
     assert clock() == expected
     assert attempts.count("fallback") == 5
+
+
+@pytest.mark.asyncio
+async def test_standalone_image_request_receives_no_quota_retry_extension(monkeypatch, override_settings):
+    clock = FakeMonotonic()
+    override_settings(gemini_module, "ai", quota_retry_seconds=12.0)
+
+    async def generate_content(*, model, **kwargs):
+        clock.advance(1.0)
+        raise RuntimeError("429 quota")
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    media = [dict(bytes=b"img", mime_type="image/png", sender="u", position="1", media_type="photo")]
+
+    with pytest.raises(RuntimeError, match="429"):
+        await gemini_api(
+            "system",
+            "describe",
+            media_list=media,
+            allow_tools=False,
+            scheduler=_scheduler(20, ("vision",)),
+            rotation_budget_seconds=5.0,
+            clock=clock,
+        )
+    assert clock() == 5.0
