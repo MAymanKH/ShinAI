@@ -756,3 +756,25 @@ def test_gstats_distinguishes_unknown_recovered_and_slow_keys():
         assert "rate_limit until" not in report
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_rotation_revisits_a_busy_model_after_another_attempt(monkeypatch):
+    scheduler = _scheduler(keys=2)
+    busy = [await scheduler.reserve("model-b") for _ in range(2)]
+    attempts = []
+
+    async def generate(*, model, **kwargs):
+        attempts.append(model)
+        if model == "model-b":
+            return SimpleNamespace(text="available now", function_calls=None)
+        if len(attempts) == 2:
+            await busy[0].release()
+        raise RuntimeError("429 quota")
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    answer, _ = await gemini_api("system", "prompt", scheduler=scheduler)
+    assert answer == "available now"
+    assert attempts == ["model-a", "model-a", "model-b"]
+    await busy[1].release()

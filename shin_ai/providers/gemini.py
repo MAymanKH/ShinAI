@@ -203,6 +203,7 @@ async def gemini_api(
         clock=now_clock,
     )
     tried = {model: set() for model in models}
+    deferred: list[str] = []
     service_failures = Counter()
     conversations: dict[str, _Conversation] = {}
     last_exception = None
@@ -214,7 +215,11 @@ async def gemini_api(
         model = models.popleft()
         reservation = await scheduler.reserve(model, excluded_keys=tried[model])
         if reservation is None:
+            deferred.append(model)
             continue
+        # Recheck leases after another attempt, never spin on an all-busy pool.
+        models.extend(deferred)
+        deferred.clear()
         tried[model].add(reservation.key_name)
         conversation = conversations.get(model)
         previous_turn = conversation.turn if conversation else 0
