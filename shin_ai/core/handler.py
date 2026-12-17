@@ -329,16 +329,22 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
 
     context_stats = _safe_recent_context(platform, msg)
     reply_text = await _get_reply_chain_text(platform, msg, context_stats.complete_ids)
+    style_examples, social_context, memory, runtime_context = await asyncio.gather(
+        _get_style_examples(prompt),
+        get_social_context(msg, reply_text),
+        _get_memory_section(prompt, msg),
+        _build_runtime_context(platform, msg),
+    )
     return await _execute_frozen_message(
         platform=platform,
         msg=msg,
         prompt=prompt,
         reply_text=reply_text,
         recent_context_section=context_stats.rendered,
-        style_examples=await _get_style_examples(prompt),
-        social_context_section=await get_social_context(msg, reply_text),
-        memory_section=await _get_memory_section(prompt, msg),
-        runtime_context=await _build_runtime_context(platform, msg),
+        style_examples=style_examples,
+        social_context_section=social_context,
+        memory_section=memory,
+        runtime_context=runtime_context,
         target_instructions=_build_target_instructions(msg),
         context_stats=context_stats,
     )
