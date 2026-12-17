@@ -49,7 +49,7 @@ async def call_ai_provider(
     last_error: BaseException | None = None
     chain_started = clock()
 
-    for provider in chain:
+    for index, provider in enumerate(chain):
         if clock() - chain_started > global_timeout_seconds:
             logger.error(
                 "Global AI timeout exhausted — budget=%.0fs",
@@ -59,19 +59,24 @@ async def call_ai_provider(
             break
 
         retry_prompt = prompt
-        attempts = max(1, max_retries)
+        # Gemini has already handled retries across the eligible pairs.
+        attempts = 1 if provider.type == "gemini" else max(1, max_retries)
         for attempt in range(1, attempts + 1):
-            if clock() - chain_started >= global_timeout_seconds:
+            remaining = global_timeout_seconds - (clock() - chain_started)
+            if remaining <= 0:
                 logger.error(
                     "Global AI timeout exhausted during retry",
                     extra={"event_name": "provider.deadline"},
                 )
                 break
             try:
-                # No wall-clock wrapper here: a provider that rotates keys and
-                # models does that work itself, and cutting the rotation short
-                # left later models untried. Each provider applies the attempt
-                # timeout to a single model call instead.
+                options = {}
+                if provider.type == "gemini":
+                    # Hand unused time to the next provider. Bounded local
+                    # tools still run outside Gemini's generation timer.
+                    options["rotation_budget_seconds"] = remaining / (len(chain) - index)
+                if preflight:
+                    options["preflight"] = True
                 with capture_provider_execution() as attempt_info:
                     answer, pending_actions = await execute(
                         provider,
@@ -79,8 +84,8 @@ async def call_ai_provider(
                         system_prompt,
                         retry_prompt,
                         platform,
-                        attempt_timeout_seconds=attempt_timeout_seconds,
-                        **({"preflight": True} if preflight else {}),
+                        attempt_timeout_seconds=min(attempt_timeout_seconds, remaining),
+                        **options,
                     )
                 if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
                     raise RuntimeError("AI provider returned empty response")
@@ -116,7 +121,7 @@ async def call_ai_provider(
             if attempt >= attempts:
                 break
 
-        if len(chain) > 1:
+        if index + 1 < len(chain):
             logger.warning(
                 "Provider failed; falling back — provider=%s attempts=%s",
                 provider.name,
@@ -146,6 +151,7 @@ async def execute_provider_once(
     platform: PlatformAdapter | None = None,
     *,
     attempt_timeout_seconds: float | None = None,
+    rotation_budget_seconds: float | None = None,
     preflight: bool = False,
 ) -> tuple[str, list[dict]]:
     if not provider.is_available_for(msg.platform, msg.chat.id):
@@ -162,6 +168,7 @@ async def execute_provider_once(
             attempt_timeout_seconds=attempt_timeout_seconds,
             provider=provider,
             msg=msg,
+            rotation_budget_seconds=rotation_budget_seconds,
             **({"allow_tools": False, "preflight": True} if preflight else {}),
         )
     if provider.type == "openai":

@@ -197,7 +197,7 @@ async def _post_decision(
         timeout=timeout_seconds,
     )
     if response.status_code >= 400:
-        detail = response.text.strip()[:400] or f"HTTP {response.status_code}"
+        detail = response.text.strip() or f"HTTP {response.status_code}"
         raise _DecisionHTTPError(response.status_code, detail, response)
     decoded = response.json()
     if not isinstance(decoded, dict):
@@ -258,9 +258,15 @@ async def evaluate_gemini_decision(
         tried_keys.add(reservation.key_name)
         call_started = time.monotonic()
         try:
+            # Leave time for one more key when the first connection hangs.
+            attempt_timeout = (
+                min(remaining, timeout / 2)
+                if len(tried_keys) < len(scheduler.keys) and not slow_failures
+                else remaining
+            )
             data = await asyncio.wait_for(
-                _post_decision(reservation.api_key, payload, timeout_seconds=remaining),
-                timeout=remaining,
+                _post_decision(reservation.api_key, payload, timeout_seconds=attempt_timeout),
+                timeout=attempt_timeout,
             )
             result = _parse_noul_response(
                 data,

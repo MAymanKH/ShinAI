@@ -7,6 +7,8 @@ Handles API calls to Google's Gemini models with key rotation and statistics.
 import asyncio
 import inspect
 import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
 
 from google import genai
 
@@ -20,7 +22,6 @@ from shin_ai.core.chat_tools import (
 )
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.gemini_errors import (
-    GeminiFailure,
     GeminiFailureKind,
     classify_gemini_error,
 )
@@ -43,7 +44,11 @@ _gemini_schedulers: dict[str, GeminiScheduler] = {}
 def _get_genai_client(api_key: str) -> genai.Client:
     """Return a cached genai.Client for the given API key."""
     if api_key not in _genai_client_cache:
-        _genai_client_cache[api_key] = genai.Client(api_key=api_key)
+        # Let the scheduler see failures immediately, including connection errors.
+        _genai_client_cache[api_key] = genai.Client(
+            api_key=api_key,
+            http_options=genai.types.HttpOptions(retry_options=genai.types.HttpRetryOptions(attempts=1)),
+        )
     return _genai_client_cache[api_key]
 
 
@@ -105,6 +110,24 @@ def _extract_gemini_text(response) -> str:
     return "\n".join(collected_parts).strip()
 
 
+@dataclass(slots=True)
+class _GenerationBudget:
+    deadline: float
+    turn_timeout: float
+    requests: int = 0
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+
+@dataclass(slots=True)
+class _Conversation:
+    contents: list
+    pending_actions: list[dict] = field(default_factory=list)
+    turn: int = 0
+    first_turn_seconds: float = 0.0
+
+
 async def gemini_api(
     system_prompt,
     prompt,
@@ -132,7 +155,7 @@ async def gemini_api(
         provider:      Selected provider, with its own keys, models, and chat assignments.
         msg:           Triggering message for chat eligibility when tool_context is absent.
         attempt_timeout_seconds: Budget for a single key/model generation.
-                       Each pair gets its own full allowance; defaults to
+                       Each turn is also bounded by the remaining budget. Defaults to
                        ai.timeout_seconds.
         rotation_budget_seconds: Ceiling on the *generation* time this call may
                        spend in total. Defaults to ai.global_timeout_seconds.
@@ -150,8 +173,6 @@ async def gemini_api(
         if provider is None or not provider.is_available_for(platform_name, chat_id):
             raise ValueError("No eligible Gemini provider for this chat.")
         scheduler = get_gemini_scheduler(provider)
-    active_scheduler = scheduler
-    models_to_try = list(active_scheduler.models)
     ai_settings = get_settings().ai
     attempt_timeout = (
         ai_settings.timeout_seconds if attempt_timeout_seconds is None else attempt_timeout_seconds
@@ -159,116 +180,109 @@ async def gemini_api(
     rotation_budget = (
         ai_settings.global_timeout_seconds if rotation_budget_seconds is None else rotation_budget_seconds
     )
+    models = deque(await scheduler.model_order())
+    # Give each available model a chance even when a single hung call would
+    # otherwise exhaust a short budget (especially during preflight).
+    budget = _GenerationBudget(
+        time.monotonic() + rotation_budget, min(attempt_timeout, rotation_budget / max(1, len(models)))
+    )
+    tried = {model: set() for model in models}
+    service_failures = Counter()
+    conversations: dict[str, _Conversation] = {}
     last_exception = None
-    # Only time a model spends actually generating counts against the budget.
-    # Walking past a key the API rejects outright costs a fraction of a second,
-    # and charging that to the clock meant a pool-wide 429 burst could burn the
-    # whole allowance on rotation and leave the later models never even tried.
-    generating_seconds = 0.0
-    budget_spent = False
+    stage = "preflight" if preflight else ("image" if media_list else "chat")
+    provider_name = provider.name if provider else "gemini"
 
-    for model in models_to_try:
-        if budget_spent:
-            break
-        tried_keys: set[str] = set()
-        while len(tried_keys) < len(active_scheduler.keys):
-            if generating_seconds >= rotation_budget:
-                logger.error(
-                    "Gemini rotation stopped — generation time %.0fs reached budget=%.0fs",
-                    generating_seconds,
-                    rotation_budget,
-                    extra={"event_name": "provider.deadline"},
-                )
-                budget_spent = True
-                break
-            reservation = await active_scheduler.reserve(model, excluded_keys=tried_keys)
-            if reservation is None:
-                break
-            tried_keys.add(reservation.key_name)
-            try:
-                genai_client = _get_genai_client(reservation.api_key)
-                contents = _build_gemini_contents(prompt, media_list)
-                config = _build_gemini_config(
-                    system_prompt,
-                    model,
-                    tool_context,
-                    allow_tools=allow_tools,
-                    image_analysis=bool(media_list),
-                    preflight=preflight,
-                )
-                attempt_started = time.monotonic()
-                tool_seconds = [0.0]
-                stage = "preflight" if preflight else ("image" if media_list else "chat")
-                try:
-                    response, pending_actions = await _run_gemini_generation_loop(
-                        genai_client,
-                        model,
-                        contents,
-                        config,
-                        tool_context,
-                        allow_tools=allow_tools,
-                        stage=stage,
-                        provider_name=provider.name if provider else "gemini",
-                        turn_timeout=attempt_timeout,
-                        tool_seconds_out=tool_seconds,
-                    )
-                finally:
-                    generating_seconds += max(0.0, (time.monotonic() - attempt_started) - tool_seconds[0])
+    while models and budget.remaining() > 0:
+        model = models.popleft()
+        reservation = await scheduler.reserve(model, excluded_keys=tried[model])
+        if reservation is None:
+            continue
+        tried[model].add(reservation.key_name)
+        conversation = conversations.get(model)
+        previous_turn = conversation.turn if conversation else 0
+        try:
+            # Tool results and signed model turns can be reused on a new key
+            # for this model, but must never be sent to a different model.
+            if conversation is None:
+                conversation = _Conversation(_build_gemini_contents(prompt, media_list))
+                conversations[model] = conversation
+            config = _build_gemini_config(
+                system_prompt,
+                model,
+                tool_context,
+                allow_tools=allow_tools,
+                image_analysis=bool(media_list),
+                preflight=preflight,
+            )
+            response, pending_actions = await _run_gemini_generation_loop(
+                _get_genai_client(reservation.api_key),
+                model,
+                conversation,
+                config,
+                tool_context,
+                allow_tools=allow_tools,
+                stage=stage,
+                provider_name=provider_name,
+                budget=budget,
+            )
+            response_text = _extract_gemini_text(response)
+            if not response_text and not pending_actions:
+                raise RuntimeError("Gemini response contained neither text nor pending actions")
 
-                response_text = _extract_gemini_text(response)
-                if not response_text and not pending_actions:
-                    raise RuntimeError("Gemini response contained neither text nor pending actions")
-
-                await reservation.succeeded()
-                record_provider_execution(provider.name if provider else "gemini", model)
-                logger.debug(
-                    "Gemini pair succeeded — model=%s key=%s",
-                    model,
-                    reservation.key_name,
-                    extra={"event_name": "provider.pair"},
-                )
-                return response_text, pending_actions
-            except asyncio.CancelledError:
-                await reservation.failed(
-                    GeminiFailure(
-                        kind=GeminiFailureKind.TIMEOUT,
-                        status_code=None,
-                        retry_after_seconds=None,
-                        message="request cancelled or outer deadline exceeded",
-                    )
-                )
-                raise
-            except Exception as e:
-                last_exception = e
-                failure = classify_gemini_error(e)
+            await reservation.succeeded(first_turn_seconds=conversation.first_turn_seconds)
+            record_provider_execution(provider_name, model)
+            logger.info(
+                "Gemini answered — model=%s key=%s requests=%d",
+                model,
+                reservation.key_name,
+                budget.requests,
+                extra={
+                    "event_name": "provider.pair",
+                    "event_fields": {"model": model, "requests": budget.requests, "stage": stage},
+                },
+            )
+            return response_text, pending_actions
+        except asyncio.CancelledError:
+            await reservation.release()
+            raise
+        except Exception as error:
+            last_exception = error
+            failure = classify_gemini_error(error)
+            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
+                # An unsupported parameter or model won't improve on key #20.
+                await reservation.release()
+            else:
                 await reservation.failed(failure)
-                log_failure = (
-                    logger.warning
-                    if failure.kind
-                    in {
-                        GeminiFailureKind.AUTHENTICATION,
-                        GeminiFailureKind.INVALID_REQUEST,
-                        GeminiFailureKind.UNKNOWN,
-                    }
-                    else logger.info
-                )
-                log_failure(
-                    "Gemini retry — model=%s key=%s reason=%s status=%s",
-                    model,
-                    reservation.key_name,
-                    failure.kind.value,
-                    failure.status_code,
-                    extra={"event_name": "provider.retry"},
-                )
-                logger.debug(
-                    "Gemini failure detail — model=%s key=%s error=%s",
-                    model,
-                    reservation.key_name,
-                    failure.message,
-                    extra={"event_name": "provider.failure_detail"},
-                )
-                continue
+                if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
+                    service_failures[model] += 1
+                if len(tried[model]) < len(scheduler.keys) and service_failures[model] < 2:
+                    if (
+                        failure.kind == GeminiFailureKind.RATE_LIMIT
+                        and conversation
+                        and conversation.turn > previous_turn
+                    ):
+                        # Retry a completed tool turn once before switching models.
+                        models.appendleft(model)
+                    else:
+                        models.append(model)
+            logger.info(
+                "Gemini failure — model=%s key=%s reason=%s status=%s requests=%d",
+                model,
+                reservation.key_name,
+                failure.kind.value,
+                failure.status_code,
+                budget.requests,
+                extra={"event_name": "provider.retry"},
+            )
 
+    if budget.remaining() <= 0:
+        logger.warning(
+            "Gemini generation budget exhausted — budget=%.2fs requests=%d",
+            rotation_budget,
+            budget.requests,
+            extra={"event_name": "provider.deadline"},
+        )
     if last_exception:
         raise last_exception
     raise RuntimeError("No eligible Gemini key/model pair is currently available")
@@ -306,12 +320,12 @@ def _build_gemini_config(
 ):
     gemini_tools = (
         [_openai_schema_to_gemini_function(schema) for schema in tools_for_context(tool_context)]
-        if allow_tools
+        if allow_tools and not preflight
         else None
     )
     thinking_config = (
-        genai.types.ThinkingConfig(thinking_level="low" if preflight else "high")
-        if "gemini-3" in model and not image_analysis
+        genai.types.ThinkingConfig(thinking_level="low")
+        if "gemini-3" in model or "gemini-4" in model
         else None
     )
     return genai.types.GenerateContentConfig(
@@ -369,34 +383,35 @@ def _param_to_gemini_schema(param: dict):
 async def _run_gemini_generation_loop(
     genai_client,
     model: str,
-    contents: list,
+    conversation: _Conversation,
     config,
     tool_context: ChatToolContext | None = None,
     *,
     allow_tools: bool = True,
     stage: str = "chat",
     provider_name: str = "gemini",
-    turn_timeout: float | None = None,
-    tool_seconds_out: list[float] | None = None,
+    budget: _GenerationBudget,
 ) -> tuple[object, list[dict]]:
     tool_rounds = 3 if allow_tools else 0
-    pending_actions: list[dict] = []
-    nested_model_seconds = 0.0
+    contents = conversation.contents
+    pending_actions = conversation.pending_actions
 
     async def _generate(request_contents: list, request_config):
+        timeout = min(budget.turn_timeout, budget.remaining())
+        if timeout <= 0:
+            raise TimeoutError("Gemini generation budget exhausted")
+        budget.requests += 1
         call = genai_client.aio.models.generate_content(
             model=model,
             contents=request_contents,
             config=request_config,
         )
-        if turn_timeout is None:
-            return await call
-        return await asyncio.wait_for(call, timeout=turn_timeout)
+        return await asyncio.wait_for(call, timeout=timeout)
 
     async def analyze_image(question: str, images: list[dict]) -> str:
-        nonlocal nested_model_seconds
-        # Run on the pair reserved for this turn under the per-turn model timeout.
+        nonlocal tool_started
         started = time.monotonic()
+        budget.deadline += started - tool_started
         try:
             result = await _generate(
                 _build_gemini_contents(question, images),
@@ -408,12 +423,12 @@ async def _run_gemini_generation_loop(
                 ),
             )
         finally:
-            nested_model_seconds += time.monotonic() - started
+            tool_started = time.monotonic()
         duration_ms = round((time.monotonic() - started) * 1_000)
         _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
         return _extract_gemini_text(result)
 
-    for current_turn in range(tool_rounds + 1):
+    for current_turn in range(conversation.turn, tool_rounds + 1):
         can_call_tools = current_turn < tool_rounds
         turn_config = config
         if allow_tools and not can_call_tools:
@@ -427,6 +442,8 @@ async def _run_gemini_generation_loop(
         started = time.monotonic()
         response = await _generate(contents, turn_config)
         duration_ms = round((time.monotonic() - started) * 1_000)
+        if current_turn == 0 and stage == "chat":
+            conversation.first_turn_seconds = duration_ms / 1_000
         _log_gemini_usage(response, provider_name, model, stage, current_turn + 1, duration_ms=duration_ms)
 
         if not can_call_tools or not response.function_calls:
@@ -435,16 +452,12 @@ async def _run_gemini_generation_loop(
         contents.append(response.candidates[0].content)
         for fn_call in response.function_calls:
             tool_started = time.monotonic()
-            nested_before = nested_model_seconds
             try:
                 tool_result_str, pending_action = await _dispatch_gemini_tool(
                     fn_call, tool_context, analyze_image=analyze_image
                 )
             finally:
-                if tool_seconds_out is not None:
-                    tool_elapsed = time.monotonic() - tool_started
-                    nested_elapsed = nested_model_seconds - nested_before
-                    tool_seconds_out[0] += max(0.0, tool_elapsed - nested_elapsed)
+                budget.deadline += time.monotonic() - tool_started
             if pending_action is not None:
                 pending_actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
@@ -453,6 +466,7 @@ async def _run_gemini_generation_loop(
                 response={"result": tool_result_str},
             )
             contents.append(genai.types.Content(role="user", parts=[tool_part]))
+        conversation.turn += 1
 
     return response, pending_actions
 

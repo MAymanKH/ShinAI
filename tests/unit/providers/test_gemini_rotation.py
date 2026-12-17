@@ -133,12 +133,7 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None
 
     asyncio.run(scenario())
 
-    assert [model for model, _ in attempts] == [
-        "model-a",
-        "model-a",
-        "model-a",
-        "model-b",
-    ]
+    assert [model for model, _ in attempts] == ["model-a", "model-b"]
 
 
 def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
@@ -454,3 +449,132 @@ def test_gemini_answers_with_tool_results_after_three_tool_rounds(monkeypatch):
     final = generate.await_args.kwargs
     assert final["config"].tool_config.function_calling_config.mode == types.FunctionCallingConfigMode.NONE
     assert final["contents"][-1].parts[0].function_response.response == {"result": "No matching photo."}
+
+
+@pytest.mark.parametrize("keys", [2, 20])
+def test_unavailable_model_does_not_starve_healthy_fallback(keys, stub_gemini, monkeypatch):
+    clock = FakeMonotonic()
+    monkeypatch.setattr(gemini_module, "time", SimpleNamespace(monotonic=clock))
+
+    async def generate(model):
+        clock.advance(0.4)
+        if model == "model-a":
+            raise RuntimeError("503 UNAVAILABLE")
+        return SimpleNamespace(text="answered", usage_metadata=None), []
+
+    attempts = stub_gemini(generate)
+    result, _ = asyncio.run(
+        gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(keys=keys),
+            attempt_timeout_seconds=1,
+            rotation_budget_seconds=0.8,
+        )
+    )
+    assert result == "answered"
+    assert [model for model, _ in attempts] == ["model-a", "model-b"]
+
+
+def test_last_pair_can_still_answer_after_quota_errors(stub_gemini):
+    models = ("a", "b", "c", "d")
+
+    async def generate(_model):
+        if len(attempts) < 80:
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+        return SimpleNamespace(text="last one"), []
+
+    attempts = stub_gemini(generate)
+    result, _ = asyncio.run(gemini_api("system", "prompt", scheduler=_scheduler(20, models)))
+    assert result == "last one"
+    assert len(set(attempts)) == 80
+    assert [model for model, _ in attempts[:4]] == list(models)
+
+
+def test_invalid_request_moves_to_next_model_without_cooling_pool(stub_gemini):
+    from google.genai.errors import ClientError
+
+    async def generate(model):
+        if model == "model-a":
+            raise ClientError(400, {"message": "unsupported parameter"})
+        return SimpleNamespace(text="ok"), []
+
+    scheduler = _scheduler(20)
+    attempts = stub_gemini(generate)
+    asyncio.run(gemini_api("system", "prompt", scheduler=scheduler))
+    assert len(attempts) == 2
+    assert asyncio.run(scheduler.health_snapshot())["models"]["model-a"]["eligible_keys"] == 20
+
+
+@pytest.mark.parametrize("error", ["503 UNAVAILABLE", "429 quota"])
+def test_outage_does_not_repeat_on_every_key_or_next_message(stub_gemini, error):
+    async def generate(model):
+        if model == "model-a":
+            raise RuntimeError(error)
+        return SimpleNamespace(text="ok"), []
+
+    scheduler = _scheduler(20)
+    attempts = stub_gemini(generate)
+    for _ in range(2):
+        asyncio.run(gemini_api("system", "prompt", scheduler=scheduler))
+    assert [model for model, _ in attempts] == ["model-a", "model-b", "model-b"]
+
+
+def test_pool_wide_503_is_bounded(stub_gemini):
+    async def generate(_model):
+        raise RuntimeError("503 UNAVAILABLE")
+
+    attempts = stub_gemini(generate)
+    with pytest.raises(RuntimeError, match="503"):
+        asyncio.run(gemini_api("system", "prompt", scheduler=_scheduler(20)))
+    assert [model for model, _ in attempts] == ["model-a", "model-b"] * 2
+
+
+def test_rotation_deadline_caps_in_flight_request(monkeypatch):
+    async def generate(**_kwargs):
+        await asyncio.sleep(0.25)
+        return SimpleNamespace(text="late", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    with pytest.raises(TimeoutError):
+        asyncio.run(
+            gemini_api(
+                "system",
+                "prompt",
+                scheduler=_scheduler(),
+                attempt_timeout_seconds=1,
+                rotation_budget_seconds=0.02,
+            )
+        )
+
+
+def test_quota_after_tool_resumes_turn_on_new_key(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    tool = types.Part.from_function_call(name="send_reaction", args={"emoji": "👍"})
+    response = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[tool]))]
+    )
+    generate = AsyncMock(
+        side_effect=[
+            response,
+            RuntimeError("429 quota"),
+            SimpleNamespace(text="[SKIP]", function_calls=None),
+        ]
+    )
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    action = {"type": "reaction", "emoji": "👍"}
+    dispatch = AsyncMock(return_value=("queued", action))
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", dispatch)
+
+    answer, actions = asyncio.run(gemini_api("system", "prompt", scheduler=_scheduler(2)))
+    assert answer == "[SKIP]"
+    assert actions == [action]
+    dispatch.assert_awaited_once()
+    assert generate.await_count == 3
+    assert generate.await_args.kwargs["model"] == "model-a"
+    assert generate.await_args.kwargs["contents"][-1].parts[0].function_response.name == "send_reaction"

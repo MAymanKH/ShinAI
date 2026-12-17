@@ -29,3 +29,15 @@ def test_classifier_uses_retry_after() -> None:
     failure = classify_gemini_error(APIError(429, "quota", retry_after=17.5))
 
     assert failure.retry_after_seconds == 17.5
+
+
+def test_long_error_preserves_structured_retry_delay():
+    error = APIError(429, "quota " + "x" * 600 + " {'retryDelay': '8.5s'}")
+    failure = classify_gemini_error(error)
+    assert failure.retry_after_seconds == 8.5
+    assert len(failure.message) <= 500
+
+
+def test_invalid_key_is_authentication_even_when_returned_as_bad_request():
+    error = APIError(400, "API key not valid. Please pass a valid API key. API_KEY_INVALID")
+    assert classify_gemini_error(error).kind == GeminiFailureKind.AUTHENTICATION

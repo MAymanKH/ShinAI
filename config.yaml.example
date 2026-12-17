@@ -199,18 +199,16 @@ coordination:
 
 # --- AI ---
 ai:
-  # Per-attempt timeout (seconds) for a single AI provider call
-  timeout_seconds: 60
-  # Maximum retry attempts per provider before falling back to the next
+  # Limit each model turn. Gemini also reserves time for the other eligible models.
+  timeout_seconds: 12
+  # Attempts per OpenAI-compatible provider. Gemini rotates its own keys once.
   max_retries: 3
-  # Hard total time budget (seconds) across ALL providers and retries for one request
-  # After this limit the bot gives up on the request entirely
-  global_timeout_seconds: 180.0
+  # Shared provider budget in seconds. Gemini excludes time in local tools.
+  global_timeout_seconds: 45.0
   # Budget for the speculative pre-flight check — decides whether a message
   # following the bot's own is actually aimed at it.
-  # Capped separately (single attempt, no failover) so it cannot double the
-  # provider spend of a busy group. On failure the bot stays silent.
-  preflight_timeout_seconds: 15.0
+  # Capped separately. On failure the bot stays silent.
+  preflight_timeout_seconds: 6.0
   # Speculative pre-flight configuration:
   #   enabled: false skips preflight and lets the main model decide via [SKIP].
   #   backend: 'provider' uses the normal AI provider chain (YES/NO text).

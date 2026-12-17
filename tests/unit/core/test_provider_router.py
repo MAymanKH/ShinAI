@@ -12,9 +12,9 @@ def _provider(name: str, provider_type: str = "openai"):
     return SimpleNamespace(name=name, type=provider_type)
 
 
-def test_router_retries_then_falls_back() -> None:
+def test_router_retries_openai_then_falls_back() -> None:
     async def scenario() -> None:
-        primary = _provider("primary", "gemini")
+        primary = _provider("primary", "openai")
         fallback = _provider("fallback", "gemini")
         calls: list[tuple[str, str]] = []
 
@@ -123,3 +123,31 @@ def test_router_records_and_logs_winning_provider_and_model(caplog) -> None:
         assert "provider=gemini model=gemini-3.8-flash" in succeeded[0].getMessage()
 
     run(scenario())
+
+
+def test_gemini_gets_one_rotation_and_leaves_time_for_fallback():
+    now = 0.0
+    calls = []
+
+    async def execute(provider, *_args, **kwargs):
+        nonlocal now
+        calls.append((provider.name, kwargs["rotation_budget_seconds"]))
+        if provider.name == "primary":
+            now += 3.0
+            raise RuntimeError("503 unavailable")
+        return "ok", []
+
+    answer, _ = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("primary", "gemini"), _provider("fallback", "gemini")],
+            executor=execute,
+            max_retries=3,
+            global_timeout_seconds=10,
+            clock=lambda: now,
+        )
+    )
+    assert answer == "ok"
+    assert calls == [("primary", 5), ("fallback", 7)]

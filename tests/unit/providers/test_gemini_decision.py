@@ -203,3 +203,32 @@ def test_gemini_decision_respects_chat_scoped_provider(monkeypatch) -> None:
         assert used_keys == ["dedicated-secret", "shared-secret"]
 
     asyncio.run(scenario())
+
+
+def test_preflight_leaves_room_for_a_second_key(monkeypatch):
+    base = get_settings()
+    preflight = PreflightSettings(backend="gemini_decision", api_keys={"a": "one", "b": "two"})
+    settings = replace(base, ai=replace(base.ai, preflight=preflight))
+    monkeypatch.setattr(gemini_decision, "get_settings", lambda: settings)
+    attempts = []
+
+    async def post(key, _payload, *, timeout_seconds):
+        attempts.append((key, timeout_seconds))
+        if key == "one":
+            raise TimeoutError()
+        return {"answers": {"q": {"noul": 0.8}}}
+
+    monkeypatch.setattr(gemini_decision, "_post_decision", post)
+    result = asyncio.run(
+        gemini_decision.evaluate_gemini_decision(
+            input_text="hi",
+            question_id="q",
+            instructions="i",
+            true_description="t",
+            false_description="f",
+            timeout_seconds=6,
+        )
+    )
+    assert result.probability == 0.8
+    assert attempts[0] == ("one", 3)
+    assert attempts[1][0] == "two"

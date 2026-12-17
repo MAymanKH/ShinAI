@@ -24,6 +24,17 @@ class GeminiFailure:
     status_code: int | None
     retry_after_seconds: float | None
     message: str
+    daily_quota: bool = False
+
+    @property
+    def disables_key(self) -> bool:
+        # A project can lack access to just the requested model or endpoint.
+        if self.kind != GeminiFailureKind.AUTHENTICATION:
+            return False
+        return self.status_code != 403 or any(
+            marker in self.message.lower()
+            for marker in ("leaked", "revoked", "api_key_invalid", "invalid api key")
+        )
 
 
 def _status_code(error: BaseException) -> int | None:
@@ -64,13 +75,16 @@ def _retry_after(error: BaseException, message: str) -> float | None:
 
 
 def classify_gemini_error(error: BaseException) -> GeminiFailure:
-    message = str(error).strip()[:500]
+    message = str(error).strip()
     lowered = message.lower()
     status = _status_code(error)
 
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         kind = GeminiFailureKind.TIMEOUT
-    elif status in {401, 403}:
+    elif status in {401, 403} or any(
+        marker in lowered
+        for marker in ("api_key_invalid", "api key not valid", "invalid api key", "api key expired")
+    ):
         kind = GeminiFailureKind.AUTHENTICATION
     elif status == 429:
         kind = GeminiFailureKind.RATE_LIMIT
@@ -80,11 +94,15 @@ def classify_gemini_error(error: BaseException) -> GeminiFailure:
         kind = GeminiFailureKind.TRANSIENT
     elif "quota" in lowered or "rate limit" in lowered or re.search(r"\b429\b", lowered):
         kind = GeminiFailureKind.RATE_LIMIT
-    elif "unauthenticated" in lowered or "invalid api key" in lowered or re.search(r"\b(401|403)\b", lowered):
+    elif "unauthenticated" in lowered or re.search(r"\b(401|403)\b", lowered):
         kind = GeminiFailureKind.AUTHENTICATION
     elif "timed out" in lowered or "timeout" in lowered:
         kind = GeminiFailureKind.TIMEOUT
-    elif re.search(r"\b(500|502|503|504)\b", lowered) or "temporarily unavailable" in lowered:
+    elif (
+        re.search(r"\b(500|502|503|504)\b", lowered)
+        or "temporarily unavailable" in lowered
+        or "service unavailable" in lowered
+    ):
         kind = GeminiFailureKind.TRANSIENT
     else:
         kind = GeminiFailureKind.UNKNOWN
@@ -93,5 +111,7 @@ def classify_gemini_error(error: BaseException) -> GeminiFailure:
         kind=kind,
         status_code=status,
         retry_after_seconds=_retry_after(error, message),
-        message=message or type(error).__name__,
+        message=message[:500] or type(error).__name__,
+        daily_quota=kind == GeminiFailureKind.RATE_LIMIT
+        and bool(re.search(r"per[ _-]?day|daily quota|\brpd\b", lowered)),
     )

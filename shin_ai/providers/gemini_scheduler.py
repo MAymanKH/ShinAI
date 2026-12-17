@@ -9,7 +9,10 @@ import socket
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
+
+from dateutil.tz import gettz
 
 from shin_ai.coordination.store import CoordinationStore
 from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
@@ -22,6 +25,7 @@ class PairHealth:
     consecutive_failures: int = 0
     last_error: str | None = None
     last_success_at: float | None = None
+    slow_until: float = 0.0
 
     @classmethod
     def decode(cls, raw: str | None) -> PairHealth:
@@ -35,6 +39,7 @@ class PairHealth:
                 consecutive_failures=int(data.get("consecutive_failures", 0)),
                 last_error=data.get("last_error"),
                 last_success_at=data.get("last_success_at"),
+                slow_until=float(data.get("slow_until", 0.0)),
             )
         except (TypeError, ValueError, json.JSONDecodeError):
             return cls()
@@ -47,6 +52,7 @@ class PairHealth:
                 "consecutive_failures": self.consecutive_failures,
                 "last_error": self.last_error,
                 "last_success_at": self.last_success_at,
+                "slow_until": self.slow_until,
             },
             separators=(",", ":"),
         )
@@ -61,10 +67,10 @@ class GeminiReservation:
     token: str
     _released: bool = False
 
-    async def succeeded(self) -> None:
+    async def succeeded(self, *, first_turn_seconds: float = 0.0) -> None:
         if self._released:
             return
-        await self.scheduler.record_success(self)
+        await self.scheduler.record_success(self, first_turn_seconds=first_turn_seconds)
         self._released = True
 
     async def failed(self, failure: GeminiFailure) -> None:
@@ -105,7 +111,7 @@ class GeminiScheduler:
             seen_credentials.add(credential_id)
             self.keys[name] = value
             self._key_ids[name] = credential_id
-        self.models = tuple(models)
+        self.models = tuple(dict.fromkeys(models))
         self.store = store
         self.clock = clock
         self.owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -133,6 +139,27 @@ class GeminiScheduler:
     async def pair_health(self, model: str, key_name: str) -> PairHealth:
         return PairHealth.decode(await self.store.get(self._pair_key("health", model, key_name)))
 
+    async def model_order(self) -> list[str]:
+        """Try unaffected models first. A service failure never disables other keys."""
+        snapshot = await self.health_snapshot()
+        ready, limited, degraded = [], [], []
+        for model, state in snapshot["models"].items():
+            if not state["available"]:
+                continue
+            cooling = {pair["status"] for pair in state["pairs"] if not pair["eligible"]}
+            eligible = [pair for pair in state["pairs"] if pair["eligible"]]
+            if cooling & {GeminiFailureKind.TRANSIENT, GeminiFailureKind.TIMEOUT} or any(
+                pair["slow"] for pair in eligible
+            ):
+                degraded.append(model)
+            elif GeminiFailureKind.RATE_LIMIT in cooling and not any(
+                pair["status"] == "healthy" for pair in eligible
+            ):
+                limited.append(model)
+            else:
+                ready.append(model)
+        return ready + limited + degraded
+
     async def reserve(
         self,
         model: str,
@@ -156,6 +183,7 @@ class GeminiScheduler:
             state_keys.append(self._pair_key("health", model, key_name))
         state = await self.store.get_many(state_keys)
 
+        eligible = []
         for key_name in ordered:
             if key_name in excluded or self._key_health_key(key_name) in state:
                 continue
@@ -163,6 +191,10 @@ class GeminiScheduler:
             if health.cooldown_until > now:
                 continue
 
+            eligible.append((health.consecutive_failures, key_name))
+
+        # Keep round-robin order within a tier, using recovered pairs as reserves.
+        for _, key_name in sorted(eligible, key=lambda item: item[0]):
             token = f"{self.owner_id}:{uuid.uuid4().hex}"
             claimed = await self.store.claim(
                 self._pair_key("lease", model, key_name),
@@ -180,21 +212,25 @@ class GeminiScheduler:
         return None
 
     def _cooldown_seconds(self, failure: GeminiFailure, failures: int) -> float:
+        if failure.daily_quota:
+            now = datetime.fromtimestamp(self.clock(), gettz("America/Los_Angeles"))
+            reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            return max(reset.timestamp() - now.timestamp(), failure.retry_after_seconds or 0.0)
         if failure.retry_after_seconds is not None:
             return max(1.0, failure.retry_after_seconds)
         if failure.kind == GeminiFailureKind.RATE_LIMIT:
-            return 900.0
+            return min(900.0, 60.0 * 2 ** min(failures - 1, 4))
         if failure.kind == GeminiFailureKind.AUTHENTICATION:
             return 3_600.0
         if failure.kind == GeminiFailureKind.INVALID_REQUEST:
             return 300.0
-        if failure.kind == GeminiFailureKind.TIMEOUT:
-            return min(120.0, 10.0 * 2 ** min(failures - 1, 3))
-        if failure.kind == GeminiFailureKind.TRANSIENT:
-            return min(120.0, 5.0 * 2 ** min(failures - 1, 4))
+        if failure.kind in {GeminiFailureKind.TIMEOUT, GeminiFailureKind.TRANSIENT}:
+            return min(120.0, 30.0 * 2 ** min(failures - 1, 2))
         return min(300.0, 15.0 * 2 ** min(failures - 1, 4))
 
-    async def record_success(self, reservation: GeminiReservation) -> None:
+    async def record_success(
+        self, reservation: GeminiReservation, *, first_turn_seconds: float = 0.0
+    ) -> None:
         now = self.clock()
         health = PairHealth(
             status="healthy",
@@ -202,6 +238,7 @@ class GeminiScheduler:
             consecutive_failures=0,
             last_error=None,
             last_success_at=now,
+            slow_until=now + 60.0 if first_turn_seconds >= 6.0 else 0.0,
         )
         await self.store.set(
             self._pair_key("health", reservation.model, reservation.key_name),
@@ -231,7 +268,7 @@ class GeminiScheduler:
             health.encode(),
             ttl_seconds=max(86_400.0, cooldown * 2),
         )
-        if failure.kind == GeminiFailureKind.AUTHENTICATION:
+        if failure.disables_key:
             await self.store.set(
                 self._key_health_key(reservation.key_name),
                 failure.message[:200],
@@ -271,6 +308,7 @@ class GeminiScheduler:
                         "eligible": eligible,
                         "cooldown_until": health.cooldown_until,
                         "last_error": health.last_error,
+                        "slow": health.slow_until > now,
                     }
                 )
             models[model] = {

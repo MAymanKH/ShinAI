@@ -529,10 +529,13 @@ compatible with the Whisper decoder.
 
 ### Reliability & Retries
 
-To ensure uninterrupted uptime:
-- All AI provider completions are wrapped in a configurable per-attempt timeout and retry policy.
-- If a provider request fails, the exception details are injected into the retry context, allowing the AI layer to adapt to previous errors.
-- If the primary provider fails completely, the registry executes `failover` or `round_robin` strategies against configured fallback APIs.
+- `ai.timeout_seconds` caps each model turn. The example allows 12 seconds per
+  turn, 45 seconds across providers (`ai.global_timeout_seconds`), and a separate
+  6 seconds for speculative preflight. Local tools such as Whisper have their own
+  limits, so an interaction that needs tools can take longer.
+- Each Gemini provider gets one rotation and a share of the remaining budget.
+  Unused time passes to the next provider. `ai.max_retries` controls attempts
+  for OpenAI-compatible providers.
 
 ---
 
@@ -559,8 +562,19 @@ generate a reply for that chat. Gemini providers use their own configured keys a
 
 ### Gemini
 - Supports native **multimodal image understanding** (photos, stickers).
-- Rotates credential/model pairs with shared SQLite leases and pair-specific
-  cooldowns. A model remains available while at least one configured key works.
+- In normal conditions the bot starts with the first configured model. It
+  tries one key per model before another pass, skipping leased or cooling pairs.
+  Gemini 3 and 4 use low thinking effort for faster replies. A first chat turn
+  taking at least six seconds moves that model behind alternatives for a minute.
+- A quota error cools the affected pair. The bot honors retry delays and waits
+  until midnight Pacific for an explicit daily limit. A new key can resume a
+  completed tool turn on the same model. [Google applies limits per project](https://ai.google.dev/gemini-api/docs/rate-limits),
+  so keys from the same project share quota.
+- A service error or timeout moves that model behind alternatives. After two
+  such failures on one model, the bot stops trying it for this request. Invalid
+  requests skip the model immediately. Quota errors do not count toward this
+  cutoff. The `provider.pair` log shows how many generation requests the
+  successful Gemini rotation used, including failed attempts and tool turns.
 - Define an `api_keys` mapping of aliases to API keys under each Gemini provider
   in `config.yaml`. Add as many entries as you need; aliases are arbitrary names
   and there is no key count limit. Startup regenerates `data/gemini_keys.json` from these mappings,

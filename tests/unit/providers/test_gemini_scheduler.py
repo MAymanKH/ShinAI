@@ -273,3 +273,58 @@ def test_partially_overlapping_pools_coordinate_only_the_shared_key(tmp_path) ->
             await second_store.close()
 
     run(scenario())
+
+
+def test_daily_quota_stays_cool_until_pacific_midnight():
+    from datetime import UTC, datetime
+
+    from shin_ai.providers.gemini_errors import classify_gemini_error
+
+    async def scenario():
+        clock = FakeClock()
+        clock.now = datetime(2026, 7, 7, 6, 30, tzinfo=UTC).timestamp()
+        scheduler = GeminiScheduler({"a": "one"}, ["m"], InMemoryCoordinationStore(clock=clock), clock=clock)
+        pair = await scheduler.reserve("m")
+        await pair.failed(
+            classify_gemini_error(
+                RuntimeError(
+                    "429 RESOURCE_EXHAUSTED {'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'retryDelay': '30s'}"
+                )
+            )
+        )
+        clock.advance(1799)
+        assert await scheduler.reserve("m") is None
+        clock.advance(1)
+        assert await scheduler.reserve("m") is not None
+
+    run(scenario())
+
+
+def test_slow_model_is_demoted_temporarily_without_disabling_it():
+    async def scenario():
+        clock = FakeClock()
+        scheduler = GeminiScheduler(
+            {"a": "one"}, ["first", "second"], InMemoryCoordinationStore(clock=clock), clock=clock
+        )
+        first = await scheduler.reserve("first")
+        await first.succeeded(first_turn_seconds=8)
+        assert await scheduler.model_order() == ["second", "first"]
+        clock.advance(61)
+        assert await scheduler.model_order() == ["first", "second"]
+
+    run(scenario())
+
+
+def test_model_permission_denied_does_not_disable_the_key_for_chat():
+    from google.genai.errors import ClientError
+
+    from shin_ai.providers.gemini_errors import classify_gemini_error
+
+    async def scenario():
+        scheduler = GeminiScheduler({"a": "one"}, ["decision", "chat"], InMemoryCoordinationStore())
+        pair = await scheduler.reserve("decision")
+        await pair.failed(classify_gemini_error(ClientError(403, {"message": "PERMISSION_DENIED"})))
+        assert await scheduler.reserve("decision") is None
+        assert await scheduler.reserve("chat") is not None
+
+    run(scenario())
