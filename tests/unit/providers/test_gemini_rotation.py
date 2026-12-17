@@ -105,10 +105,9 @@ def test_generation_time_is_what_exhausts_the_budget(stub_gemini) -> None:
 
 
 def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None:
-    """The timeout bounds one model turn; the remaining models still get tried."""
+    """The real asyncio timeout bounds one model turn; remaining models still get tried."""
     attempts: list[tuple[str, str]] = []
     cancelled: list[str] = []
-    timeouts: list[float] = []
 
     def make_client(api_key: str):
         async def generate_content(*, model, **_kwargs):
@@ -123,28 +122,16 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None
 
         return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
 
-    async def fake_wait_for(coro, **kwargs):
-        timeouts.append(kwargs["timeout"])
-        task = asyncio.create_task(coro)
-        await asyncio.sleep(0)
-        if not task.done():
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            raise TimeoutError
-        return await task
-
     monkeypatch.setattr(gemini_module, "_get_genai_client", make_client)
     monkeypatch.setattr(gemini_module, "_build_gemini_config", lambda *args, **kwargs: None)
-    monkeypatch.setattr(gemini_module.asyncio, "wait_for", fake_wait_for)
 
     async def scenario() -> None:
         answer, actions = await gemini_api(
             "system",
             "prompt",
             scheduler=_scheduler(),
-            attempt_timeout_seconds=2,
-            rotation_budget_seconds=600.0,
+            attempt_timeout_seconds=0.05,
+            rotation_budget_seconds=5.0,
         )
         assert answer == "answered"
         assert actions == []
@@ -153,7 +140,6 @@ def test_a_hung_pair_is_cut_off_without_ending_the_rotation(monkeypatch) -> None
 
     assert [model for model, _ in attempts] == ["model-a", "model-b"]
     assert cancelled == ["model-a"]
-    assert timeouts == [2, 2]
 
 
 def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:

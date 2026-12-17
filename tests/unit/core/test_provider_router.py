@@ -191,7 +191,7 @@ def test_router_excludes_local_tool_time_before_falling_back() -> None:
     assert calls == [("primary", 5.0), ("fallback", 8.0)]
 
 
-def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatch):
+def _setup_nested_vision(monkeypatch, *, complete, download, analyze):
     from unittest.mock import AsyncMock
 
     from shin_ai.coordination import InMemoryCoordinationStore
@@ -201,20 +201,34 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
     from shin_ai.providers.gemini_scheduler import GeminiScheduler
     from shin_ai.settings import ProviderSettings
 
-    now = 0
     msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
     platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
     primary = ProviderSettings(name="openai", type="openai", model="chat", api_key="key", base_url="url")
     vision = ProviderSettings(name="vision", type="gemini", models=("vision",), api_keys={"k": "secret"})
     scheduler = GeminiScheduler(vision.api_keys, vision.models, InMemoryCoordinationStore())
-    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: vision)
-    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
-    calls = []
-    timeouts = []
+    timeouts: list[float] = []
 
     async def wait_for(call, **kwargs):
         timeouts.append(kwargs["timeout"])
         return await call
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: vision)
+    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(chat_tools, "load_chat_images", download)
+    monkeypatch.setattr(
+        gemini,
+        "_get_genai_client",
+        lambda _: SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=analyze))),
+    )
+    return msg, platform, primary, vision, timeouts
+
+
+def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatch):
+    now = 0
+    calls = []
 
     async def download(*args):
         nonlocal now
@@ -239,14 +253,8 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
         )
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
-    monkeypatch.setattr(asyncio, "wait_for", wait_for)
-    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
-    monkeypatch.setattr(chat_tools, "load_chat_images", download)
-    monkeypatch.setattr(
-        gemini,
-        "_get_genai_client",
-        lambda _: SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=analyze))),
+    msg, platform, primary, vision, timeouts = _setup_nested_vision(
+        monkeypatch, complete=complete, download=download, analyze=analyze
     )
     answer, _ = run(
         call_ai_provider(
@@ -267,28 +275,9 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
 
 
 def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkeypatch, caplog):
-    from unittest.mock import AsyncMock
-
-    from shin_ai.coordination import InMemoryCoordinationStore
-    from shin_ai.core import chat_tools
-    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
-    from shin_ai.providers import gemini, openai_compatible, registry
-    from shin_ai.providers.gemini_scheduler import GeminiScheduler
-    from shin_ai.settings import ProviderSettings
-
     now = 0
-    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
-    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
-    primary = ProviderSettings(name="openai", type="openai", model="chat", api_key="key", base_url="url")
-    vision = ProviderSettings(name="vision", type="gemini", models=("vision",), api_keys={"k": "secret"})
-    scheduler = GeminiScheduler(vision.api_keys, vision.models, InMemoryCoordinationStore())
-    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: vision)
-    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
     downloads = 0
     vision_calls = 0
-
-    async def wait_for(call, **kwargs):
-        return await call
 
     async def download(*args):
         nonlocal downloads, now
@@ -318,14 +307,8 @@ def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkey
         message = SimpleNamespace(tool_calls=tool_calls, model_dump=lambda **_: {})
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
-    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
-    monkeypatch.setattr(asyncio, "wait_for", wait_for)
-    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
-    monkeypatch.setattr(chat_tools, "load_chat_images", download)
-    monkeypatch.setattr(
-        gemini,
-        "_get_genai_client",
-        lambda _: SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=analyze))),
+    msg, platform, primary, _vision, _timeouts = _setup_nested_vision(
+        monkeypatch, complete=complete, download=download, analyze=analyze
     )
     with caplog.at_level("ERROR"):
         answer, _ = run(
