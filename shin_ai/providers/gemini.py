@@ -211,16 +211,17 @@ async def gemini_api(
         ai_settings.global_timeout_seconds if rotation_budget_seconds is None else rotation_budget_seconds
     )
     shared = current_budget()
-    now_clock = clock or (shared.clock if shared else time.monotonic)
-    if shared is None or (clock is not None and clock is not shared.clock):
+    if shared is None:
+        now_clock = clock or time.monotonic
         shared = ProviderBudget(
             now_clock,
             now_clock() + rotation_budget,
             attempt_timeout,
             quota_retry_remaining=ai_settings.quota_retry_seconds,
         )
+    reserved = max(0.0, shared.remaining() - rotation_budget)
     allowance_at_start = shared.quota_retry_remaining
-    models = deque(await scheduler.model_order())
+    models = deque(await scheduler.model_order()) if shared.remaining() - reserved > 0 else deque()
     # Cap a single turn at half the rotation budget when multiple models exist so
     # one hung call still leaves time for an alternative without slicing chat
     # timeouts below the slow-model threshold on multi-provider pools.
@@ -228,7 +229,7 @@ async def gemini_api(
     budget = _GenerationBudget(
         shared=shared,
         turn_timeout=min(attempt_timeout, turn_cap),
-        reserved=max(0.0, shared.remaining() - rotation_budget),
+        reserved=reserved,
     )
     tried = {model: set() for model in models}
     deferred: list[str] = []
@@ -343,6 +344,8 @@ async def gemini_api(
             budget.requests,
             extra={"event_name": "provider.deadline"},
         )
+        if last_exception is None:
+            raise TimeoutError("Gemini generation budget exhausted")
     if last_exception:
         raise last_exception
     raise RuntimeError("No eligible Gemini key/model pair is currently available")

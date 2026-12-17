@@ -1020,3 +1020,102 @@ async def test_standalone_image_request_receives_no_quota_retry_extension(monkey
             clock=clock,
         )
     assert clock() == 5.0
+
+
+@pytest.mark.asyncio
+async def test_slow_model_lookup_preserves_fallback_budget(monkeypatch):
+    from shin_ai.core import provider_router
+
+    clock = FakeMonotonic()
+    primary_scheduler = _scheduler(1, ("primary",))
+    fallback_scheduler = _scheduler(1, ("fallback",))
+    real_model_order = primary_scheduler.model_order
+
+    async def slow_model_order():
+        clock.advance(4.0)
+        return await real_model_order()
+
+    monkeypatch.setattr(primary_scheduler, "model_order", slow_model_order)
+    schedulers = iter([primary_scheduler, fallback_scheduler])
+    monkeypatch.setattr(gemini_module, "get_gemini_scheduler", lambda _: next(schedulers))
+
+    timeouts: list[float] = []
+
+    async def wait_for(coro, **kwargs):
+        timeout = kwargs["timeout"]
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            clock.advance(timeout)
+            coro.close()
+            raise TimeoutError
+        return await coro
+
+    async def generate_content(**_kwargs):
+        return SimpleNamespace(text="fallback ok", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module.asyncio, "wait_for", wait_for)
+
+    providers = [
+        ProviderSettings(name=name, type="gemini", models=(name,), api_keys={"k": "secret"})
+        for name in ("primary", "fallback")
+    ]
+    answer, _ = await provider_router.call_ai_provider(
+        msg=_message(),
+        system_prompt="system",
+        prompt="hello",
+        provider_chain=providers,
+        attempt_timeout_seconds=12.0,
+        global_timeout_seconds=10.0,
+        clock=clock,
+    )
+    assert answer == "fallback ok"
+    assert timeouts == [1.0, 5.0]
+    assert clock() == 5.0
+
+
+@pytest.mark.asyncio
+async def test_explicit_clock_cannot_bypass_active_parent_budget(monkeypatch):
+    from shin_ai.providers.budget import ProviderBudget, bind_budget
+
+    clock = FakeMonotonic()
+    timeouts: list[float] = []
+    calls = 0
+
+    async def wait_for(coro, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return await coro
+
+    async def generate_content(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(text="ok", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module.asyncio, "wait_for", wait_for)
+
+    # Bound method lookups have distinct identities (`clock.__call__ is not clock.__call__`).
+    parent = ProviderBudget(clock.__call__, 1.0, 10.0, quota_retry_remaining=0.0)
+    with bind_budget(parent):
+        answer, _ = await gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(1, ("m",)),
+            rotation_budget_seconds=5.0,
+            clock=clock.__call__,
+        )
+    assert answer == "ok"
+    assert timeouts == [1.0]
+
+    clock.advance(2.0)
+    with bind_budget(parent), pytest.raises(TimeoutError, match="budget exhausted"):
+        await gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(1, ("m",)),
+            rotation_budget_seconds=5.0,
+            clock=clock.__call__,
+        )
+    assert calls == 1
