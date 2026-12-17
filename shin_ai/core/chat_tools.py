@@ -9,7 +9,7 @@ from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queu
 from shin_ai.core.request_context import claim_media_tool_call
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.providers.budget import provider_time
+from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.services.media import load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
 from shin_ai.utils.context_manager import (
@@ -168,12 +168,18 @@ async def ask_gemini_about_image(
         from shin_ai.providers.gemini import gemini_api
         from shin_ai.providers.registry import get_first_gemini_provider
 
+        budget = current_budget()
+        if budget is not None and budget.remaining() <= 0:
+            raise TimeoutError("Provider generation budget exhausted")
         provider = get_first_gemini_provider(msg.platform, msg.chat.id)
         if provider is None:
             return "No eligible Gemini provider is configured for images in this chat."
 
         async def analyze(question: str, images: list[dict]) -> str:
-            with provider_time(local=False) as budget:
+            with provider_time(local=False) as active_budget:
+                remaining = active_budget.remaining() if active_budget else None
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("Provider generation budget exhausted")
                 answer, _ = await gemini_api(
                     IMAGE_ANALYSIS_INSTRUCTION,
                     question,
@@ -181,8 +187,8 @@ async def ask_gemini_about_image(
                     provider=provider,
                     msg=msg,
                     allow_tools=False,
-                    rotation_budget_seconds=budget.remaining() if budget else None,
-                    attempt_timeout_seconds=budget.turn_timeout if budget else None,
+                    rotation_budget_seconds=remaining,
+                    attempt_timeout_seconds=active_budget.turn_timeout if active_budget else None,
                 )
             return answer
 

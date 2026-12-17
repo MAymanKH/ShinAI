@@ -264,3 +264,89 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
     assert answer is None
     assert calls == ["chat", "vision"]
     assert timeouts == [5, 3]
+
+
+def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    from shin_ai.coordination import InMemoryCoordinationStore
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import gemini, openai_compatible, registry
+    from shin_ai.providers.gemini_scheduler import GeminiScheduler
+    from shin_ai.settings import ProviderSettings
+
+    now = 0
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    primary = ProviderSettings(name="openai", type="openai", model="chat", api_key="key", base_url="url")
+    vision = ProviderSettings(name="vision", type="gemini", models=("vision",), api_keys={"k": "secret"})
+    scheduler = GeminiScheduler(vision.api_keys, vision.models, InMemoryCoordinationStore())
+    monkeypatch.setattr(registry, "get_first_gemini_provider", lambda *_: vision)
+    monkeypatch.setattr(gemini, "get_gemini_scheduler", lambda _: scheduler)
+    downloads = 0
+    vision_calls = 0
+
+    async def wait_for(call, **kwargs):
+        return await call
+
+    async def download(*args):
+        nonlocal downloads, now
+        downloads += 1
+        now += 10
+        return [dict(bytes=b"x", mime_type="image/png", sender="u", position="1", media_type="photo")]
+
+    async def analyze(**kwargs):
+        nonlocal vision_calls, now
+        vision_calls += 1
+        now += 3
+        return SimpleNamespace(text="first image", function_calls=None)
+
+    async def complete(**kwargs):
+        nonlocal now
+        now += 2
+        tool_calls = [
+            SimpleNamespace(
+                id="id-1",
+                function=SimpleNamespace(name="ask_gemini_about_image", arguments='{"question":"first?"}'),
+            ),
+            SimpleNamespace(
+                id="id-2",
+                function=SimpleNamespace(name="ask_gemini_about_image", arguments='{"question":"second?"}'),
+            ),
+        ]
+        message = SimpleNamespace(tool_calls=tool_calls, model_dump=lambda **_: {})
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(chat_tools, "load_chat_images", download)
+    monkeypatch.setattr(
+        gemini,
+        "_get_genai_client",
+        lambda _: SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=analyze))),
+    )
+    with caplog.at_level("ERROR"):
+        answer, _ = run(
+            call_ai_provider(
+                msg=msg,
+                platform=platform,
+                system_prompt="system",
+                prompt="hello",
+                provider_chain=[primary],
+                max_retries=1,
+                attempt_timeout_seconds=12,
+                global_timeout_seconds=5,
+                clock=lambda: now,
+            )
+        )
+    assert answer is None
+    assert downloads == 1
+    assert vision_calls == 1
+    assert any(
+        getattr(record, "event_name", None) == "tool.failed"
+        and record.exc_info is not None
+        and isinstance(record.exc_info[1], TimeoutError)
+        for record in caplog.records
+    )
