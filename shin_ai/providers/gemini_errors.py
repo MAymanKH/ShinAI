@@ -18,6 +18,15 @@ class GeminiFailureKind(StrEnum):
     UNKNOWN = "unknown"
 
 
+_KEY_INVALID_MARKERS = (
+    "api_key_invalid",
+    "api key not valid",
+    "invalid api key",
+    "api key expired",
+)
+_KEY_DISABLE_MARKERS = (*_KEY_INVALID_MARKERS, "leaked", "revoked")
+
+
 @dataclass(frozen=True, slots=True)
 class GeminiFailure:
     kind: GeminiFailureKind
@@ -25,16 +34,17 @@ class GeminiFailure:
     retry_after_seconds: float | None
     message: str
     daily_quota: bool = False
+    key_invalid: bool = False
 
     @property
     def disables_key(self) -> bool:
         # A project can lack access to just the requested model or endpoint.
         if self.kind != GeminiFailureKind.AUTHENTICATION:
             return False
-        return self.status_code != 403 or any(
-            marker in self.message.lower()
-            for marker in ("leaked", "revoked", "api_key_invalid", "invalid api key")
-        )
+        if self.key_invalid or self.status_code != 403:
+            return True
+        lowered = self.message.lower()
+        return any(marker in lowered for marker in _KEY_DISABLE_MARKERS)
 
 
 def _status_code(error: BaseException) -> int | None:
@@ -81,10 +91,7 @@ def classify_gemini_error(error: BaseException) -> GeminiFailure:
 
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         kind = GeminiFailureKind.TIMEOUT
-    elif status in {401, 403} or any(
-        marker in lowered
-        for marker in ("api_key_invalid", "api key not valid", "invalid api key", "api key expired")
-    ):
+    elif status in {401, 403} or any(marker in lowered for marker in _KEY_INVALID_MARKERS):
         kind = GeminiFailureKind.AUTHENTICATION
     elif status == 429:
         kind = GeminiFailureKind.RATE_LIMIT
@@ -114,4 +121,6 @@ def classify_gemini_error(error: BaseException) -> GeminiFailure:
         message=message[:500] or type(error).__name__,
         daily_quota=kind == GeminiFailureKind.RATE_LIMIT
         and bool(re.search(r"per[ _-]?day|daily quota|\brpd\b", lowered)),
+        key_invalid=kind == GeminiFailureKind.AUTHENTICATION
+        and any(marker in lowered for marker in _KEY_DISABLE_MARKERS),
     )

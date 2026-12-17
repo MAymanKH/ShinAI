@@ -40,4 +40,22 @@ def test_long_error_preserves_structured_retry_delay():
 
 def test_invalid_key_is_authentication_even_when_returned_as_bad_request():
     error = APIError(400, "API key not valid. Please pass a valid API key. API_KEY_INVALID")
-    assert classify_gemini_error(error).kind == GeminiFailureKind.AUTHENTICATION
+    failure = classify_gemini_error(error)
+    assert failure.kind == GeminiFailureKind.AUTHENTICATION
+    assert failure.disables_key is True
+
+
+@pytest.mark.parametrize(
+    ("message", "disables"),
+    [
+        ("API key not valid. Please pass a valid API key.", True),
+        ("API key expired. Please renew the API key.", True),
+        ("Your API key was reported as leaked.", True),
+        ("PERMISSION_DENIED: caller does not have permission for this model", False),
+        ("prefix " + "x" * 600 + " API_KEY_INVALID", True),
+    ],
+)
+def test_forbidden_key_disable_markers_use_full_error_message(message: str, disables: bool) -> None:
+    failure = classify_gemini_error(APIError(403, message))
+    assert failure.kind == GeminiFailureKind.AUTHENTICATION
+    assert failure.disables_key is disables
