@@ -781,7 +781,7 @@ async def test_rotation_revisits_a_busy_model_after_another_attempt(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(monkeypatch):
+async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(monkeypatch, caplog):
     from unittest.mock import AsyncMock
 
     from google.genai import types
@@ -799,12 +799,19 @@ async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(mo
     )
     monkeypatch.setattr(chat_tools, "load_chat_images", load)
     calls = []
+    completed_during_429 = []
 
     def client(key):
         async def generate_content(*, contents, config, **kwargs):
             calls.append(key)
             if config.tools is None:
                 if key != "secret-3":
+                    completed_during_429.extend(
+                        r
+                        for r in caplog.records
+                        if getattr(r, "event_name", None) == "tool.completed"
+                        and getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+                    )
                     raise RuntimeError("429 quota")
                 return SimpleNamespace(text="a cat")
             if len(contents) == 1:
@@ -821,14 +828,80 @@ async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(mo
         return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
 
     monkeypatch.setattr(gemini_module, "_get_genai_client", client)
-    answer, actions = await gemini_api(
-        "system", "question", scheduler=scheduler, tool_context=(platform, msg)
-    )
+    with caplog.at_level("INFO"):
+        answer, actions = await gemini_api(
+            "system", "question", scheduler=scheduler, tool_context=(platform, msg)
+        )
     assert answer == "a cat"
     assert len(actions) == 1
     assert calls == ["secret-1", "secret-1", "secret-2", "secret-3", "secret-3"]
     load.assert_awaited_once()
     assert (await scheduler.health_snapshot()).models["older"].cooling_keys == 2
+    assert completed_during_429 == []
+    image_completed = [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "tool.completed"
+        and getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+    ]
+    assert len(image_completed) == 1
+    assert image_completed[0].event_fields["result_chars"] == len("a cat")
+
+
+@pytest.mark.asyncio
+async def test_vision_invalid_request_returns_tool_error_without_dropping_model(monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    from google.genai import types
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+    scheduler = _scheduler(2, ("older",))
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    load = AsyncMock(
+        return_value=[
+            dict(bytes=b"corrupt", mime_type="image/png", sender="u", position="1", media_type="photo")
+        ]
+    )
+    monkeypatch.setattr(chat_tools, "load_chat_images", load)
+    calls = []
+
+    def client(key):
+        async def generate_content(*, contents, config, **kwargs):
+            calls.append((key, config.tools is None))
+            if config.tools is None:
+                error = RuntimeError("400 INVALID_ARGUMENT: Unable to process input image.")
+                error.status_code = 400
+                raise error
+            if len(contents) == 1:
+                parts = [
+                    types.Part.from_function_call(name="ask_gemini_about_image", args={"question": "what?"}),
+                ]
+                return types.GenerateContentResponse(
+                    candidates=[types.Candidate(content=types.Content(role="model", parts=parts))]
+                )
+            tool_result = contents[-1].parts[0].function_response.response["result"]
+            return SimpleNamespace(text=f"fallback reply: {tool_result}", function_calls=None)
+
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+    monkeypatch.setattr(gemini_module, "_get_genai_client", client)
+    with caplog.at_level("INFO"):
+        answer, actions = await gemini_api(
+            "system", "question", scheduler=scheduler, tool_context=(platform, msg)
+        )
+    assert "Tool ask_gemini_about_image failed" in answer
+    assert actions == []
+    assert calls == [("secret-1", False), ("secret-1", True), ("secret-1", False)]
+    load.assert_awaited_once()
+    events = [
+        getattr(r, "event_name", None)
+        for r in caplog.records
+        if getattr(r, "event_fields", {}).get("tool") == "ask_gemini_about_image"
+    ]
+    assert events == ["tool.requested", "tool.failed"]
 
 
 @pytest.mark.asyncio

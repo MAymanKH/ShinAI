@@ -141,6 +141,20 @@ def tools_for_platform(tools: list[dict], platform: PlatformAdapter | None) -> l
     return filtered
 
 
+class DeferredImageAnalysis(Exception):
+    """Signal that the caller will run the remote vision request outside dispatch_tool."""
+
+    def __init__(self, question: str, images: list[dict], *, started: float | None = None) -> None:
+        super().__init__("deferred image analysis")
+        self.question = question
+        self.images = images
+        self.started = started
+
+
+def format_image_analysis(answer: str) -> str:
+    return answer[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."
+
+
 async def ask_gemini_about_image(
     question: str,
     platform: PlatformAdapter,
@@ -185,7 +199,7 @@ async def ask_gemini_about_image(
         return "No downloadable image found for that message. Use a known attachment ID, or ask the user to reply to the image or resend it."
 
     answer = await analyze(question, images)
-    return answer[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."
+    return format_image_analysis(answer)
 
 
 _MEMORY_LOOKUP_ALLOWED_KEYS = frozenset(
@@ -341,6 +355,59 @@ async def _dispatch_tool_inner(
     return f"Unknown tool: {tool_name}", None, "unknown_tool"
 
 
+def log_tool_failed(provider_name: str, tool_name: str, *, started: float) -> str:
+    """Log an unhandled tool error and return the standard unavailable message."""
+    duration_ms = round((time.monotonic() - started) * 1_000)
+    logger.exception(
+        "Tool failed (provider=%s tool=%s duration_ms=%d)",
+        provider_name,
+        tool_name,
+        duration_ms,
+        extra={
+            "event_name": "tool.failed",
+            "event_fields": {
+                "provider": provider_name,
+                "tool": tool_name,
+                "duration_ms": duration_ms,
+            },
+        },
+    )
+    return f"Tool {tool_name} failed. The requested result is unavailable."
+
+
+def log_tool_completed(
+    provider_name: str,
+    tool_name: str,
+    *,
+    result_text: str,
+    pending_action: dict | None,
+    status: str,
+    started: float,
+) -> None:
+    """Log completion metadata for a dispatched tool call."""
+    duration_ms = round((time.monotonic() - started) * 1_000)
+    logger.info(
+        "Tool completed (provider=%s tool=%s status=%s chars=%d action=%s duration_ms=%d)",
+        provider_name,
+        tool_name,
+        status,
+        len(result_text),
+        pending_action is not None,
+        duration_ms,
+        extra={
+            "event_name": "tool.completed",
+            "event_fields": {
+                "provider": provider_name,
+                "tool": tool_name,
+                "status": status,
+                "result_chars": len(result_text),
+                "has_action": pending_action is not None,
+                "duration_ms": duration_ms,
+            },
+        },
+    )
+
+
 async def dispatch_tool(
     provider_name: str,
     tool_name: str,
@@ -382,43 +449,18 @@ async def dispatch_tool(
             tool_context,
             analyze_image=analyze_image,
         )
+    except DeferredImageAnalysis as deferred:
+        deferred.started = started
+        raise
     except Exception:
-        duration_ms = round((time.monotonic() - started) * 1_000)
-        logger.exception(
-            "Tool failed (provider=%s tool=%s duration_ms=%d)",
-            provider_name,
-            tool_name,
-            duration_ms,
-            extra={
-                "event_name": "tool.failed",
-                "event_fields": {
-                    "provider": provider_name,
-                    "tool": tool_name,
-                    "duration_ms": duration_ms,
-                },
-            },
-        )
-        return f"Tool {tool_name} failed. The requested result is unavailable.", None
+        return log_tool_failed(provider_name, tool_name, started=started), None
 
-    duration_ms = round((time.monotonic() - started) * 1_000)
-    logger.info(
-        "Tool completed (provider=%s tool=%s status=%s chars=%d action=%s duration_ms=%d)",
+    log_tool_completed(
         provider_name,
         tool_name,
-        status,
-        len(result_text),
-        pending_action is not None,
-        duration_ms,
-        extra={
-            "event_name": "tool.completed",
-            "event_fields": {
-                "provider": provider_name,
-                "tool": tool_name,
-                "status": status,
-                "result_chars": len(result_text),
-                "has_action": pending_action is not None,
-                "duration_ms": duration_ms,
-            },
-        },
+        result_text=result_text,
+        pending_action=pending_action,
+        status=status,
+        started=started,
     )
     return result_text, pending_action

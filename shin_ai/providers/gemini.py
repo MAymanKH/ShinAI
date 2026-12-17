@@ -16,10 +16,13 @@ from google import genai
 from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.core.chat_tools import (
     IMAGE_ANALYSIS_INSTRUCTION,
-    MEDIA_RESULT_MAX_CHARS,
     ChatToolContext,
+    DeferredImageAnalysis,
     ImageAnalyzer,
     dispatch_tool,
+    format_image_analysis,
+    log_tool_completed,
+    log_tool_failed,
     tools_for_context,
 )
 from shin_ai.platforms.models import UnifiedMessage
@@ -138,6 +141,7 @@ class _ToolTurn:
     results: list[genai.types.Content] = field(default_factory=list)
     actions: list[dict] = field(default_factory=list)
     vision_contents: list | None = None
+    vision_started: float | None = None
 
 
 @dataclass(slots=True)
@@ -479,8 +483,7 @@ async def _run_gemini_generation_loop(
             return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}\n" + "\n".join(labels)
 
         # Run the remote request outside the dispatcher's local tool error handler.
-        tools.vision_contents = _build_gemini_contents(question, images)
-        return "Image loaded for analysis."
+        raise DeferredImageAnalysis(question, images)
 
     for current_turn in range(conversation.turn, tool_rounds + 1):
         can_call_tools = current_turn < tool_rounds
@@ -519,31 +522,50 @@ async def _run_gemini_generation_loop(
                         tool_result_str, pending_action = await _dispatch_gemini_tool(
                             fn_call, tool_context, analyze_image=prepare_image
                         )
+                except DeferredImageAnalysis as deferred:
+                    tools.vision_contents = _build_gemini_contents(deferred.question, deferred.images)
+                    tools.vision_started = deferred.started
                 finally:
                     tool_elapsed = max(0.0, budget.clock() - tool_started)
                     budget.deadline += tool_elapsed
             if tools.vision_contents is not None:
                 conversation.pending_vision = tools
                 started = budget.clock()
-                result = await _generate(
-                    tools.vision_contents,
-                    _build_gemini_config(
-                        IMAGE_ANALYSIS_INSTRUCTION,
-                        model,
-                        allow_tools=False,
-                        image_analysis=True,
-                        thinking_level=config.thinking_config.thinking_level
-                        if config.thinking_config
-                        else "low",
-                    ),
-                )
-                duration_ms = round((budget.clock() - started) * 1_000)
-                _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
-                tool_result_str = (
-                    _extract_gemini_text(result)[:MEDIA_RESULT_MAX_CHARS] or "Gemini returned no description."
-                )
-                tools.vision_contents = None
-                conversation.pending_vision = None
+                try:
+                    result = await _generate(
+                        tools.vision_contents,
+                        _build_gemini_config(
+                            IMAGE_ANALYSIS_INSTRUCTION,
+                            model,
+                            allow_tools=False,
+                            image_analysis=True,
+                            thinking_level=config.thinking_config.thinking_level
+                            if config.thinking_config
+                            else "low",
+                        ),
+                    )
+                except Exception as error:
+                    if classify_gemini_error(error).kind != GeminiFailureKind.INVALID_REQUEST:
+                        raise
+                    tools.vision_contents = None
+                    conversation.pending_vision = None
+                    tool_result_str = log_tool_failed(
+                        "Gemini", fn_call.name, started=tools.vision_started or time.monotonic()
+                    )
+                else:
+                    duration_ms = round((budget.clock() - started) * 1_000)
+                    _log_gemini_usage(result, provider_name, model, "image", 1, duration_ms=duration_ms)
+                    tool_result_str = format_image_analysis(_extract_gemini_text(result))
+                    tools.vision_contents = None
+                    conversation.pending_vision = None
+                    log_tool_completed(
+                        "Gemini",
+                        fn_call.name,
+                        result_text=tool_result_str,
+                        pending_action=None,
+                        status="ok",
+                        started=tools.vision_started or time.monotonic(),
+                    )
             if pending_action is not None:
                 tools.actions.append(pending_action)
                 tool_result_str += POST_ACTION_TOOL_REMINDER
