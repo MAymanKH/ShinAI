@@ -26,7 +26,7 @@ from shin_ai.core.chat_tools import (
     tools_for_context,
 )
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.providers.budget import ProviderBudget, current_budget, provider_time
+from shin_ai.providers.budget import ProviderBudget, bind_budget, current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
     GeminiFailureKind,
     classify_gemini_error,
@@ -125,14 +125,18 @@ def _is_gemini_3_or_4(model: str) -> bool:
 
 @dataclass(slots=True)
 class _GenerationBudget:
-    deadline: float
+    shared: ProviderBudget
     turn_timeout: float
-    clock: Callable[[], float] = time.monotonic
+    reserved: float = 0.0
     requests: int = 0
     failed_request_seconds: float = 0.0
 
+    @property
+    def clock(self) -> Callable[[], float]:
+        return self.shared.clock
+
     def remaining(self) -> float:
-        return self.deadline - self.clock()
+        return self.shared.remaining() - self.reserved
 
 
 @dataclass(slots=True)
@@ -208,22 +212,23 @@ async def gemini_api(
     )
     shared = current_budget()
     now_clock = clock or (shared.clock if shared else time.monotonic)
-    deadline = now_clock() + rotation_budget
-    if shared is None:
+    if shared is None or (clock is not None and clock is not shared.clock):
         shared = ProviderBudget(
-            now_clock, deadline, attempt_timeout, quota_retry_remaining=ai_settings.quota_retry_seconds
+            now_clock,
+            now_clock() + rotation_budget,
+            attempt_timeout,
+            quota_retry_remaining=ai_settings.quota_retry_seconds,
         )
     allowance_at_start = shared.quota_retry_remaining
-    deadline = min(deadline, shared.deadline)
     models = deque(await scheduler.model_order())
     # Cap a single turn at half the rotation budget when multiple models exist so
     # one hung call still leaves time for an alternative without slicing chat
     # timeouts below the slow-model threshold on multi-provider pools.
     turn_cap = rotation_budget / 2 if len(models) > 1 else rotation_budget
     budget = _GenerationBudget(
-        deadline=deadline,
+        shared=shared,
         turn_timeout=min(attempt_timeout, turn_cap),
-        clock=now_clock,
+        reserved=max(0.0, shared.remaining() - rotation_budget),
     )
     tried = {model: set() for model in models}
     deferred: list[str] = []
@@ -263,17 +268,18 @@ async def gemini_api(
                 preflight=preflight,
                 thinking_level=thinking_level,
             )
-            response, pending_actions = await _run_gemini_generation_loop(
-                _get_genai_client(reservation.api_key),
-                model,
-                conversation,
-                config,
-                tool_context,
-                allow_tools=allow_tools,
-                stage=stage,
-                provider_name=provider_name,
-                budget=budget,
-            )
+            with bind_budget(shared):
+                response, pending_actions = await _run_gemini_generation_loop(
+                    _get_genai_client(reservation.api_key),
+                    model,
+                    conversation,
+                    config,
+                    tool_context,
+                    allow_tools=allow_tools,
+                    stage=stage,
+                    provider_name=provider_name,
+                    budget=budget,
+                )
             response_text = _extract_gemini_text(response)
             if not response_text and not pending_actions:
                 raise RuntimeError("Gemini response contained neither text nor pending actions")
@@ -298,7 +304,7 @@ async def gemini_api(
             last_exception = error
             failure = classify_gemini_error(error)
             if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
-                budget.deadline += shared.credit_quota_rejection(budget.failed_request_seconds)
+                shared.credit_quota_rejection(budget.failed_request_seconds)
             if failure.kind == GeminiFailureKind.INVALID_REQUEST:
                 # An unsupported parameter or model won't improve on key #20.
                 await reservation.release()
@@ -516,7 +522,6 @@ async def _run_gemini_generation_loop(
             pending_action = None
             tool_result_str = ""
             if tools.vision_contents is None:
-                tool_started = budget.clock()
                 try:
                     with provider_time(local=True):
                         tool_result_str, pending_action = await _dispatch_gemini_tool(
@@ -525,9 +530,6 @@ async def _run_gemini_generation_loop(
                 except DeferredImageAnalysis as deferred:
                     tools.vision_contents = _build_gemini_contents(deferred.question, deferred.images)
                     tools.vision_started = deferred.started
-                finally:
-                    tool_elapsed = max(0.0, budget.clock() - tool_started)
-                    budget.deadline += tool_elapsed
             if tools.vision_contents is not None:
                 conversation.pending_vision = tools
                 started = budget.clock()

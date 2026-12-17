@@ -93,10 +93,11 @@ def resolve_gemini_pool(
     *,
     platform: str | None,
     chat_id: int | str | None,
+    dedicated_name: str = "dedicated",
 ) -> tuple[str, dict[str, str]] | None:
     """Use dedicated keys, an explicit provider, or the chat's first eligible Gemini provider."""
     if config.api_keys:
-        return "dedicated", dict(config.api_keys)
+        return dedicated_name, dict(config.api_keys)
     if config.provider is None:
         provider = _first_gemini_provider(ai, platform, chat_id)
     else:

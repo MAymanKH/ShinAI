@@ -244,12 +244,16 @@ async def transcribe_with_gemini(
     gemini_cfg = settings.transcription.gemini
     if not gemini_cfg.enabled:
         raise BackendUnavailable("Gemini transcription is disabled")
-    pool = resolve_gemini_pool(settings.ai, gemini_cfg, platform=platform, chat_id=chat_id)
+    pool = resolve_gemini_pool(
+        settings.ai,
+        gemini_cfg,
+        platform=platform,
+        chat_id=chat_id,
+        dedicated_name="transcription:gemini",
+    )
     if pool is None:
         raise BackendUnavailable("No eligible Gemini transcription provider with keys for this chat")
     pool_name, keys = pool
-    if gemini_cfg.api_keys:
-        pool_name = "transcription:gemini"
     scheduler = _get_gemini_transcription_scheduler(pool_name, keys, gemini_cfg.model)
 
     tried_keys: set[str] = set()

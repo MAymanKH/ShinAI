@@ -190,12 +190,16 @@ async def evaluate_gemini_decision(
         if timeout_seconds is not None
         else (preflight_cfg.timeout_seconds or ai_settings.preflight_timeout_seconds)
     )
-    pool = resolve_gemini_pool(ai_settings, preflight_cfg, platform=platform, chat_id=chat_id)
+    pool = resolve_gemini_pool(
+        ai_settings,
+        preflight_cfg,
+        platform=platform,
+        chat_id=chat_id,
+        dedicated_name="preflight:gemini",
+    )
     if pool is None:
         raise ValueError("No eligible Gemini preflight provider with keys for this chat.")
     pool_name, keys = pool
-    if preflight_cfg.api_keys:
-        pool_name = "preflight:gemini"
     scheduler = _get_decision_scheduler(pool_name, keys, preflight_cfg.model)
 
     payload: dict[str, Any] = {
