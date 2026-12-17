@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from openai import AsyncOpenAI
 
 from shin_ai.core.chat_tools import ChatToolContext
+from shin_ai.providers.budget import current_budget
 from shin_ai.providers.tool_loop import run_tool_calling_chat
 from shin_ai.providers.usage import record_provider_execution
 from shin_ai.settings import get_settings
@@ -54,6 +55,7 @@ async def _get_client(cfg: ProviderConfig) -> AsyncOpenAI:
                 client = AsyncOpenAI(
                     api_key=cfg.api_key,
                     base_url=cfg.base_url,
+                    max_retries=0,
                 )
                 _client_cache[cache_key] = client
                 logger.debug("Created new AsyncOpenAI client for provider '%s'", cfg.name)
@@ -146,7 +148,17 @@ async def openai_provider(
         return result
 
     if semaphore is not None:
-        async with semaphore:
+        budget = current_budget()
+        if budget is not None:
+            wait_timeout = budget.remaining()
+            if wait_timeout <= 0:
+                raise TimeoutError("Provider generation budget exhausted")
+            await asyncio.wait_for(semaphore.acquire(), timeout=wait_timeout)
+        else:
+            await semaphore.acquire()
+        try:
             return await _call()
+        finally:
+            semaphore.release()
 
     return await _call()

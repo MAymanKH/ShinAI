@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 
@@ -17,6 +18,33 @@ from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
 ProviderExecutor = Callable[..., Awaitable[tuple[str, list[dict]]]]
+_retry_sleep = asyncio.sleep
+
+
+def _error_status_code(error: BaseException) -> int | None:
+    for candidate in (
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, int):
+            return candidate
+        if isinstance(candidate, str) and candidate.isdigit():
+            return int(candidate)
+    return None
+
+
+def _openai_retry_policy(error: BaseException, *, has_fallback: bool) -> str:
+    """Choose whether a failed OpenAI-compatible call should stop, retry cleanly, or adapt."""
+    if isinstance(error, ValueError):
+        return "stop"
+    status = _error_status_code(error)
+    if status in {400, 401, 403, 404, 422}:
+        return "stop"
+    if status == 429:
+        return "stop" if has_fallback else "retry_clean"
+    if status in {408, 409, 425, 500, 502, 503, 504}:
+        return "retry_clean"
+    return "retry_with_context"
 
 
 async def call_ai_provider(
@@ -70,6 +98,10 @@ async def call_ai_provider(
         retry_prompt = prompt
         rotates_keys = provider.type == "gemini"
         attempts = 1 if rotates_keys else max(1, max_retries)
+        has_fallback = index + 1 < len(chain)
+        provider_start_remaining = budget.remaining()
+        provider_share = provider_start_remaining / (len(chain) - index)
+        fallback_reserve = max(0.0, provider_start_remaining - provider_share) if has_fallback else 0.0
         for attempt in range(1, attempts + 1):
             remaining = budget.remaining()
             if remaining <= 0:
@@ -78,6 +110,12 @@ async def call_ai_provider(
                     extra={"event_name": "provider.deadline"},
                 )
                 break
+            attempt_cap = min(attempt_timeout_seconds, remaining)
+            if not rotates_keys and attempt > 1 and has_fallback:
+                retry_budget = remaining - fallback_reserve
+                if retry_budget <= 0:
+                    break
+                attempt_cap = min(attempt_timeout_seconds, retry_budget)
             options: dict[str, object] = {}
             if preflight:
                 options["preflight"] = True
@@ -91,7 +129,7 @@ async def call_ai_provider(
                         system_prompt,
                         retry_prompt,
                         platform,
-                        attempt_timeout_seconds=min(attempt_timeout_seconds, remaining),
+                        attempt_timeout_seconds=attempt_cap,
                         **options,
                     )
                 if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
@@ -119,12 +157,27 @@ async def call_ai_provider(
                 retry_prompt = prompt
             except Exception as error:
                 last_error = error
-                error_text = str(error).strip()[:400]
-                retry_prompt = (
-                    f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
-                    f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
-                    "If needed, adapt your response approach to avoid the same failure."
-                )
+                if rotates_keys:
+                    break
+                policy = _openai_retry_policy(error, has_fallback=has_fallback)
+                if policy == "stop":
+                    break
+                if policy == "retry_clean":
+                    retry_prompt = prompt
+                    if attempt < attempts:
+                        available = budget.remaining() - fallback_reserve
+                        if available <= 0:
+                            break
+                        delay = min(0.5 * attempt, 1.5, available * 0.2)
+                        if delay > 0:
+                            await _retry_sleep(delay)
+                else:
+                    error_text = str(error).strip()[:400]
+                    retry_prompt = (
+                        f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
+                        f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
+                        "If needed, adapt your response approach to avoid the same failure."
+                    )
             if attempt >= attempts:
                 break
 

@@ -333,3 +333,136 @@ def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkey
         and isinstance(record.exc_info[1], TimeoutError)
         for record in caplog.records
     )
+
+
+def test_openai_primary_preserves_fallback_budget_instead_of_exhausting_retries() -> None:
+    now = 0.0
+    calls: list[tuple[str, float]] = []
+
+    async def execute(provider, *_args, **kwargs):
+        nonlocal now
+        timeout = kwargs["attempt_timeout_seconds"]
+        calls.append((provider.name, timeout))
+        if provider.name == "openai":
+            now += timeout
+            raise TimeoutError("slow openai")
+        return "gemini ok", []
+
+    answer, _ = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("openai", "openai"), _provider("gemini", "gemini")],
+            executor=execute,
+            max_retries=3,
+            attempt_timeout_seconds=12.0,
+            global_timeout_seconds=45.0,
+            clock=lambda: now,
+        )
+    )
+    assert answer == "gemini ok"
+    # Attempt 1 takes 12s, attempt 2 is capped at 10.5s, attempt 3 is skipped so Gemini keeps 22.5s.
+    assert calls == [("openai", 12.0), ("openai", 10.5), ("gemini", 12.0)]
+    assert now == 22.5
+
+
+def test_openai_fast_fails_auth_and_rate_limit_to_fallback_and_retries_503_cleanly(monkeypatch) -> None:
+    from shin_ai.core import provider_router
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(provider_router, "_retry_sleep", fake_sleep)
+
+    class _StatusError(RuntimeError):
+        def __init__(self, status_code: int, message: str) -> None:
+            super().__init__(message)
+            self.status_code = status_code
+
+    # 401 and 429 skip remaining retries when a fallback exists.
+    for status_code in (401, 429):
+        seen: list[str] = []
+
+        async def fail_fast(provider, *_args, _code=status_code, _seen=seen, **_kwargs):
+            _seen.append(provider.name)
+            if provider.name == "openai":
+                raise _StatusError(_code, f"HTTP {_code}")
+            return "fallback ok", []
+
+        answer, _ = run(
+            call_ai_provider(
+                msg=None,
+                system_prompt="system",
+                prompt="hello",
+                provider_chain=[_provider("openai", "openai"), _provider("gemini", "gemini")],
+                executor=fail_fast,
+                max_retries=3,
+                global_timeout_seconds=30.0,
+            )
+        )
+        assert answer == "fallback ok"
+        assert seen == ["openai", "gemini"]
+
+    # 503 retries cleanly with backoff and without mutating the user prompt.
+    prompts: list[str] = []
+
+    async def transient_503(_provider, _msg, _sys, prompt, _platform, **_kwargs):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            raise _StatusError(503, "Service Unavailable")
+        return "recovered", []
+
+    answer, _ = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("openai", "openai")],
+            executor=transient_503,
+            max_retries=3,
+            global_timeout_seconds=30.0,
+        )
+    )
+    assert answer == "recovered"
+    assert prompts == ["hello", "hello"]
+    assert sleeps == [0.5]
+
+
+def test_openai_semaphore_wait_respects_active_generation_budget(monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from shin_ai.providers import openai_compatible
+    from shin_ai.providers.budget import ProviderBudget, bind_budget
+    from shin_ai.settings import ProviderSettings
+
+    cfg = ProviderSettings(
+        name="limited",
+        type="openai",
+        base_url="https://example.invalid/v1",
+        api_key="k",
+        model="m",
+        concurrency=1,
+    )
+    sem = asyncio.Semaphore(1)
+    monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=sem))
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=SimpleNamespace()))
+
+    async def scenario() -> None:
+        await sem.acquire()
+        try:
+            now = 0.0
+            budget = ProviderBudget(lambda: now, 0.05, 5.0)
+            with bind_budget(budget):
+                try:
+                    await openai_compatible.openai_provider(cfg, "system", "prompt")
+                except TimeoutError:
+                    pass
+                else:
+                    raise AssertionError("Expected TimeoutError when semaphore wait exceeds budget")
+        finally:
+            sem.release()
+
+    run(scenario())
