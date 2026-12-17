@@ -511,7 +511,7 @@ def test_invalid_request_moves_to_next_model_without_cooling_pool(stub_gemini):
     attempts = stub_gemini(generate)
     asyncio.run(gemini_api("system", "prompt", scheduler=scheduler))
     assert len(attempts) == 2
-    assert asyncio.run(scheduler.health_snapshot())["models"]["model-a"]["eligible_keys"] == 20
+    assert asyncio.run(scheduler.health_snapshot()).models["model-a"].eligible_keys == 20
 
 
 @pytest.mark.parametrize("error", ["503 UNAVAILABLE", "429 quota"])

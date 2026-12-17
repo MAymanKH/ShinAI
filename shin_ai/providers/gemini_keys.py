@@ -107,47 +107,48 @@ def _label(value: str) -> str:
     return " ".join(value.split()).replace("`", "'")[:160]
 
 
-def _format_model_health(snapshot: dict, detailed: bool) -> list[list[str]]:
+def _format_model_health(snapshot, detailed: bool) -> list[list[str]]:
     lines = []
-    models = snapshot["models"]
-    order = snapshot["model_order"]
-    unavailable = [name for name, data in models.items() if not data["available"]]
+    models = snapshot.models
+    order = list(snapshot.model_order)
+    unavailable = [name for name, data in models.items() if name not in order]
     for rank, model in enumerate(order + unavailable, 1):
         data = models[model]
-        pairs = data["pairs"]
-        eligible = [pair for pair in pairs if pair["eligible"]]
-        healthy = sum(pair["status"] == "healthy" for pair in eligible)
-        unknown = sum(pair["status"] == "unknown" for pair in eligible)
-        busy = sum(pair["busy"] for pair in pairs)
-        cooling = sum(pair["cooling"] for pair in pairs)
-        priority = f"#{rank}" if eligible else "unavailable"
-        if any(pair["slow"] for pair in eligible):
+        if data.available:
+            priority = f"#{rank}"
+        elif data.busy_keys:
+            priority = "busy"
+        else:
+            priority = "unavailable"
+        if data.slow:
             priority += " · slow"
         summary = (
             f"Model: {_label(model)} ({priority})\n"
-            f"Eligible keys: {len(eligible)}/{data['total_keys']} | Busy: {busy} | Cooling: {cooling}\n"
-            f"  Last OK: {healthy} | Unknown: {unknown} | Retryable: {len(eligible) - healthy - unknown}"
+            f"Eligible keys: {data.eligible_keys}/{data.total_keys}"
+            f" | Busy: {data.busy_keys} | Cooling: {data.cooling_keys}\n"
+            f"  Last OK: {data.healthy_keys} | Unknown: {data.unknown_keys}"
+            f" | Retryable: {data.retryable_keys}"
         )
         model_lines = [summary]
         if detailed:
-            for pair in pairs:
-                if pair["busy"]:
+            for pair in data.pairs:
+                if pair.busy:
                     reason = "busy"
-                elif pair["cooling"]:
-                    expiry = pair["cooldown_until"]
+                elif pair.cooling:
+                    expiry = pair.cooldown_until
                     when = (
                         datetime.fromtimestamp(expiry, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
                         if expiry
                         else None
                     )
-                    reason = pair["status"] + (f" until {when}" if when else " (temporary)")
-                elif pair["slow"]:
+                    reason = pair.status + (f" until {when}" if when else " (temporary)")
+                elif pair.slow:
                     reason = "slow, eligible"
-                elif pair["status"] not in {"unknown", "healthy"}:
-                    reason = f"retryable after {pair['status']}"
+                elif pair.status not in {"unknown", "healthy"}:
+                    reason = f"retryable after {pair.status}"
                 else:
                     continue
-                model_lines.append(f"• {_label(pair['key'])}: {reason}")
+                model_lines.append(f"• {_label(pair.key)}: {reason}")
         lines.append(model_lines)
     return lines
 

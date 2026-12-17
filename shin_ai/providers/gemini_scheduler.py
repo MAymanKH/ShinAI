@@ -5,17 +5,71 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import datetime, timedelta, timezone
 
 from dateutil.tz import gettz
 
 from shin_ai.coordination.store import CoordinationStore
 from shin_ai.providers.gemini_errors import GeminiFailure, GeminiFailureKind
+
+_QUERY_KEY_RE = re.compile(r"([?&]key=)[^&\s\"']+")
+_API_KEY_TOKEN_RE = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
+
+
+def _redact_secrets(message: str, secrets: Iterable[str]) -> str:
+    redacted = message
+    for secret in secrets:
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _QUERY_KEY_RE.sub(r"\1[REDACTED]", redacted)
+    return _API_KEY_TOKEN_RE.sub("[REDACTED]", redacted)
+
+
+@dataclass(frozen=True, slots=True)
+class PairSnapshot:
+    key: str
+    status: str
+    eligible: bool
+    busy: bool
+    cooling: bool
+    cooldown_until: float
+    last_error: str | None
+    slow: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ModelHealthSnapshot:
+    model: str
+    pairs: tuple[PairSnapshot, ...]
+    total_keys: int
+    eligible_keys: int
+    busy_keys: int
+    cooling_keys: int
+    healthy_keys: int
+    unknown_keys: int
+    retryable_keys: int
+    slow: bool
+
+    @property
+    def available(self) -> bool:
+        return self.eligible_keys > 0
+
+    @property
+    def has_active_keys(self) -> bool:
+        return self.eligible_keys > 0 or self.busy_keys > 0
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulerHealthSnapshot:
+    models: dict[str, ModelHealthSnapshot]
+    total_keys: int
+    model_order: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,27 +198,28 @@ class GeminiScheduler:
     async def model_order(self) -> list[str]:
         """Try unaffected models first. A service failure never disables other keys."""
         snapshot = await self.health_snapshot()
-        return snapshot["model_order"]
+        return list(snapshot.model_order)
 
     @staticmethod
-    def _model_order(models: dict[str, Any]) -> list[str]:
-        ready, limited, degraded = [], [], []
+    def _model_order(models: dict[str, ModelHealthSnapshot]) -> tuple[str, ...]:
+        ready, limited, degraded, busy_only = [], [], [], []
         for model, state in models.items():
-            if not state["available"]:
+            if not state.has_active_keys:
                 continue
-            cooling = {pair["status"] for pair in state["pairs"] if pair["cooling"]}
-            eligible = [pair for pair in state["pairs"] if pair["eligible"]]
-            if cooling & {GeminiFailureKind.TRANSIENT, GeminiFailureKind.TIMEOUT} or any(
-                pair["slow"] for pair in eligible
-            ):
+            if not state.available:
+                busy_only.append(model)
+                continue
+            cooling = {pair.status for pair in state.pairs if pair.cooling}
+            active = [pair for pair in state.pairs if not pair.cooling]
+            if cooling & {GeminiFailureKind.TRANSIENT, GeminiFailureKind.TIMEOUT} or state.slow:
                 degraded.append(model)
             elif GeminiFailureKind.RATE_LIMIT in cooling and not any(
-                pair["status"] == "healthy" for pair in eligible
+                pair.status == "healthy" for pair in active
             ):
                 limited.append(model)
             else:
                 ready.append(model)
-        return ready + limited + degraded
+        return tuple(ready + limited + degraded + busy_only)
 
     async def reserve(
         self,
@@ -219,7 +274,8 @@ class GeminiScheduler:
 
     def _cooldown_seconds(self, failure: GeminiFailure, failures: int) -> float:
         if failure.daily_quota:
-            now = datetime.fromtimestamp(self.clock(), gettz("America/Los_Angeles"))
+            pacific = gettz("America/Los_Angeles") or timezone(timedelta(hours=-8))
+            now = datetime.fromtimestamp(self.clock(), pacific)
             reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
             return max(reset.timestamp() - now.timestamp(), failure.retry_after_seconds or 0.0)
         if failure.retry_after_seconds is not None:
@@ -262,11 +318,12 @@ class GeminiScheduler:
         previous = await self.pair_health(reservation.model, reservation.key_name)
         failures = previous.consecutive_failures + 1
         cooldown = self._cooldown_seconds(failure, failures)
+        safe_error = _redact_secrets(failure.message, (reservation.api_key, *self.keys.values()))[:200]
         health = PairHealth(
             status=failure.kind.value,
             cooldown_until=self.clock() + cooldown,
             consecutive_failures=failures,
-            last_error=failure.message[:200],
+            last_error=safe_error,
             last_success_at=previous.last_success_at,
         )
         await self.store.set(
@@ -288,7 +345,7 @@ class GeminiScheduler:
             expected_value=reservation.token,
         )
 
-    async def health_snapshot(self) -> dict[str, Any]:
+    async def health_snapshot(self) -> SchedulerHealthSnapshot:
         """Read leases and cooldowns without claiming keys or advancing cursors."""
         state_keys = []
         for key_name in self.keys:
@@ -304,9 +361,9 @@ class GeminiScheduler:
             if (key := self._key_health_key(name)) in state
         }
 
-        models: dict[str, Any] = {}
+        models: dict[str, ModelHealthSnapshot] = {}
         for model in self.models:
-            pairs = []
+            pairs: list[PairSnapshot] = []
             for name in self.keys:
                 health = PairHealth.decode(state.get(self._pair_key("health", model, name)))
                 key_block = disabled.get(name)
@@ -321,22 +378,34 @@ class GeminiScheduler:
                     status = "authentication"
                     health = key_block
                 pairs.append(
-                    {
-                        "key": name,
-                        "status": status,
-                        "eligible": not cooling and not busy,
-                        "busy": busy,
-                        "cooling": cooling,
-                        "cooldown_until": health.cooldown_until if cooling else 0.0,
-                        "last_error": health.last_error,
-                        "slow": health.slow_until > now,
-                    }
+                    PairSnapshot(
+                        key=name,
+                        status=status,
+                        eligible=not cooling and not busy,
+                        busy=busy,
+                        cooling=cooling,
+                        cooldown_until=health.cooldown_until if cooling else 0.0,
+                        last_error=health.last_error,
+                        slow=health.slow_until > now,
+                    )
                 )
-            available = sum(pair["eligible"] for pair in pairs)
-            models[model] = {
-                "available": available > 0,
-                "eligible_keys": available,
-                "total_keys": len(self.keys),
-                "pairs": pairs,
-            }
-        return {"models": models, "total_keys": len(self.keys), "model_order": self._model_order(models)}
+            eligible = [pair for pair in pairs if pair.eligible]
+            healthy = sum(pair.status == "healthy" for pair in eligible)
+            unknown = sum(pair.status == "unknown" for pair in eligible)
+            models[model] = ModelHealthSnapshot(
+                model=model,
+                pairs=tuple(pairs),
+                total_keys=len(self.keys),
+                eligible_keys=len(eligible),
+                busy_keys=sum(pair.busy for pair in pairs),
+                cooling_keys=sum(pair.cooling for pair in pairs),
+                healthy_keys=healthy,
+                unknown_keys=unknown,
+                retryable_keys=len(eligible) - healthy - unknown,
+                slow=any(pair.slow for pair in pairs if not pair.cooling),
+            )
+        return SchedulerHealthSnapshot(
+            models=models,
+            total_keys=len(self.keys),
+            model_order=self._model_order(models),
+        )
