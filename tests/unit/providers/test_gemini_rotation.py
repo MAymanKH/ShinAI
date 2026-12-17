@@ -1605,3 +1605,43 @@ async def test_post_tool_error_without_active_lease_keeps_healthy_key_available(
     assert answer == "resumed after glitch"
     assert calls == [1, 3]
     assert (await scheduler.pair_health("m", "k")).status == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_gemini_hides_fallback_reserve_from_nested_calls_and_restores_on_exit(monkeypatch):
+    from shin_ai.providers.budget import ProviderBudget, bind_budget, current_budget
+
+    clock = FakeMonotonic()
+    seen_remaining: list[float] = []
+
+    async def tool(*args, **kwargs):
+        active = current_budget()
+        assert active is not None
+        seen_remaining.append(active.remaining())
+        clock.advance(4.0)
+        return "result", None
+
+    async def generate(*, contents, **kwargs):
+        clock.advance(3.0)
+        if len(contents) == 1:
+            return _history_tool_request()
+        return SimpleNamespace(text="done", function_calls=None)
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    monkeypatch.setattr(gemini_module, "_dispatch_gemini_tool", tool)
+
+    parent = ProviderBudget(clock, 40.0, 12.0, quota_retry_remaining=0.0)
+    with bind_budget(parent):
+        answer, _ = await gemini_api(
+            "system",
+            "prompt",
+            scheduler=_scheduler(1, ("m",)),
+            rotation_budget_seconds=15.0,
+            clock=clock,
+        )
+        # Fallback reserve (25s) restored; only the 6s of generation counted, not the 4s local tool.
+        assert parent.remaining() == pytest.approx(34.0)
+
+    assert answer == "done"
+    assert seen_remaining == [pytest.approx(12.0)]

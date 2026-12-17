@@ -128,7 +128,7 @@ def _is_gemini_3_or_4(model: str) -> bool:
 class _GenerationBudget:
     shared: ProviderBudget
     turn_timeout: float
-    reserved: float = 0.0
+    has_fallback: bool = False
     requests: int = 0
     failed_request_seconds: float = 0.0
 
@@ -137,7 +137,7 @@ class _GenerationBudget:
         return self.shared.clock
 
     def remaining(self) -> float:
-        return self.shared.remaining() - self.reserved
+        return self.shared.remaining()
 
 
 _retry_sleep = asyncio.sleep
@@ -227,7 +227,7 @@ class _BusyWait:
         if self.remaining is None:
             if preflight:
                 self.remaining = min(0.5, available * 0.25)
-            elif budget.reserved > 0:
+            elif budget.has_fallback:
                 self.remaining = min(2.0, available * 0.25)
             else:
                 self.remaining = min(6.0, available * 0.5)
@@ -344,85 +344,85 @@ async def gemini_api(
         )
     reserved = max(0.0, shared.remaining() - rotation_budget)
     allowance_at_start = shared.quota_retry_remaining
-    models = deque(await scheduler.model_order()) if shared.remaining() - reserved > 0 else deque()
-    # Cap a single turn at half the rotation budget when multiple models exist so
-    # one hung call still leaves time for an alternative without slicing chat
-    # timeouts below the slow-model threshold on multi-provider pools.
-    turn_cap = rotation_budget / 2 if len(models) > 1 else rotation_budget
-    budget = _GenerationBudget(
-        shared=shared,
-        turn_timeout=min(attempt_timeout, turn_cap),
-        reserved=reserved,
-    )
-    failed_keys = {model: set() for model in models}
-    initial_model_count = len(models)
-    retry_tokens: dict[str, str] = {}
-    transient_backed_off: set[str] = set()
-    deferred: list[str] = []
-    busy_wait = _BusyWait()
-    service_failures = Counter()
-    conversations: dict[str, _Conversation] = {}
-    last_exception = None
-    stage = "preflight" if preflight else ("image" if media_list else "chat")
-    provider_name = provider.name if provider else "gemini"
-    thinking_level = "low" if preflight else (getattr(provider, "thinking_level", "low") or "low")
+    with bind_budget(shared, reserved=reserved):
+        models = deque(await scheduler.model_order()) if shared.remaining() > 0 else deque()
+        # Cap a single turn at half the rotation budget when multiple models exist so
+        # one hung call still leaves time for an alternative without slicing chat
+        # timeouts below the slow-model threshold on multi-provider pools.
+        turn_cap = rotation_budget / 2 if len(models) > 1 else rotation_budget
+        budget = _GenerationBudget(
+            shared=shared,
+            turn_timeout=min(attempt_timeout, turn_cap),
+            has_fallback=reserved > 0,
+        )
+        failed_keys = {model: set() for model in models}
+        initial_model_count = len(models)
+        retry_tokens: dict[str, str] = {}
+        transient_backed_off: set[str] = set()
+        deferred: list[str] = []
+        busy_wait = _BusyWait()
+        service_failures = Counter()
+        conversations: dict[str, _Conversation] = {}
+        last_exception = None
+        stage = "preflight" if preflight else ("image" if media_list else "chat")
+        provider_name = provider.name if provider else "gemini"
+        thinking_level = "low" if preflight else (getattr(provider, "thinking_level", "low") or "low")
 
-    while budget.remaining() > 0:
-        if not models:
-            if not deferred or not await busy_wait.pause(budget, preflight=preflight):
-                break
+        while budget.remaining() > 0:
+            if not models:
+                if not deferred or not await busy_wait.pause(budget, preflight=preflight):
+                    break
+                models.extend(deferred)
+                deferred.clear()
+                continue
+
+            model = models.popleft()
+            if model in retry_tokens and model not in transient_backed_off:
+                transient_backed_off.add(model)
+                backoff = min(0.5, budget.remaining() * 0.2)
+                if backoff > 0:
+                    await _retry_sleep(backoff)
+                if budget.remaining() <= 0:
+                    break
+            reservation = await scheduler.try_reserve(
+                model,
+                excluded_keys=failed_keys[model],
+                retry_token=retry_tokens.get(model),
+            )
+            if reservation is ReservationMiss.BUSY:
+                deferred.append(model)
+                continue
+            if reservation is ReservationMiss.UNAVAILABLE:
+                continue
+            # Recheck leases after another attempt, never spin on an all-busy pool.
             models.extend(deferred)
             deferred.clear()
-            continue
-
-        model = models.popleft()
-        if model in retry_tokens and model not in transient_backed_off:
-            transient_backed_off.add(model)
-            backoff = min(0.5, budget.remaining() * 0.2)
-            if backoff > 0:
-                await _retry_sleep(backoff)
-            if budget.remaining() <= 0:
-                break
-        reservation = await scheduler.try_reserve(
-            model,
-            excluded_keys=failed_keys[model],
-            retry_token=retry_tokens.get(model),
-        )
-        if reservation is ReservationMiss.BUSY:
-            deferred.append(model)
-            continue
-        if reservation is ReservationMiss.UNAVAILABLE:
-            continue
-        # Recheck leases after another attempt, never spin on an all-busy pool.
-        models.extend(deferred)
-        deferred.clear()
-        lease = _LeaseSlot(
-            scheduler=scheduler,
-            model=model,
-            reservation=reservation,
-            last_key=reservation.key_name,
-            failed_keys=failed_keys[model],
-        )
-        conversation = conversations.get(model)
-        budget.failed_request_seconds = 0.0
-        previous_turn = conversation.turn if conversation else 0
-        resuming_vision = conversation is not None and conversation.pending_vision is not None
-        try:
-            # Tool results and signed model turns can be reused on a new key
-            # for this model, but must never be sent to a different model.
-            if conversation is None:
-                conversation = _Conversation(_build_gemini_contents(prompt, media_list))
-                conversations[model] = conversation
-            config = _build_gemini_config(
-                system_prompt,
-                model,
-                tool_context,
-                allow_tools=allow_tools,
-                image_analysis=bool(media_list),
-                preflight=preflight,
-                thinking_level=thinking_level,
+            lease = _LeaseSlot(
+                scheduler=scheduler,
+                model=model,
+                reservation=reservation,
+                last_key=reservation.key_name,
+                failed_keys=failed_keys[model],
             )
-            with bind_budget(shared):
+            conversation = conversations.get(model)
+            budget.failed_request_seconds = 0.0
+            previous_turn = conversation.turn if conversation else 0
+            resuming_vision = conversation is not None and conversation.pending_vision is not None
+            try:
+                # Tool results and signed model turns can be reused on a new key
+                # for this model, but must never be sent to a different model.
+                if conversation is None:
+                    conversation = _Conversation(_build_gemini_contents(prompt, media_list))
+                    conversations[model] = conversation
+                config = _build_gemini_config(
+                    system_prompt,
+                    model,
+                    tool_context,
+                    allow_tools=allow_tools,
+                    image_analysis=bool(media_list),
+                    preflight=preflight,
+                    thinking_level=thinking_level,
+                )
                 response, pending_actions = await _run_gemini_generation_loop(
                     _get_genai_client(reservation.api_key),
                     model,
@@ -436,101 +436,101 @@ async def gemini_api(
                     lease=lease,
                     preflight=preflight,
                 )
-            response_text = _extract_gemini_text(response)
-            if not response_text and not pending_actions:
-                raise RuntimeError("Gemini response contained neither text nor pending actions")
+                response_text = _extract_gemini_text(response)
+                if not response_text and not pending_actions:
+                    raise RuntimeError("Gemini response contained neither text nor pending actions")
 
-            await lease.succeeded()
-            record_provider_execution(provider_name, model)
-            logger.info(
-                "Gemini answered — model=%s key=%s requests=%d",
-                model,
-                lease.key_name,
-                budget.requests,
-                extra={
-                    "event_name": "provider.pair",
-                    "event_fields": {"model": model, "requests": budget.requests, "stage": stage},
-                },
-            )
-            _flush_pending_vision(conversations, fallback_error=last_exception)
-            return response_text, pending_actions
-        except asyncio.CancelledError:
-            await lease.release()
-            raise
-        except _LeaseUnavailableError:
-            if conversation is not None:
-                _flush_pending_vision({model: conversation}, fallback_error=last_exception)
-            logger.info(
-                "Gemini lease unavailable after tool — model=%s requests=%d",
-                model,
-                budget.requests,
-                extra={"event_name": "provider.retry"},
-            )
-            continue
-        except Exception as error:
-            last_exception = error
-            failure = classify_gemini_error(error)
-            if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
-                shared.credit_quota_rejection(budget.failed_request_seconds)
-            requeued = False
-            if failure.kind == GeminiFailureKind.INVALID_REQUEST:
-                # An unsupported parameter or model won't improve on key #20.
+                await lease.succeeded()
+                record_provider_execution(provider_name, model)
+                logger.info(
+                    "Gemini answered — model=%s key=%s requests=%d",
+                    model,
+                    lease.key_name,
+                    budget.requests,
+                    extra={
+                        "event_name": "provider.pair",
+                        "event_fields": {"model": model, "requests": budget.requests, "stage": stage},
+                    },
+                )
+                _flush_pending_vision(conversations, fallback_error=last_exception)
+                return response_text, pending_actions
+            except asyncio.CancelledError:
                 await lease.release()
-            else:
-                retry_token = await lease.record_failure(failure)
-                if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
-                    service_failures[model] += 1
-                if len(failed_keys[model]) < len(scheduler.keys) and service_failures[model] < 2:
-                    requeued = True
-                    if (
-                        failure.kind == GeminiFailureKind.RATE_LIMIT
-                        and conversation
-                        and (
-                            conversation.turn > previous_turn
-                            or (conversation.pending_vision and not resuming_vision)
-                        )
+                raise
+            except _LeaseUnavailableError:
+                if conversation is not None:
+                    _flush_pending_vision({model: conversation}, fallback_error=last_exception)
+                logger.info(
+                    "Gemini lease unavailable after tool — model=%s requests=%d",
+                    model,
+                    budget.requests,
+                    extra={"event_name": "provider.retry"},
+                )
+                continue
+            except Exception as error:
+                last_exception = error
+                failure = classify_gemini_error(error)
+                if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
+                    shared.credit_quota_rejection(budget.failed_request_seconds)
+                requeued = False
+                if failure.kind == GeminiFailureKind.INVALID_REQUEST:
+                    # An unsupported parameter or model won't improve on key #20.
+                    await lease.release()
+                else:
+                    retry_token = await lease.record_failure(failure)
+                    if failure.kind not in {GeminiFailureKind.RATE_LIMIT, GeminiFailureKind.AUTHENTICATION}:
+                        service_failures[model] += 1
+                    if len(failed_keys[model]) < len(scheduler.keys) and service_failures[model] < 2:
+                        requeued = True
+                        if (
+                            failure.kind == GeminiFailureKind.RATE_LIMIT
+                            and conversation
+                            and (
+                                conversation.turn > previous_turn
+                                or (conversation.pending_vision and not resuming_vision)
+                            )
+                        ):
+                            # Reuse a tool turn or a downloaded image once before switching models.
+                            models.appendleft(model)
+                        else:
+                            models.append(model)
+                    elif (
+                        len(scheduler.keys) == 1
+                        and retry_token is not None
+                        and not preflight
+                        and service_failures[model] < 2
+                        and model not in retry_tokens
+                        and (initial_model_count == 1 or not budget.has_fallback)
+                        and budget.remaining() > 2.0
                     ):
-                        # Reuse a tool turn or a downloaded image once before switching models.
-                        models.appendleft(model)
-                    else:
+                        requeued = True
+                        failed_keys[model].clear()
+                        retry_tokens[model] = retry_token
                         models.append(model)
-                elif (
-                    len(scheduler.keys) == 1
-                    and retry_token is not None
-                    and not preflight
-                    and service_failures[model] < 2
-                    and model not in retry_tokens
-                    and (initial_model_count == 1 or budget.reserved == 0.0)
-                    and budget.remaining() > 2.0
-                ):
-                    requeued = True
-                    failed_keys[model].clear()
-                    retry_tokens[model] = retry_token
-                    models.append(model)
-            if not requeued and conversation is not None:
-                _flush_pending_vision({model: conversation}, fallback_error=error)
-            logger.info(
-                "Gemini failure — model=%s key=%s reason=%s status=%s requests=%d",
-                model,
-                lease.key_name,
-                failure.kind.value,
-                failure.status_code,
+                if not requeued and conversation is not None:
+                    _flush_pending_vision({model: conversation}, fallback_error=error)
+                logger.info(
+                    "Gemini failure — model=%s key=%s reason=%s status=%s requests=%d",
+                    model,
+                    lease.key_name,
+                    failure.kind.value,
+                    failure.status_code,
+                    budget.requests,
+                    extra={"event_name": "provider.retry"},
+                )
+
+        _flush_pending_vision(conversations, fallback_error=last_exception)
+
+        if budget.remaining() <= 0:
+            logger.warning(
+                "Gemini generation budget exhausted — budget=%.2fs quota_credit=%.2fs requests=%d",
+                rotation_budget,
+                allowance_at_start - shared.quota_retry_remaining,
                 budget.requests,
-                extra={"event_name": "provider.retry"},
+                extra={"event_name": "provider.deadline"},
             )
-
-    _flush_pending_vision(conversations, fallback_error=last_exception)
-
-    if budget.remaining() <= 0:
-        logger.warning(
-            "Gemini generation budget exhausted — budget=%.2fs quota_credit=%.2fs requests=%d",
-            rotation_budget,
-            allowance_at_start - shared.quota_retry_remaining,
-            budget.requests,
-            extra={"event_name": "provider.deadline"},
-        )
-        if last_exception is None:
-            raise TimeoutError("Gemini generation budget exhausted")
+            if last_exception is None:
+                raise TimeoutError("Gemini generation budget exhausted")
     if last_exception:
         raise last_exception
     raise RuntimeError("No eligible Gemini key/model pair is currently available")
