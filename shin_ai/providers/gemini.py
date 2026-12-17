@@ -23,7 +23,7 @@ from shin_ai.core.chat_tools import (
     tools_for_context,
 )
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.providers.budget import current_budget, provider_time
+from shin_ai.providers.budget import ProviderBudget, current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
     GeminiFailureKind,
     classify_gemini_error,
@@ -126,6 +126,7 @@ class _GenerationBudget:
     turn_timeout: float
     clock: Callable[[], float] = time.monotonic
     requests: int = 0
+    failed_request_seconds: float = 0.0
 
     def remaining(self) -> float:
         return self.deadline - self.clock()
@@ -179,7 +180,7 @@ async def gemini_api(
                        Each turn is also bounded by the remaining budget. Defaults to
                        ai.timeout_seconds.
         rotation_budget_seconds: Ceiling on the *generation* time this call may
-                       spend in total. Defaults to ai.global_timeout_seconds.
+                       spend before any quota retry allowance. Defaults to ai.global_timeout_seconds.
 
     Returns:
         (response_text, pending_actions) where pending_actions is a list of
@@ -204,8 +205,12 @@ async def gemini_api(
     shared = current_budget()
     now_clock = clock or (shared.clock if shared else time.monotonic)
     deadline = now_clock() + rotation_budget
-    if shared:
-        deadline = min(deadline, shared.deadline)
+    if shared is None:
+        shared = ProviderBudget(
+            now_clock, deadline, attempt_timeout, quota_retry_remaining=ai_settings.quota_retry_seconds
+        )
+    allowance_at_start = shared.quota_retry_remaining
+    deadline = min(deadline, shared.deadline)
     models = deque(await scheduler.model_order())
     # Cap a single turn at half the rotation budget when multiple models exist so
     # one hung call still leaves time for an alternative without slicing chat
@@ -236,6 +241,7 @@ async def gemini_api(
         deferred.clear()
         tried[model].add(reservation.key_name)
         conversation = conversations.get(model)
+        budget.failed_request_seconds = 0.0
         previous_turn = conversation.turn if conversation else 0
         resuming_vision = conversation is not None and conversation.pending_vision is not None
         try:
@@ -287,6 +293,8 @@ async def gemini_api(
         except Exception as error:
             last_exception = error
             failure = classify_gemini_error(error)
+            if failure.kind == GeminiFailureKind.RATE_LIMIT and stage == "chat":
+                budget.deadline += shared.credit_quota_rejection(budget.failed_request_seconds)
             if failure.kind == GeminiFailureKind.INVALID_REQUEST:
                 # An unsupported parameter or model won't improve on key #20.
                 await reservation.release()
@@ -319,8 +327,9 @@ async def gemini_api(
 
     if budget.remaining() <= 0:
         logger.warning(
-            "Gemini generation budget exhausted — budget=%.2fs requests=%d",
+            "Gemini generation budget exhausted — budget=%.2fs quota_credit=%.2fs requests=%d",
             rotation_budget,
+            allowance_at_start - shared.quota_retry_remaining,
             budget.requests,
             extra={"event_name": "provider.deadline"},
         )
@@ -449,7 +458,12 @@ async def _run_gemini_generation_loop(
             contents=request_contents,
             config=request_config,
         )
-        return await asyncio.wait_for(call, timeout=timeout)
+        started = budget.clock()
+        try:
+            return await asyncio.wait_for(call, timeout=timeout)
+        except Exception:
+            budget.failed_request_seconds = budget.clock() - started
+            raise
 
     async def prepare_image(question: str, images: list[dict]) -> str:
         if _is_gemini_3_or_4(model) and all(

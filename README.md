@@ -535,6 +535,12 @@ compatible with the Whisper decoder.
   6 seconds for speculative preflight. Local tools such as Whisper have their own
   limits, so an interaction that needs tools can take longer. A Gemini image
   request inside an OpenAI-compatible tool uses the remaining generation time.
+- Gemini chat can recover time spent waiting for quota rejections, up to
+  `ai.quota_retry_seconds` across the whole provider chain. With the default
+  allowance of 12 seconds, the 45-second generation budget can reach 57 seconds.
+  Set the allowance to zero to keep the original deadline. Preflight and
+  standalone image requests receive no extension. A slow outage can still
+  exhaust the budget before all pairs are tried.
 - Each Gemini provider gets one rotation and a share of the remaining budget.
   Unused time passes to the next provider. `ai.max_retries` controls attempts
   for OpenAI-compatible providers.

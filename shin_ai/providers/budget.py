@@ -13,7 +13,15 @@ class ProviderBudget:
     clock: Callable[[], float]
     deadline: float
     turn_timeout: float
+    quota_retry_remaining: float = 0.0
     local_started: float | None = None
+
+    def credit_quota_rejection(self, seconds: float) -> float:
+        """Return only the rejected generation time covered by this chain's allowance."""
+        credit = min(self.quota_retry_remaining, max(0.0, seconds))
+        self.quota_retry_remaining -= credit
+        self.deadline += credit
+        return credit
 
     def remaining(self) -> float:
         now = self.clock() if self.local_started is None else self.local_started

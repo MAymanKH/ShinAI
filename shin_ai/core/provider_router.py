@@ -51,7 +51,12 @@ async def call_ai_provider(
     )
     execute = executor or execute_provider_once
     last_error: BaseException | None = None
-    budget = ProviderBudget(clock, clock() + global_timeout_seconds, attempt_timeout_seconds)
+    budget = ProviderBudget(
+        clock,
+        clock() + global_timeout_seconds,
+        attempt_timeout_seconds,
+        quota_retry_remaining=0.0 if preflight else ai.quota_retry_seconds,
+    )
 
     for index, provider in enumerate(chain):
         if budget.remaining() <= 0:

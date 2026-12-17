@@ -34,6 +34,7 @@ def test_parse_config_applies_stable_defaults() -> None:
     assert config.ai.timeout_seconds == 12
     assert config.ai.max_retries == 3
     assert config.ai.global_timeout_seconds == 45
+    assert config.ai.quota_retry_seconds == 12
     assert config.ai.preflight_timeout_seconds == 6
     assert config.ai.providers["gemini"].thinking_level == "low"
     assert config.random_trigger_probability == 0.05
@@ -138,4 +139,12 @@ def test_parse_config_validates_gemini_thinking_level() -> None:
 
     raw["ai"]["providers"][0]["thinking_level"] = "turbo"
     with pytest.raises(ValueError, match="thinking_level"):
+        _parse_config(raw)
+
+
+@pytest.mark.parametrize("seconds", [-1, float("inf"), float("nan")])
+def test_quota_allowance_must_be_finite_and_nonnegative(seconds):
+    raw = _minimal_config()
+    raw["ai"]["quota_retry_seconds"] = seconds
+    with pytest.raises(ValueError, match="quota_retry_seconds"):
         _parse_config(raw)

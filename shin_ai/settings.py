@@ -20,6 +20,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 
 
+DEFAULT_QUOTA_RETRY_SECONDS = 12.0
 ThinkingLevel = Literal["minimal", "low", "medium", "high"]
 _VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
 
@@ -71,6 +72,7 @@ class AISettings:
     fallbacks: tuple[str, ...]
     rotation: str
     preflight: PreflightSettings = field(default_factory=PreflightSettings)
+    quota_retry_seconds: float = DEFAULT_QUOTA_RETRY_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -865,7 +867,12 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     if rotation not in {"failover", "round_robin"}:
         raise ValueError(f"ai.rotation must be 'failover' or 'round_robin', got '{rotation}'.")
     preflight = _parse_preflight(ai_raw.get("preflight"), providers)
+    quota_raw = ai_raw.get("quota_retry_seconds")
+    quota_retry_seconds = DEFAULT_QUOTA_RETRY_SECONDS if quota_raw is None else float(quota_raw)
+    if not math.isfinite(quota_retry_seconds) or quota_retry_seconds < 0:
+        raise ValueError("ai.quota_retry_seconds must be a finite non-negative number.")
     ai = AISettings(
+        quota_retry_seconds=quota_retry_seconds,
         timeout_seconds=_positive_float(
             ai_raw.get("timeout_seconds"), name="ai.timeout_seconds", default=12.0
         ),

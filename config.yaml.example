@@ -205,6 +205,9 @@ ai:
   max_retries: 3
   # Shared provider budget in seconds. Gemini excludes time in local tools.
   global_timeout_seconds: 45.0
+  # Extra time for Gemini chat requests rejected for quota, shared across all
+  # providers. Set to 0 for a strict global budget. Preflight gets no extra time.
+  quota_retry_seconds: 12.0
   # Budget for the speculative pre-flight check — decides whether a message
   # following the bot's own is actually aimed at it.
   # Capped separately. On failure the bot stays silent.

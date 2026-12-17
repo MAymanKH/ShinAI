@@ -829,3 +829,75 @@ async def test_vision_quota_rotates_the_reserved_pair_without_replaying_tools(mo
     assert calls == ["secret-1", "secret-1", "secret-2", "secret-3", "secret-3"]
     load.assert_awaited_once()
     assert (await scheduler.health_snapshot()).models["older"].cooling_keys == 2
+
+
+@pytest.mark.asyncio
+async def test_slow_quota_rejections_can_reach_the_last_pair(monkeypatch):
+    clock = FakeMonotonic()
+    attempted = set()
+
+    def client(key):
+        async def generate_content(*, model, **kwargs):
+            attempted.add((key, model))
+            if len(attempted) == 80:
+                clock.advance(6)
+                return SimpleNamespace(text="last pair", function_calls=None)
+            clock.advance(0.625)
+            raise RuntimeError("429 quota")
+
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+
+    monkeypatch.setattr(gemini_module, "_get_genai_client", client)
+    answer, _ = await gemini_api(
+        "system",
+        "hello",
+        scheduler=_scheduler(20, ("a", "b", "c", "d")),
+        rotation_budget_seconds=45,
+        clock=clock,
+    )
+    assert answer == "last pair"
+    assert clock() == 55.375
+
+
+@pytest.mark.parametrize(
+    ("preflight", "allowance", "expected"), [(False, 2, 12), (False, 0, 10), (True, 2, 10)]
+)
+@pytest.mark.asyncio
+async def test_quota_allowance_is_shared_across_providers_and_disabled_for_preflight(
+    preflight, allowance, expected, monkeypatch, override_settings
+):
+    from shin_ai.core import provider_router
+
+    clock = FakeMonotonic()
+    override_settings(provider_router, "ai", quota_retry_seconds=allowance)
+    providers = [
+        ProviderSettings(
+            name=name, type="gemini", models=(name,), api_keys={str(i): f"{name}-{i}" for i in range(20)}
+        )
+        for name in ("primary", "fallback")
+    ]
+    store = InMemoryCoordinationStore()
+    monkeypatch.setattr(
+        gemini_module, "get_gemini_scheduler", lambda p: GeminiScheduler(p.api_keys, p.models, store)
+    )
+    attempts = []
+
+    async def generate_content(*, model, **kwargs):
+        attempts.append(model)
+        clock.advance(1)
+        raise RuntimeError("429 quota")
+
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
+    monkeypatch.setattr(gemini_module, "_get_genai_client", lambda _: client)
+    answer, _ = await provider_router.call_ai_provider(
+        msg=_message(),
+        system_prompt="system",
+        prompt="hello",
+        provider_chain=providers,
+        preflight=preflight,
+        global_timeout_seconds=10,
+        clock=clock,
+    )
+    assert answer is None
+    assert clock() == expected
+    assert attempts.count("fallback") == 5
