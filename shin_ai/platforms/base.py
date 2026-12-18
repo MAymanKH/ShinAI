@@ -126,6 +126,13 @@ class PlatformAdapter(ABC):
         """Sends a text message and returns its ID."""
         pass
 
+    async def send_message_with_target(
+        self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
+    ) -> tuple[int | str, int | str | None]:
+        """Return the sent ID and the reply target used for outgoing history."""
+        sent_id = await self.send_message(chat_id, text, reply_to_message_id)
+        return sent_id, reply_to_message_id
+
     async def reply_to_message(self, message: UnifiedMessage, text: str) -> int | str:
         """Replies using the platform-native trigger message when available."""
         return await self.send_message(message.chat.id, text, message.id)

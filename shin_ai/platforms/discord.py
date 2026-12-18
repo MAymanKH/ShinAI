@@ -112,14 +112,49 @@ class DiscordPlatform(PlatformAdapter):
     async def send_message(
         self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
     ) -> int | str:
+        sent_id, _ = await self.send_message_with_target(chat_id, text, reply_to_message_id)
+        return sent_id
+
+    async def send_message_with_target(
+        self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
+    ) -> tuple[int, int | None]:
         channel = self.client.get_channel(int(chat_id)) or await self.client.fetch_channel(int(chat_id))
 
-        reference = None
-        if reply_to_message_id:
-            reference = discord.MessageReference(message_id=int(reply_to_message_id), channel_id=int(chat_id))
+        if not reply_to_message_id:
+            msg = await channel.send(content=text)
+            return msg.id, None
 
-        msg = await channel.send(content=text, reference=reference)
-        return msg.id
+        reference = discord.MessageReference(
+            message_id=int(reply_to_message_id), channel_id=int(chat_id), fail_if_not_exists=False
+        )
+        try:
+            msg = await channel.send(content=text, reference=reference)
+        except discord.HTTPException as error:
+            if error.code != 10008 and not (
+                error.code == 50035 and "In message_reference: Unknown message" in error.text
+            ):
+                raise
+            logger.warning(
+                "Discord reply target missing — chat=%s reply_to=%s status=%s code=%s, retrying without reply",
+                chat_id,
+                reply_to_message_id,
+                error.status,
+                error.code,
+                extra={"event_name": "response.reply_retry"},
+            )
+            msg = await channel.send(content=text)
+            return msg.id, None
+
+        if msg.reference is None:
+            logger.warning(
+                "Discord reply target unavailable — chat=%s reply_to=%s sent=%s without reply",
+                chat_id,
+                reply_to_message_id,
+                msg.id,
+                extra={"event_name": "response.reply_fallback"},
+            )
+            return msg.id, None
+        return msg.id, msg.reference.message_id
 
     async def send_sticker(
         self, chat_id: int | str, sticker_id: str, reply_to_message_id: int | str | None = None

@@ -1,0 +1,86 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, call
+
+import discord
+import pytest
+
+from shin_ai.core import action_executor
+from shin_ai.platforms.discord import DiscordPlatform
+from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+
+
+@pytest.fixture
+def discord_sender():
+    channel = SimpleNamespace(send=AsyncMock())
+    platform = DiscordPlatform.__new__(DiscordPlatform)
+    platform.client = SimpleNamespace(get_channel=lambda _: channel)
+    platform.token = "test"
+    return platform, channel.send
+
+
+def invalid_form(field):
+    return discord.HTTPException(
+        SimpleNamespace(status=400, reason="Bad Request"),
+        {
+            "code": 50035,
+            "message": "Invalid Form Body",
+            "errors": {field: {"_errors": [{"message": "Unknown message"}]}},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_missing_reply_sent_once_and_saved_as_plain_text(discord_sender, monkeypatch, rejected):
+    platform, send = discord_sender
+    sent = SimpleNamespace(id=99, reference=None)
+    send.side_effect = [invalid_form("message_reference"), sent] if rejected else [sent]
+    trigger = UnifiedMessage("discord", 42, UnifiedChat(5, "chat", "GROUP"), None)
+    record = AsyncMock()
+    monkeypatch.setattr(action_executor, "_record_outgoing_context", record)
+    monkeypatch.setattr(action_executor, "save_reply", AsyncMock())
+    warning = Mock()
+    monkeypatch.setattr(action_executor.logger, "warning", warning)
+
+    result = await action_executor.execute_text_messages(platform, trigger, [("hello", "77")], 42)
+
+    assert result == ["hello"]
+    reference = send.await_args_list[0].kwargs["reference"]
+    assert reference.message_id == 77
+    assert reference.fail_if_not_exists is False
+    assert send.await_args_list[1:] == ([call(content="hello")] if rejected else [])
+    record.assert_awaited_once()
+    assert record.await_args.kwargs["sent_id"] == 99
+    assert record.await_args.kwargs["reply_to_id"] is None
+    warning.assert_called_once()
+    template, *values = warning.call_args.args
+    assert "chat=5 reply_to=77" in template % tuple(values)
+
+
+@pytest.mark.asyncio
+async def test_valid_discord_reply_keeps_target(discord_sender):
+    platform, send = discord_sender
+    send.return_value = SimpleNamespace(id=99, reference=SimpleNamespace(message_id=42))
+    assert await platform.send_message_with_target(5, "hello", 42) == (99, 42)
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_invalid_form_is_not_retried(discord_sender):
+    platform, send = discord_sender
+    send.side_effect = invalid_form("content")
+    with pytest.raises(discord.HTTPException):
+        await platform.send_message(5, "hello", 42)
+    send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_missing_message_retry_failure_propagates(discord_sender):
+    platform, send = discord_sender
+    missing = discord.NotFound(
+        SimpleNamespace(status=404, reason="Not Found"), {"code": 10008, "message": "Unknown Message"}
+    )
+    send.side_effect = [missing, TimeoutError()]
+    with pytest.raises(TimeoutError):
+        await platform.send_message(5, "hello", 42)
+    assert send.await_args_list[1:] == [call(content="hello")]

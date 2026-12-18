@@ -85,7 +85,9 @@ async def execute_text_messages(
             await asyncio.sleep(delay)
 
         reply_to_id = None
+        target_source = "none"
         if tag_target is not None:
+            target_source = "model"
             candidate = tag_target
             if platform.uses_integer_message_ids and isinstance(candidate, str) and candidate.isdigit():
                 candidate = int(candidate)
@@ -98,39 +100,38 @@ async def execute_text_messages(
                     msg.chat.id,
                 )
         elif idx == 0:
+            target_source = "trigger"
             reply_to_id = _normalize_reply_target(platform, default_reply_to_id)
 
+        requested_target = reply_to_id
         try:
             if platform.prefers_native_reply and idx == 0 and tag_target is None:
                 sent_id = await platform.reply_to_message(msg, text)
             else:
-                sent_id = await platform.send_message(msg.chat.id, text, reply_to_id)
+                sent_id, reply_to_id = await platform.send_message_with_target(msg.chat.id, text, reply_to_id)
             if sent_id:
                 sent_messages.append(text)
                 logger.info(
-                    "Response sent (part=%d/%d text=%r)",
+                    "Response sent (part=%d/%d chat=%s sent=%s reply_to=%s target_source=%s text=%r)",
                     idx + 1,
                     len(pairs),
+                    msg.chat.id,
+                    sent_id,
+                    reply_to_id or "none",
+                    target_source,
                     content_preview(text),
                     extra={
                         "event_name": "response.sent",
-                        "event_fields": {"part": idx + 1, "parts": len(pairs), "sent_id": sent_id},
+                        "event_fields": {
+                            "part": idx + 1,
+                            "parts": len(pairs),
+                            "sent_id": sent_id,
+                            "requested_target": requested_target,
+                            "reply_to": reply_to_id,
+                            "target_source": target_source,
+                        },
                     },
                 )
-                logger.debug(
-                    "Delivery details — sent_id=%s reply_to=%s",
-                    sent_id,
-                    reply_to_id or "none",
-                    extra={"event_name": "response.delivery"},
-                )
-                if tag_target is not None and reply_to_id is not None:
-                    logger.info(
-                        "[%s] Reply-overrode target — chat=%s sent=%s -> reply_to=%s (model-chosen)",
-                        platform.platform_name,
-                        msg.chat.id,
-                        sent_id,
-                        reply_to_id,
-                    )
                 await save_reply(
                     msg.chat.id,
                     sent_id,
@@ -145,7 +146,15 @@ async def execute_text_messages(
                     reply_to_id=reply_to_id,
                 )
         except Exception as e:
-            logger.error("Text reply failed: %s", e)
+            logger.error(
+                "Text reply failed (chat=%s part=%d/%d requested_target=%s source=%s): %s",
+                msg.chat.id,
+                idx + 1,
+                len(pairs),
+                requested_target,
+                target_source,
+                e,
+            )
     return sent_messages
 
 
