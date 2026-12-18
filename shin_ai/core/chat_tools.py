@@ -39,7 +39,7 @@ TRANSCRIBE_AUDIO_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "transcribe_audio",
-        "description": "Download and transcribe a voice message or audio file in this chat.",
+        "description": "Transcribe one voice message or audio file in this chat. Use the quoted recording's ID unless the user means a different one.",
         "parameters": {
             "type": "object",
             "properties": {"message_id": _MESSAGE_ID},
@@ -200,8 +200,8 @@ async def ask_gemini_about_image(
             extra={"event_name": "media.image_unavailable"},
         )
         if message_id is None:
-            return "No downloadable image found in this chat. Ask the user to reply directly to the image or resend it."
-        return "No downloadable image found for that message. Use a known attachment ID, or ask the user to reply to the image or resend it."
+            return "No downloadable image found in this chat."
+        return "No downloadable image found for that message."
 
     answer = await analyze(question, images)
     return format_image_analysis(answer)

@@ -243,3 +243,41 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
     assert "Trigger replies to (id:8)" in prompt
     platform.download_media.assert_not_awaited()
     platform.get_message.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("text", ["@123 transcripe", "transcribe both", "لا الريكورد اللي تحته"])
+def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypatch, text):
+    from shin_ai.platforms.models import UnifiedMedia
+
+    note = _message()
+    note.id, note.text, note.reply_to_message_id = 9, None, 8
+    note.voice = UnifiedMedia("VOICE", "recording")
+    msg = _message()
+    msg.mentioned, msg.text, msg.reply_to_message = True, text, note
+    answer = "الصوت مش واضح"
+    provider = AsyncMock(return_value=(answer, []))
+    send = AsyncMock(return_value=[answer])
+    monkeypatch.setattr(handler, "call_ai_provider", provider)
+    monkeypatch.setattr(handler, "execute_text_messages", send)
+    for name in ("start_typing", "stop_typing", "save_interaction_memory"):
+        monkeypatch.setattr(handler, name, AsyncMock())
+
+    asyncio.run(
+        handler._execute_frozen_message(
+            platform=_Platform(),
+            msg=msg,
+            prompt=text,
+            reply_text="",
+            recent_context_section="",
+            style_examples="",
+            social_context_section="",
+            memory_section="",
+            runtime_context="",
+            target_instructions=handler._build_target_instructions(msg),
+        )
+    )
+    provider.assert_awaited_once()
+    prompt = provider.await_args.kwargs["prompt"]
+    assert text in prompt and "Trigger replies to (id:9)" in prompt and "[voice]" in prompt
+    assert send.await_args.kwargs["messages"] == [(answer, None)]
