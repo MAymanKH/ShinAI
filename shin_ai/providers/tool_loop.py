@@ -5,12 +5,22 @@ import inspect
 import json
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
+
+
+@dataclass(slots=True)
+class OpenAIConversation:
+    """Completed tool rounds for retries of one provider in one request."""
+
+    messages: list[dict] = field(default_factory=list)
+    pending_actions: list[dict] = field(default_factory=list)
+    rounds: int = 0
 
 
 async def run_tool_calling_chat(
@@ -25,6 +35,7 @@ async def run_tool_calling_chat(
     turn_timeout: float = 60.0,
     semaphore: asyncio.Semaphore | None = None,
     preflight: bool = False,
+    conversation: OpenAIConversation | None = None,
     **completion_kwargs: Any,
 ) -> tuple[str, list[dict]]:
     """Run an OpenAI-compatible chat completion loop with supported tools.
@@ -34,7 +45,8 @@ async def run_tool_calling_chat(
         action dicts queued by send_reaction / send_sticker / moderate_user
         tool calls during the generation loop.
     """
-    messages = [
+    conversation = conversation or OpenAIConversation()
+    initial_messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
     ]
@@ -43,10 +55,9 @@ async def run_tool_calling_chat(
 
     budget = current_budget()
     clock = budget.clock if budget else time.monotonic
-    pending_actions: list[dict] = []
 
     # After the last tool round, let the model answer using those results.
-    for turn in range(1, tool_rounds + 2):
+    for turn in range(conversation.rounds + 1, tool_rounds + 2):
         options = tool_options if turn <= tool_rounds else {}
         if semaphore is not None:
             await asyncio.wait_for(semaphore.acquire(), timeout=budget.remaining() if budget else None)
@@ -55,7 +66,9 @@ async def run_tool_calling_chat(
             timeout = min(turn_timeout, budget.remaining()) if budget else turn_timeout
             if timeout <= 0:
                 raise TimeoutError("Provider generation budget exhausted")
-            kwargs = dict(messages=messages, model=model, **options, **completion_kwargs)
+            kwargs = dict(
+                messages=initial_messages + conversation.messages, model=model, **options, **completion_kwargs
+            )
             if inspect.iscoroutinefunction(create_completion):
                 call = create_completion(**kwargs)
             else:
@@ -84,16 +97,17 @@ async def run_tool_calling_chat(
         response_message = response.choices[0].message
         tool_calls = getattr(response_message, "tool_calls", None)
         if turn > tool_rounds or not tool_calls:
-            return response_message.content or "", pending_actions
+            return response_message.content or "", conversation.pending_actions
 
-        messages.append(response_message.model_dump(exclude_unset=True))
+        turn_messages = [response_message.model_dump(exclude_unset=True)]
+        turn_actions = []
         for tool_call in tool_calls:
             with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(provider_name, tool_call, tool_context)
             if pending_action is not None:
-                pending_actions.append(pending_action)
+                turn_actions.append(pending_action)
                 tool_result += POST_ACTION_TOOL_REMINDER
-            messages.append(
+            turn_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tool_call.id,
@@ -102,7 +116,12 @@ async def run_tool_calling_chat(
                 }
             )
 
-    return "", pending_actions
+        # A retry must never send an assistant tool call without all its results.
+        conversation.messages.extend(turn_messages)
+        conversation.pending_actions.extend(turn_actions)
+        conversation.rounds += 1
+
+    return "", conversation.pending_actions
 
 
 async def _execute_tool_call(

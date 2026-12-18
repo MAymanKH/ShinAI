@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from openai import AsyncOpenAI
 
 from shin_ai.core.chat_tools import ChatToolContext
-from shin_ai.providers.tool_loop import run_tool_calling_chat
+from shin_ai.providers.tool_loop import OpenAIConversation, run_tool_calling_chat
 from shin_ai.providers.usage import record_provider_execution
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
@@ -88,6 +88,7 @@ async def openai_provider(
     *,
     attempt_timeout_seconds: float | None = None,
     preflight: bool = False,
+    conversation: OpenAIConversation | None = None,
 ) -> tuple[str, list[dict]]:
     """
     Call any OpenAI-compatible provider defined in config.yaml.
@@ -142,6 +143,7 @@ async def openai_provider(
         turn_timeout=timeout,
         preflight=preflight,
         semaphore=semaphore,
+        conversation=conversation,
     )
     record_provider_execution(cfg.name, cfg.model)
     return result

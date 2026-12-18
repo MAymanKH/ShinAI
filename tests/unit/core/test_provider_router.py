@@ -38,8 +38,7 @@ def test_router_retries_openai_then_falls_back() -> None:
         assert answer == "ok"
         assert actions == []
         assert [name for name, _ in calls] == ["primary", "primary", "fallback"]
-        assert "Previous attempt failed with RuntimeError" in calls[1][1]
-        assert calls[2][1] == "hello"
+        assert [prompt for _, prompt in calls] == ["hello"] * 3
 
     run(scenario())
 
@@ -484,3 +483,58 @@ def test_openai_semaphore_wait_leaves_time_for_fallback(monkeypatch) -> None:
     assert answer == "fallback"
     assert waits == [5.0]
     assert sem.locked()
+
+
+def test_openai_retry_resumes_completed_turns_without_replaying_actions(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import openai_compatible, tool_loop
+    from shin_ai.settings import ProviderSettings
+
+    primary = ProviderSettings(name="primary", type="openai", base_url="url", api_key="k", model="chat")
+    fallback = ProviderSettings(name="fallback", type="openai", base_url="url", api_key="k", model="other")
+    action = {"type": "reaction", "emoji": "👍"}
+    dispatch = AsyncMock(return_value=("result", action))
+    monkeypatch.setattr(tool_loop, "dispatch_tool", dispatch)
+
+    def response(**kwargs):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(**kwargs))])
+
+    async def scenario(fail_again):
+        turns = []
+
+        async def complete(*, messages, model, **options):
+            turns.append((model, len(messages), "tools" in options))
+            if model == "other":
+                return response(content="fallback")
+            if len(turns) <= 3:
+                call = SimpleNamespace(
+                    id=str(len(turns)), function=SimpleNamespace(name="send_reaction", arguments="{}")
+                )
+                return response(tool_calls=[call], model_dump=lambda **_: {"role": "assistant"})
+            assert messages[-1]["content"].startswith("result")
+            if len(turns) == 4 or fail_again:
+                raise TimeoutError()
+            return response(content="resumed")
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete)))
+        monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+        answer, actions = await call_ai_provider(
+            msg=UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None),
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[primary, fallback],
+            max_retries=2,
+        )
+        assert turns[3:5] == [("chat", 8, False)] * 2
+        assert dispatch.await_count == 3
+        if fail_again:
+            assert turns[-1] == ("other", 2, True)
+            assert (answer, actions) == ("fallback", [])
+        else:
+            assert (answer, actions) == ("resumed", [action] * 3)
+
+    run(scenario(False))
+    dispatch.reset_mock()
+    run(scenario(True))

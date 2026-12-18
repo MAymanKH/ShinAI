@@ -59,7 +59,7 @@ I wanted an AI that didn't just stand on the sidelines waiting for a command, bu
 - 🤔 **Speculative Responses**: Intelligently jumps into ongoing conversations when appropriate
 - ⏱️ **Human-like Delays**: Randomizes response times to simulate human reading and typing
 - 🛡️ **Moderation Suite**: Kick, ban, unban, mute, unmute, and invite users with platform-native actions
-- 🔁 **Reliability Layer**: Per-attempt timeout, retries mechanism, and error-aware retry context injection
+- 🔁 **Reliability Layer**: Per-turn timeouts, retries, and provider fallback
 
 ## Quick Start
 
@@ -547,7 +547,9 @@ compatible with the Whisper decoder.
   Unused time passes to the next provider. Gemini gets one rotation.
   OpenAI-compatible providers share their allocation across concurrency waits,
   all model turns, and up to `ai.max_retries` attempts. A provider's
-  `concurrency` slots are released while tools run.
+  `concurrency` slots are released while tools run. Retrying the same provider
+  preserves completed tool rounds and queued actions. A fallback starts fresh
+  with the original prompt. Internal retry errors stay out of model input.
 
 ---
 

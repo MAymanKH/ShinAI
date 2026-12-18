@@ -11,6 +11,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import ProviderBudget, bind_budget
 from shin_ai.providers.registry import ProviderSettings, get_provider_chain
+from shin_ai.providers.tool_loop import OpenAIConversation
 from shin_ai.providers.usage import (
     capture_provider_execution,
     record_provider_execution,
@@ -34,20 +35,18 @@ def _error_status_code(error: BaseException) -> int | None:
     return None
 
 
-def _openai_retry_policy(
-    error: BaseException, *, has_fallback: bool
-) -> Literal["stop", "retry_clean", "retry_with_context"]:
-    """Choose whether a failed OpenAI-compatible call should stop, retry cleanly, or adapt."""
+def _openai_retry_policy(error: BaseException, *, has_fallback: bool) -> Literal["stop", "backoff", "retry"]:
+    """Choose whether a failed OpenAI-compatible call should stop, back off, or retry."""
     if isinstance(error, ValueError):
         return "stop"
     status = _error_status_code(error)
     if status in {400, 401, 403, 404, 422}:
         return "stop"
     if status == 429:
-        return "stop" if has_fallback else "retry_clean"
+        return "stop" if has_fallback else "backoff"
     if status in {408, 409, 425, 500, 502, 503, 504}:
-        return "retry_clean"
-    return "retry_with_context"
+        return "backoff"
+    return "retry"
 
 
 async def call_ai_provider(
@@ -98,9 +97,13 @@ async def call_ai_provider(
             )
             break
 
-        retry_prompt = prompt
         rotates_keys = provider.type == "gemini"
         attempts = 1 if rotates_keys else max(1, max_retries)
+        options: dict[str, object] = {}
+        if preflight:
+            options["preflight"] = True
+        elif provider.type == "openai" and attempts > 1 and executor is None:
+            options["conversation"] = OpenAIConversation()
         has_fallback = index + 1 < len(chain)
         provider_start_remaining = budget.remaining()
         provider_share = provider_start_remaining / (len(chain) - index)
@@ -119,9 +122,6 @@ async def call_ai_provider(
                     )
                     break
                 attempt_cap = min(attempt_timeout_seconds, remaining)
-                options: dict[str, object] = {}
-                if preflight:
-                    options["preflight"] = True
                 if rotates_keys:
                     options["rotation_budget_seconds"] = provider_share
                 try:
@@ -130,7 +130,7 @@ async def call_ai_provider(
                             provider,
                             msg,
                             system_prompt,
-                            retry_prompt,
+                            prompt,
                             platform,
                             attempt_timeout_seconds=attempt_cap,
                             **options,
@@ -155,34 +155,24 @@ async def call_ai_provider(
                         },
                     )
                     return answer, pending_actions
-                except TimeoutError as error:
-                    last_error = error
-                    retry_prompt = prompt
                 except Exception as error:
                     last_error = error
-                    if rotates_keys:
+                    if rotates_keys or attempt == attempts:
                         break
                     policy = _openai_retry_policy(error, has_fallback=has_fallback)
                     if policy == "stop":
                         break
-                    if policy == "retry_clean":
-                        retry_prompt = prompt
-                        if attempt < attempts:
-                            available = budget.remaining()
-                            if available <= 0:
-                                break
-                            delay = min(0.5 * attempt, 1.5, available * 0.2)
-                            if delay > 0:
-                                await _retry_sleep(delay)
-                    else:
-                        error_text = str(error).strip()[:400]
-                        retry_prompt = (
-                            f"{prompt}\n\n[INTERNAL RETRY CONTEXT - NOT A USER MESSAGE]\n"
-                            f"Previous attempt failed with {type(error).__name__}: {error_text}\n"
-                            "If needed, adapt your response approach to avoid the same failure."
-                        )
-                if attempt >= attempts:
-                    break
+                    logger.info(
+                        "Retrying provider=%s after %s (status=%s)",
+                        provider.name,
+                        type(error).__name__,
+                        _error_status_code(error),
+                        extra={"event_name": "provider.retry"},
+                    )
+                    if policy == "backoff":
+                        delay = min(0.5 * attempt, 1.5, budget.remaining() * 0.2)
+                        if delay > 0:
+                            await _retry_sleep(delay)
 
         if index + 1 < len(chain):
             logger.warning(
@@ -215,6 +205,7 @@ async def execute_provider_once(
     *,
     attempt_timeout_seconds: float | None = None,
     rotation_budget_seconds: float | None = None,
+    conversation: OpenAIConversation | None = None,
     preflight: bool = False,
 ) -> tuple[str, list[dict]]:
     if not provider.is_available_for(msg.platform, msg.chat.id):
@@ -243,7 +234,8 @@ async def execute_provider_once(
             prompt,
             tool_context=tool_context,
             attempt_timeout_seconds=attempt_timeout_seconds,
-            **({"preflight": True} if preflight else {}),
+            preflight=preflight,
+            conversation=conversation,
         )
 
     logger.error("Unknown provider type '%s' for provider '%s'", provider.type, provider.name)
