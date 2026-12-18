@@ -546,7 +546,8 @@ compatible with the Whisper decoder.
 - Each provider gets an equal share of the time left when its turn starts.
   Unused time passes to the next provider. Gemini gets one rotation.
   OpenAI-compatible providers share their allocation across concurrency waits,
-  all model turns, and up to `ai.max_retries` attempts.
+  all model turns, and up to `ai.max_retries` attempts. A provider's
+  `concurrency` slots are released while tools run.
 
 ---
 

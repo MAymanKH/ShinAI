@@ -212,20 +212,24 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
         ]
     )
 
+    semaphore = asyncio.BoundedSemaphore(1)
+
     async def create_completion(**_kwargs):
+        assert semaphore.locked()
         return next(responses)
 
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=create_completion)))
     )
     monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
-    monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=None))
+    monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=semaphore))
 
     now = 0.0
 
     async def slow_dispatch(_provider, tool_name, _args, _context):
         nonlocal now
         assert tool_name == "transcribe_audio"
+        assert not semaphore.locked()
         now += 50
         return "Whisper transcription:\nالسلام عليكم", None
 
@@ -245,6 +249,7 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
         call_ai_provider(
             msg=UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None),
             provider_chain=[cfg],
+            max_retries=1,
             system_prompt="system",
             prompt="prompt",
             attempt_timeout_seconds=3,
@@ -268,6 +273,7 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
             await openai_compatible.openai_provider(cfg, "system", "prompt", attempt_timeout_seconds=3)
 
     asyncio.run(timeout_scenario())
+    assert not semaphore.locked()
 
 
 def test_openai_uses_results_of_last_tool_round_before_answering(monkeypatch):

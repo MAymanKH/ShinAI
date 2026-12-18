@@ -23,6 +23,7 @@ async def run_tool_calling_chat(
     tool_context: ChatToolContext | None = None,
     max_turns: int = 3,
     turn_timeout: float = 60.0,
+    semaphore: asyncio.Semaphore | None = None,
     preflight: bool = False,
     **completion_kwargs: Any,
 ) -> tuple[str, list[dict]]:
@@ -47,34 +48,24 @@ async def run_tool_calling_chat(
     # After the last tool round, let the model answer using those results.
     for turn in range(1, tool_rounds + 2):
         options = tool_options if turn <= tool_rounds else {}
-        started = clock()
-        timeout = min(turn_timeout, budget.remaining()) if budget else turn_timeout
-        if timeout <= 0:
-            raise TimeoutError("Provider generation budget exhausted")
-        if inspect.iscoroutinefunction(create_completion):
-            response = await asyncio.wait_for(
-                create_completion(
-                    messages=messages,
-                    model=model,
-                    **options,
-                    **completion_kwargs,
-                ),
-                timeout=timeout,
-            )
-        else:
-            response = await asyncio.wait_for(
-                asyncio.to_thread(
-                    create_completion,
-                    messages=messages,
-                    model=model,
-                    **options,
-                    **completion_kwargs,
-                ),
-                timeout=timeout,
-            )
-
-        if inspect.isawaitable(response):
-            response = await asyncio.wait_for(response, timeout=max(0.0, timeout - (clock() - started)))
+        if semaphore is not None:
+            await asyncio.wait_for(semaphore.acquire(), timeout=budget.remaining() if budget else None)
+        try:
+            started = clock()
+            timeout = min(turn_timeout, budget.remaining()) if budget else turn_timeout
+            if timeout <= 0:
+                raise TimeoutError("Provider generation budget exhausted")
+            kwargs = dict(messages=messages, model=model, **options, **completion_kwargs)
+            if inspect.iscoroutinefunction(create_completion):
+                call = create_completion(**kwargs)
+            else:
+                call = asyncio.to_thread(create_completion, **kwargs)
+            response = await asyncio.wait_for(call, timeout=timeout)
+            if inspect.isawaitable(response):
+                response = await asyncio.wait_for(response, timeout=max(0.0, timeout - (clock() - started)))
+        finally:
+            if semaphore is not None:
+                semaphore.release()
         duration_ms = round((clock() - started) * 1_000)
 
         usage = getattr(response, "usage", None)

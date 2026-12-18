@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 from openai import AsyncOpenAI
 
 from shin_ai.core.chat_tools import ChatToolContext
-from shin_ai.providers.budget import current_budget
 from shin_ai.providers.tool_loop import run_tool_calling_chat
 from shin_ai.providers.usage import record_provider_execution
 from shin_ai.settings import get_settings
@@ -133,32 +132,16 @@ async def openai_provider(
         get_settings().ai.timeout_seconds if attempt_timeout_seconds is None else attempt_timeout_seconds
     )
 
-    async def _call() -> tuple[str, list[dict]]:
-        result = await run_tool_calling_chat(
-            provider_name=cfg.name,
-            create_completion=client.chat.completions.create,
-            system_prompt=system_prompt,
-            prompt=prompt,
-            model=cfg.model,
-            tool_context=tool_context,
-            turn_timeout=timeout,
-            preflight=preflight,
-        )
-        record_provider_execution(cfg.name, cfg.model)
-        return result
-
-    if semaphore is not None:
-        budget = current_budget()
-        if budget is not None:
-            wait_timeout = budget.remaining()
-            if wait_timeout <= 0:
-                raise TimeoutError("Provider generation budget exhausted")
-            await asyncio.wait_for(semaphore.acquire(), timeout=wait_timeout)
-        else:
-            await semaphore.acquire()
-        try:
-            return await _call()
-        finally:
-            semaphore.release()
-
-    return await _call()
+    result = await run_tool_calling_chat(
+        provider_name=cfg.name,
+        create_completion=client.chat.completions.create,
+        system_prompt=system_prompt,
+        prompt=prompt,
+        model=cfg.model,
+        tool_context=tool_context,
+        turn_timeout=timeout,
+        preflight=preflight,
+        semaphore=semaphore,
+    )
+    record_provider_execution(cfg.name, cfg.model)
+    return result

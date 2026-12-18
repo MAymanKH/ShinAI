@@ -467,7 +467,7 @@ def test_openai_semaphore_wait_leaves_time_for_fallback(monkeypatch) -> None:
         return "fallback", []
 
     monkeypatch.setattr(openai_compatible, "_get_semaphore", AsyncMock(return_value=sem))
-    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=SimpleNamespace()))
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=AsyncMock()))
     monkeypatch.setattr(asyncio, "wait_for", wait_for_slot)
     answer, _ = run(
         call_ai_provider(
