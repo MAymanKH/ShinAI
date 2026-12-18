@@ -476,8 +476,10 @@ separate vision request. Other providers receive a text description.
 
 Pass a message ID to inspect a specific image or to transcribe audio on a
 message or its reply chain. With no ID, the tools check the current message,
-up to 10 replies, and up to five recent candidates. Each interaction can
-make two image calls and two audio calls. Image count, byte limits, and the
+up to 10 replies, and up to five recent candidates. The model can request
+multiple recordings and images in a single turn. There is no per-interaction
+media call counter. Both chat providers allow three rounds of tool calls and
+a final answer turn. Image count, byte limits, and the
 15-second download timeout are configurable under `runtime`. Audio downloads
 use `transcription.max_file_bytes` and run through the configured
 `transcription.providers` fallback chain.

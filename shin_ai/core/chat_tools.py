@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 
 from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queue_group_action
-from shin_ai.core.request_context import claim_media_tool_call
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import current_budget, provider_time
@@ -255,15 +254,11 @@ async def _dispatch_tool_inner(
                 return "message_id must have 1 to 128 characters.", None, "invalid_args"
             message_id = message_id.strip()
         if tool_name == "transcribe_audio":
-            if not claim_media_tool_call(tool_name):
-                return "This request has reached its audio tool limit.", None, "budget_exceeded"
             result = await transcribe_chat_audio(platform, msg, message_id)
             return result[:MEDIA_RESULT_MAX_CHARS], None, "ok"
         question = args.get("question")
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1_000:
             return "Provide an image question of 1 to 1000 characters.", None, "invalid_args"
-        if not claim_media_tool_call(tool_name):
-            return "This request has reached its image tool limit.", None, "budget_exceeded"
         if analyze_image is None:
             return await ask_gemini_about_image(question.strip(), platform, msg, message_id), None, "ok"
         return (

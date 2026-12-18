@@ -434,3 +434,30 @@ def test_discord_static_sticker_reaches_the_image_loader(monkeypatch):
     assert images[0]["bytes"] == b"image bytes"
     assert images[0]["media_type"] == "sticker"
     assert images[0]["mime_type"] == "image/png"
+
+
+def test_multiple_audio_and_image_calls_in_one_interaction(monkeypatch):
+    platform = _Platform()
+    context = (platform, _message(10))
+    platform.get_message.side_effect = lambda _, key: _message(
+        key, voice=UnifiedMedia("VOICE", str(key)), photo=UnifiedMedia("PHOTO", str(key))
+    )
+    analyzer = AsyncMock(return_value="image")
+    transcriber = AsyncMock(return_value="transcript")
+    monkeypatch.setattr(media_module, "transcribe_audio_source", transcriber)
+
+    async def scenario():
+        for key in ("1", "2", "3", "4"):
+            result, _ = await dispatch_tool("test", "transcribe_audio", {"message_id": key}, context)
+            assert "transcript" in result
+            result, _ = await dispatch_tool(
+                "test",
+                "ask_gemini_about_image",
+                {"message_id": key, "question": "what?"},
+                context,
+                analyze_image=analyzer,
+            )
+            assert result == "image"
+
+    asyncio.run(scenario())
+    assert transcriber.await_count == analyzer.await_count == 4
