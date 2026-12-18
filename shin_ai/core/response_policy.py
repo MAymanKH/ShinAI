@@ -23,7 +23,8 @@ class ResponseDecision:
 
 
 _REPLY_TO_TAG_PATTERN = re.compile(
-    r"^\s*`*\[?\s*REPLY_TO\s*[:=]\s*([A-Za-z0-9_\-]+)\s*\]?,?`*\s*[:.\-]*[ \t]*\n?",
+    r"^\s*`*\s*(?:\[\s*REPLY_TO\s*[:=]\s*([^\]]*)\]|\[?\s*REPLY_TO\s*[:=]\s*([A-Za-z0-9_-]+)\]?)"
+    r"\s*,?`*\s*[:.\-]*[ \t]*\n?",
     re.IGNORECASE,
 )
 _BRACKETED_SKIP_AFTER = re.compile(
@@ -104,7 +105,8 @@ def split_reply_messages(answer: str) -> list[ResponseMessage]:
         if not part:
             continue
         target, clean_text = _parse_reply_to_tag(part)
-        messages.append((clean_text, target))
+        if clean_text:
+            messages.append((clean_text, target))
     return messages
 
 
@@ -113,11 +115,11 @@ def _parse_reply_to_tag(text: str) -> tuple[str | None, str]:
     if not match:
         return None, text
 
-    target = match.group(1)
-    remainder = text[match.end() :].strip()
-    if not remainder:
-        return None, text
-    return target, remainder
+    # Consume the entire bracketed tag before validating a line-wrapped ID.
+    target = "".join((match.group(1) or match.group(2) or "").split())
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target):
+        target = None
+    return target, text[match.end() :].strip()
 
 
 def is_trivial_message(msg: UnifiedMessage) -> bool:

@@ -92,7 +92,7 @@ Example:
 ```
 
 **Choosing which message each of your messages replies to**:
-Start any message with `[REPLY_TO:message_id]` to reply to any `(id:XXXXX)` from the chat history / <target_options>. By default (no tag) the first message replies to the triggering message and the rest follow on with no reply link — use a tag to override that, on any message. Each `---` part is independent, so one response can address several different people/threads. Use it freely: replying to an older buried question, to someone other than who pinged you, to your own earlier message, parallel threads, or adding text where you reacted. Only tag IDs you can actually see — never invent one. Tags are stripped before sending.
+Start any message with `[REPLY_TO:message_id]` to reply to any `(id:XXXXX)` from the chat history / <target_options>. By default (no tag) the first message replies to the triggering message and the rest follow on with no reply link — use a tag to override that, on any message. Each `---` part is independent, so one response can address several different people/threads. Use it freely: replying to an older buried question, to someone other than who pinged you, to your own earlier message, parallel threads, or adding text where you reacted. Copy a visible ID exactly, without spaces or line breaks. A reply tag only controls threading and never loads media. Tags are stripped before sending.
 
 Example:
 ```

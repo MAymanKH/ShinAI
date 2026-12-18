@@ -81,3 +81,13 @@ def test_trivial_input_detection_handles_stickers_laughter_and_emoji() -> None:
     assert is_trivial_message(_message("😂😂"))
     assert not is_trivial_message(_message("😂 that was good"))
     assert not is_trivial_message(_message("Can you help?"))
+
+
+def test_split_whatsapp_id_is_one_control_tag():
+    for separator in (" ", "\n", "\t"):
+        tag = f"[REPLY_TO:AC123456789ABCDEF0123{separator}456789ABCDE]"
+        assert split_reply_messages(tag + " معلش") == [("معلش", "AC123456789ABCDEF0123456789ABCDE")]
+    assert split_reply_messages("[REPLY_TO:ABC!def] hello") == [("hello", None)]
+    assert split_reply_messages("[REPLY_TO:ABC]") == []
+    for partial in ("REPLY_TO:ABC hello", "[REPLY_TO:ABC hello", "REPLY_TO:ABC] hello"):
+        assert split_reply_messages(partial) == [("hello", "ABC")]
