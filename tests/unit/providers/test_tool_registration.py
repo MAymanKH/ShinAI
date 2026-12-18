@@ -308,3 +308,88 @@ def test_openai_uses_results_of_last_tool_round_before_answering(monkeypatch):
     assert turns == [2, 5, 8, 11]
     assert dispatch.await_count == 6
     assert result == ("all done", [])
+
+
+@pytest.mark.asyncio
+async def test_openai_native_images_follow_all_tool_results_and_survive_retry(monkeypatch):
+    import json
+
+    import httpx
+    from openai import AsyncOpenAI
+
+    from shin_ai.core.provider_router import call_ai_provider
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage
+    from shin_ai.providers import openai_compatible
+    from shin_ai.settings import ProviderSettings
+
+    provider = ProviderSettings(
+        name="vision",
+        type="openai",
+        model="chat",
+        api_key="test",
+        base_url="https://example.invalid/v1",
+        supports_vision=True,
+    )
+    platform = SimpleNamespace(supported_moderation_actions=frozenset(), supports_stickers=False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(10, None, "PRIVATE"), None)
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        message = {"role": "assistant", "content": "two images"}
+        if len(requests) == 1:
+            message["tool_calls"] = [
+                {
+                    "id": key,
+                    "type": "function",
+                    "function": {
+                        "name": "ask_gemini_about_image",
+                        "arguments": json.dumps({"question": "What?", "message_id": key}),
+                    },
+                }
+                for key in ("2", "3")
+            ]
+        elif len(requests) == 2:
+            raise httpx.ReadTimeout("transient", request=request)
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": message}]})
+
+    async def download(_platform, _msg, key):
+        return [
+            dict(
+                bytes=key.encode(),
+                mime_type="image/png",
+                sender="user",
+                position=f"Message ID {key}",
+                media_type="photo",
+            )
+        ]
+
+    loader = AsyncMock(side_effect=download)
+    monkeypatch.setattr(chat_tools, "load_chat_images", loader)
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url=provider.base_url,
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    ) as client:
+        monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+        answer, _ = await call_ai_provider(
+            msg=msg,
+            platform=platform,
+            provider_chain=[provider],
+            max_retries=2,
+            system_prompt="system",
+            prompt="compare",
+        )
+
+    assert answer == "two images"
+    assert loader.await_count == 2
+    assert len(requests[0]) == 2
+    assert requests[1] == requests[2]
+    first, second, images = requests[1][3:]
+    assert [first["tool_call_id"], second["tool_call_id"]] == ["2", "3"]
+    assert images["role"] == "user"
+    assert [part["image_url"]["url"] for part in images["content"] if part["type"] == "image_url"] == [
+        "data:image/png;base64,Mg==",
+        "data:image/png;base64,Mw==",
+    ]

@@ -37,6 +37,7 @@ class ProviderSettings:
     api_keys: dict[str, str] = field(default_factory=dict)
     chats: dict[str, tuple[str, ...]] = field(default_factory=dict)
     thinking_level: ThinkingLevel = "low"
+    supports_vision: bool = False
 
     def is_available_for(self, platform: str | None, chat_id: int | str | None) -> bool:
         if not self.chats:
@@ -563,6 +564,10 @@ def _parse_provider(raw: dict[str, Any]) -> ProviderSettings:
                 raise ValueError(f"Provider '{name}': duplicate Gemini key alias '{alias.strip()}'.")
             api_keys[alias.strip()] = key.strip()
 
+    supports_vision = raw.get("supports_vision", False)
+    if not isinstance(supports_vision, bool):
+        raise ValueError(f"Provider '{name}': supports_vision must be a boolean.")
+
     concurrency = raw.get("concurrency")
     if concurrency is not None:
         concurrency = _positive_int(
@@ -604,6 +609,7 @@ def _parse_provider(raw: dict[str, Any]) -> ProviderSettings:
         model=_optional_string(raw.get("model")),
         models=models,
         concurrency=concurrency,
+        supports_vision=supports_vision,
         api_keys=api_keys,
         chats=chats,
         thinking_level=thinking_level,  # type: ignore[arg-type]

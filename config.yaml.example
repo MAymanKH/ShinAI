@@ -245,6 +245,9 @@ ai:
       base_url: https://openrouter.ai/api/v1
       api_key: "sk-or-your-key-here"
       model: anthropic/claude-3.5-sonnet
+      # Enable for models that accept tools and base64 image_url inputs.
+      # Omit to use Gemini image descriptions instead.
+      # supports_vision: true
       # Uncomment to dedicate this provider to the listed chats:
       # chats:
       #   telegram: [-1001234567890, -1009876543210]

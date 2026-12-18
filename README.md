@@ -388,7 +388,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `rename_group` | `title` | Renames the current group or Discord channel | Telegram, Discord, WhatsApp |
 | `search_chat_history` | `query` or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or reads a retained message by ID | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
-| `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with an eligible Gemini provider |
+| `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with native vision or an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
 | `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory with fine-grained filters when the injected memories are insufficient | All platforms ✅ |
 
@@ -469,10 +469,11 @@ The buffer holds messages observed by this bot process under
 
 Chat prompts contain captions and attachment labels. When an image matters, the
 model calls `ask_gemini_about_image`. The tool downloads photos or static
-stickers on Telegram, WhatsApp, and Discord. It sends them to a Gemini provider
-assigned to the chat or available to every chat. Gemini 3 and 4 chat models
-receive JPEG, PNG, or WebP images directly in the tool result. This saves a
-separate vision request. Other providers receive a text description.
+stickers on Telegram, WhatsApp, and Discord. Gemini 3 and 4 receive JPEG, PNG,
+or WebP images in the tool result. OpenAI-compatible providers with
+`supports_vision: true` receive the images directly in the next chat turn.
+Both paths avoid a separate vision request. Text-only chat models receive
+a description from a Gemini provider eligible for that chat.
 
 Pass a message ID to inspect a specific image or to transcribe audio on a
 message or its reply chain. With no ID, the tools check the current message,
@@ -619,7 +620,7 @@ generate a reply for that chat. Gemini providers use their own configured keys a
 Any provider offering an OpenAI-compliant completions endpoint is supported under the `openai` provider type. This unifies external API services and local inference engines:
 - **Commercial API Hubs**: OpenRouter (Claude, GPT, Llama), DeepSeek, Together AI, Fireworks, Groq, Cerebras.
 - **Local Inference**: Ollama, vLLM, LM Studio, `text-generation-webui`.
-- **Multimodal Visual Fallback**: For providers that do not natively support vision (like Groq/Cerebras), the bot can call the configured Gemini provider to generate a detailed text description of any attached images.
+- **Native vision**: Set `supports_vision: true` on a `type: openai` provider whose model accepts both tool calls and base64 `image_url` inputs. Requested images go to that provider without requiring Gemini. Leave this off (the default) to keep using Gemini descriptions.
 
 ---
 

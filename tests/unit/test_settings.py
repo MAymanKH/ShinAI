@@ -170,3 +170,14 @@ def test_preflight_settings_rejects_invalid_values(preflight_cfg: dict, match: s
     raw["ai"]["preflight"] = preflight_cfg
     with pytest.raises(ValueError, match=match):
         settings.parse_settings(raw)
+
+
+def test_openai_native_vision_is_opt_in():
+    raw = _minimal_raw_config()
+    provider = raw["ai"]["providers"][1]
+    assert settings.parse_settings(raw).ai.providers["groq_chat"].supports_vision is False
+    provider["supports_vision"] = True
+    assert settings.parse_settings(raw).ai.providers["groq_chat"].supports_vision is True
+    provider["supports_vision"] = "false"
+    with pytest.raises(ValueError, match="supports_vision"):
+        settings.parse_settings(raw)

@@ -1,6 +1,7 @@
 """OpenAI-compatible tool call and result formatting."""
 
 import asyncio
+import base64
 import inspect
 import json
 import time
@@ -8,7 +9,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from shin_ai.core.chat_tools import ChatToolContext, dispatch_tool, tools_for_context
+from shin_ai.core.chat_tools import (
+    IMAGE_ANALYSIS_INSTRUCTION,
+    ChatToolContext,
+    dispatch_tool,
+    tools_for_context,
+)
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
@@ -35,6 +41,7 @@ async def run_tool_calling_chat(
     turn_timeout: float = 60.0,
     semaphore: asyncio.Semaphore | None = None,
     preflight: bool = False,
+    supports_vision: bool = False,
     conversation: OpenAIConversation | None = None,
     **completion_kwargs: Any,
 ) -> tuple[str, list[dict]]:
@@ -101,9 +108,12 @@ async def run_tool_calling_chat(
 
         turn_messages = [response_message.model_dump(exclude_unset=True)]
         turn_actions = []
+        image_parts = [] if supports_vision else None
         for tool_call in tool_calls:
             with provider_time(local=True):
-                tool_result, pending_action = await _execute_tool_call(provider_name, tool_call, tool_context)
+                tool_result, pending_action = await _execute_tool_call(
+                    provider_name, tool_call, tool_context, image_parts=image_parts
+                )
             if pending_action is not None:
                 turn_actions.append(pending_action)
                 tool_result += POST_ACTION_TOOL_REMINDER
@@ -115,6 +125,10 @@ async def run_tool_calling_chat(
                     "content": tool_result,
                 }
             )
+
+        if image_parts:
+            # Chat Completions accepts images in user content, after every tool call has a reply.
+            turn_messages.append({"role": "user", "content": image_parts})
 
         # A retry must never send an assistant tool call without all its results.
         conversation.messages.extend(turn_messages)
@@ -128,9 +142,27 @@ async def _execute_tool_call(
     provider_name: str,
     tool_call: Any,
     tool_context: ChatToolContext | None = None,
+    *,
+    image_parts: list[dict] | None = None,
 ) -> tuple[str, dict | None]:
     try:
         args = json.loads(tool_call.function.arguments)
     except (TypeError, json.JSONDecodeError):
         return "Invalid tool arguments. Expected a JSON object.", None
-    return await dispatch_tool(provider_name, tool_call.function.name, args, tool_context)
+    name = tool_call.function.name
+    if image_parts is None or name != "ask_gemini_about_image":
+        return await dispatch_tool(provider_name, name, args, tool_context)
+
+    async def attach_images(question: str, images: list[dict]) -> str:
+        if any(image["mime_type"] not in {"image/jpeg", "image/png", "image/webp"} for image in images):
+            return "Unsupported image format. Use JPEG, PNG or WebP."
+        for image in images:
+            data = base64.b64encode(image["bytes"]).decode("ascii")
+            label = f"{image['media_type']}, {image['position']}"
+            image_parts.append({"type": "text", "text": f"Tool {tool_call.id}: {label}"})
+            image_parts.append(
+                {"type": "image_url", "image_url": {"url": f"data:{image['mime_type']};base64,{data}"}}
+            )
+        return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}"
+
+    return await dispatch_tool(provider_name, name, args, tool_context, analyze_image=attach_images)

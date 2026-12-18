@@ -52,7 +52,7 @@ ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA = {
     "function": {
         "name": "ask_gemini_about_image",
         "description": (
-            "Download a photo or static sticker in this chat and ask Gemini what is visible. "
+            "Inspect a photo or static sticker in this chat. "
             "If the selected message has no image, check the messages it replies to."
         ),
         "parameters": {
@@ -163,13 +163,13 @@ async def ask_gemini_about_image(
     analyze: ImageAnalyzer | None = None,
 ) -> str:
     """Load images only when a vision model can analyze them."""
+    budget = current_budget()
+    if budget is not None and budget.remaining() <= 0:
+        raise TimeoutError("Provider generation budget exhausted")
     if analyze is None:
         from shin_ai.providers.gemini import gemini_api
         from shin_ai.providers.registry import get_first_gemini_provider
 
-        budget = current_budget()
-        if budget is not None and budget.remaining() <= 0:
-            raise TimeoutError("Provider generation budget exhausted")
         provider = get_first_gemini_provider(msg.platform, msg.chat.id)
         if provider is None:
             return "No eligible Gemini provider is configured for images in this chat."

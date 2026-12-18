@@ -144,6 +144,7 @@ async def openai_provider(
         preflight=preflight,
         semaphore=semaphore,
         conversation=conversation,
+        supports_vision=cfg.supports_vision,
     )
     record_provider_execution(cfg.name, cfg.model)
     return result
