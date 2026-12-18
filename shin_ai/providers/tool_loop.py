@@ -37,14 +37,16 @@ async def run_tool_calling_chat(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
     ]
-    options = {} if preflight else {"tools": tools_for_context(tool_context), "tool_choice": "auto"}
+    tool_rounds = 0 if preflight else max_turns
+    tool_options = {"tools": tools_for_context(tool_context), "tool_choice": "auto"} if tool_rounds else {}
 
     budget = current_budget()
     clock = budget.clock if budget else time.monotonic
-    response = None
     pending_actions: list[dict] = []
 
-    for turn in range(1, (1 if preflight else max_turns) + 1):
+    # After the last tool round, let the model answer using those results.
+    for turn in range(1, tool_rounds + 2):
+        options = tool_options if turn <= tool_rounds else {}
         started = clock()
         timeout = min(turn_timeout, budget.remaining()) if budget else turn_timeout
         if timeout <= 0:
@@ -90,7 +92,7 @@ async def run_tool_calling_chat(
             )
         response_message = response.choices[0].message
         tool_calls = getattr(response_message, "tool_calls", None)
-        if preflight or not tool_calls:
+        if turn > tool_rounds or not tool_calls:
             return response_message.content or "", pending_actions
 
         messages.append(response_message.model_dump(exclude_unset=True))
@@ -109,9 +111,7 @@ async def run_tool_calling_chat(
                 }
             )
 
-    if response is None:
-        return "", pending_actions
-    return response.choices[0].message.content or "", pending_actions
+    return "", pending_actions
 
 
 async def _execute_tool_call(

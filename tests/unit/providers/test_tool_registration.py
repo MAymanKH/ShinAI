@@ -268,3 +268,37 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
             await openai_compatible.openai_provider(cfg, "system", "prompt", attempt_timeout_seconds=3)
 
     asyncio.run(timeout_scenario())
+
+
+def test_openai_uses_results_of_last_tool_round_before_answering(monkeypatch):
+    from shin_ai.providers import tool_loop
+
+    turns = []
+    dispatch = AsyncMock(return_value=("transcript", None))
+    monkeypatch.setattr(tool_loop, "dispatch_tool", dispatch)
+
+    async def complete(**kwargs):
+        turns.append(len(kwargs["messages"]))
+        if "tools" in kwargs:
+            calls = [
+                SimpleNamespace(id=str(i), function=SimpleNamespace(name="transcribe_audio", arguments="{}"))
+                for i in range(2)
+            ]
+            msg = SimpleNamespace(tool_calls=calls, model_dump=lambda **_: {"role": "assistant"})
+        else:
+            assert kwargs["messages"][-1]["content"] == "transcript"
+            msg = SimpleNamespace(content="all done")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    result = asyncio.run(
+        tool_loop.run_tool_calling_chat(
+            provider_name="test",
+            create_completion=complete,
+            system_prompt="sys",
+            prompt="msg",
+            model="model",
+        )
+    )
+    assert turns == [2, 5, 8, 11]
+    assert dispatch.await_count == 6
+    assert result == ("all done", [])
