@@ -14,7 +14,6 @@ from shin_ai.utils.memory_lookup_filters import (
     memory_name_filter,
     normalize_memory_name,
 )
-from shin_ai.utils.memory_time import detect_time_filter
 from shin_ai.utils.similarity import select_mmr_indices_async, within_distance
 
 # Lazy-initialized to avoid import-time side effects
@@ -277,45 +276,24 @@ async def _rank_diverse(query_embedding: list, documents: list, embeddings: list
 
 
 async def retrieve_memories(query: str, *, platform: str, chat_id: int | str, limit: int = 4):
-    """
-    Retrieves semantically relevant past interactions.
-    If the query contains a time reference (e.g. "2 days ago", "قبل ساعة"),
-    results are constrained to that time window via ChromaDB metadata filtering.
-    """
+    """Retrieve semantically relevant past interactions for the current chat."""
     try:
         # E5 requires "query: " prefix for search queries, off-thread
         query_emb_tensor = await get_embedding_service().encode(f"query: {query}")
         query_emb = query_emb_tensor.tolist()
-
-        # Check for time references in the query
-        start_epoch, end_epoch = await detect_time_filter(query)
-
-        chat_filter = memory_chat_filter(platform, chat_id)
-        where_filter = chat_filter
-        has_time_filter = start_epoch is not None and end_epoch is not None
-        if has_time_filter:
-            where_filter = {
-                "$and": [
-                    chat_filter,
-                    {"timestamp": {"$gte": start_epoch}},
-                    {"timestamp": {"$lte": end_epoch}},
-                ]
-            }
-            logger.debug("Time-filtered memory search: %s → %s", start_epoch, end_epoch)
 
         # Fetch a large pool for MMR deduplication
         results = await asyncio.to_thread(
             _get_memory_collection().query,
             query_embeddings=[query_emb],
             n_results=20,
-            where=where_filter,
+            where=memory_chat_filter(platform, chat_id),
             include=["documents", "distances", "embeddings"],
         )
 
-        # A time-filtered search has already narrowed candidates by metadata, so
-        # relevance can be graded a little more loosely there.
-        max_distance = get_settings().retrieval.memory_max_distance * (1.25 if has_time_filter else 1.0)
-        filtered_docs, filtered_embs = _filter_by_relevance(results, max_distance)
+        filtered_docs, filtered_embs = _filter_by_relevance(
+            results, get_settings().retrieval.memory_max_distance
+        )
 
         final_memories = await _rank_diverse(query_emb, filtered_docs, filtered_embs, limit)
 

@@ -171,3 +171,33 @@ async def test_memory_recency_returns_newest_records_under_load(tmp_path, monkey
     texts = [entry["text"] for entry in lookup["results"]]
     assert "Exchange #59" in texts[0]
     assert "Exchange #56" in texts[3]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_semantic_recall_ignores_temporal_words_and_encodes_once(tmp_path, monkeypatch):
+    collection = chromadb.PersistentClient(path=str(tmp_path)).get_or_create_collection("chat_memories")
+    monkeypatch.setattr(memory, "_memory_collection", collection)
+
+    encoded: list[str] = []
+
+    class Embedder:
+        async def encode(self, text):
+            encoded.append(text)
+            return np.array([1.0, 0.0])
+
+    monkeypatch.setattr(memory, "get_embedding_service", Embedder)
+    collection.add(
+        ids=["old-memory"],
+        documents=["User (Sam) said: Watch that sci-fi movie.\nBot replied: Added to the list."],
+        embeddings=[[1.0, 0.0]],
+        metadatas=[{"platform": "telegram", "chat_id": "20", "timestamp": 1_000_000}],
+    )
+
+    memories = await memory.retrieve_memories(
+        "remember that movie? I watched it today", platform="telegram", chat_id=20
+    )
+
+    assert len(memories) == 1
+    assert "sci-fi movie" in memories[0]
+    assert encoded == ["query: remember that movie? I watched it today"]
