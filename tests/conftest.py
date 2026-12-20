@@ -42,3 +42,18 @@ def gemini_key_file(monkeypatch, tmp_path):
     monkeypatch.setattr(gemini_keys, "DATA_DIR", path.parent)
     monkeypatch.setattr(gemini_keys, "_api_keys", None)
     return path
+
+
+@pytest.fixture(autouse=True)
+def token_usage_database(monkeypatch, tmp_path):
+    from shin_ai.services import token_usage
+
+    path = tmp_path / "data" / "token_usage.sqlite3"
+    base = settings_module.get_settings()
+    isolated = dataclasses.replace(
+        base, token_usage=dataclasses.replace(base.token_usage, database_path=path)
+    )
+    monkeypatch.setattr(token_usage, "get_settings", lambda: isolated)
+    token_usage.close_token_usage_store_sync()
+    yield path
+    token_usage.close_token_usage_store_sync()

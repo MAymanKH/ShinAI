@@ -814,6 +814,7 @@ def _log_gemini_usage(
             getattr(usage, "prompt_token_count", None),
             getattr(usage, "cached_content_token_count", None) or 0,
             (output or 0) + (thoughts or 0) if output is not None or thoughts is not None else None,
+            cached_output_tokens=getattr(usage, "cached_output_token_count", None),
             duration_ms=duration_ms,
         )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 from contextlib import contextmanager
 
+from shin_ai.services.token_usage import record_token_usage
 from shin_ai.utils.logger_config import logger
 
 _last_execution: contextvars.ContextVar[dict[str, str | None] | None] = contextvars.ContextVar(
@@ -44,6 +45,7 @@ def log_generation_usage(
     cached_tokens: int | None,
     output_tokens: int | None,
     *,
+    cached_output_tokens: int | None = None,
     duration_ms: int | None = None,
 ) -> None:
     cache_hit_ratio = (
@@ -56,7 +58,26 @@ def log_generation_usage(
         if input_tokens is not None and cached_tokens is not None
         else None
     )
+    uncached_output_tokens = (
+        max(0, output_tokens - cached_output_tokens)
+        if output_tokens is not None and cached_output_tokens is not None
+        else output_tokens
+    )
     cache_hit_pct = f"{cache_hit_ratio * 100:.1f}%" if cache_hit_ratio is not None else "-"
+    event_fields = {
+        "provider": provider,
+        "model": model,
+        "stage": stage,
+        "turn": turn,
+        "input_tokens": input_tokens,
+        "cached_tokens": cached_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
+        "cache_hit_ratio": cache_hit_ratio,
+        "output_tokens": output_tokens,
+        "cached_output_tokens": cached_output_tokens,
+        "uncached_output_tokens": uncached_output_tokens,
+        "duration_ms": duration_ms,
+    }
     logger.info(
         "Model usage — provider=%s model=%s stage=%s turn=%d input=%s cached=%s output=%s cache_hit=%s duration_ms=%s",
         provider,
@@ -70,17 +91,15 @@ def log_generation_usage(
         duration_ms if duration_ms is not None else "-",
         extra={
             "event_name": "provider.usage",
-            "event_fields": {
-                "provider": provider,
-                "model": model,
-                "stage": stage,
-                "turn": turn,
-                "input_tokens": input_tokens,
-                "cached_tokens": cached_tokens,
-                "uncached_input_tokens": uncached_input_tokens,
-                "cache_hit_ratio": cache_hit_ratio,
-                "output_tokens": output_tokens,
-                "duration_ms": duration_ms,
-            },
+            "event_fields": event_fields,
         },
+    )
+    record_token_usage(
+        provider=provider,
+        model=model,
+        stage=stage,
+        input_tokens=input_tokens,
+        cached_input_tokens=cached_tokens,
+        output_tokens=output_tokens,
+        cached_output_tokens=cached_output_tokens,
     )

@@ -217,6 +217,11 @@ class RequestTrackerSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class TokenUsageSettings:
+    database_path: Path | None
+
+
+@dataclass(frozen=True, slots=True)
 class LoggingSettings:
     debug: bool
     file: Path | None
@@ -249,6 +254,7 @@ class ShinAISettings:
     runtime: RuntimeSettings
     coordination: CoordinationSettings
     request_tracker: RequestTrackerSettings
+    token_usage: TokenUsageSettings
     style_group_id: str | None
     ai: AISettings
     firecrawl: FirecrawlSettings
@@ -667,6 +673,20 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         ),
     )
 
+    token_usage_raw = raw.get("token_usage") or {}
+    token_usage_database = _optional_string(token_usage_raw.get("database_path", "data/token_usage.sqlite3"))
+    token_usage = TokenUsageSettings(
+        database_path=(
+            (
+                Path(token_usage_database)
+                if Path(token_usage_database).is_absolute()
+                else project_root / token_usage_database
+            )
+            if token_usage_database is not None
+            else None
+        ),
+    )
+
     runtime_raw = raw.get("runtime") or {}
     context_raw = runtime_raw.get("context") or {}
     runtime = RuntimeSettings(
@@ -935,6 +955,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         runtime=runtime,
         coordination=coordination,
         request_tracker=request_tracker,
+        token_usage=token_usage,
         style_group_id=_optional_string(raw.get("style_group_id")),
         ai=ai,
         firecrawl=FirecrawlSettings(api_key=_optional_string(firecrawl_raw.get("api_key"))),

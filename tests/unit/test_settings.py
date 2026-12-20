@@ -16,6 +16,7 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.runtime.media_max_total_bytes == 20_000_000
     assert parsed.chroma.path == settings.PROJECT_ROOT / "chroma_db"
     assert parsed.chroma.mode == "embedded"
+    assert parsed.token_usage.database_path == settings.PROJECT_ROOT / "data/token_usage.sqlite3"
     assert parsed.ai.primary in parsed.ai.providers
     assert parsed.transcription.providers == ("gemini", "groq", "local")
     assert parsed.transcription.gemini.model == "gemini-transcribe-1"
@@ -181,3 +182,16 @@ def test_openai_native_vision_is_opt_in():
     provider["supports_vision"] = "false"
     with pytest.raises(ValueError, match="supports_vision"):
         settings.parse_settings(raw)
+
+
+def test_token_usage_database_path_can_be_customized_or_disabled() -> None:
+    default_parsed = settings.parse_settings(_minimal_raw_config())
+    assert default_parsed.token_usage.database_path == settings.PROJECT_ROOT / "data/token_usage.sqlite3"
+
+    disabled = settings.parse_settings(_minimal_raw_config(token_usage={"database_path": None}))
+    assert disabled.token_usage.database_path is None
+
+    custom = settings.parse_settings(
+        _minimal_raw_config(token_usage={"database_path": "/tmp/custom.sqlite3"})
+    )
+    assert str(custom.token_usage.database_path) == "/tmp/custom.sqlite3"

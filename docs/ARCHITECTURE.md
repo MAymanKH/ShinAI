@@ -74,8 +74,10 @@ stable speaker and reply IDs. It budgets excerpts for older turns before
 expanding newer ones. The chat history tool can search the buffer or retrieve
 the retained text of a message by ID.
 Speculative preflight uses a shorter transcript and has no tools. The
-`provider.usage` log event records input, cached input, and output tokens when
-the provider reports usage. It labels preflight, chat, and Gemini image calls.
+`provider.usage` log event records input, cached input, output, and any cached
+output tokens when the provider reports usage, and persists daily totals by
+provider, model, and stage (`chat`, `preflight`, `image`, `transcription`) in a
+dedicated SQLite file for `/shinai_analytics`.
 
 Shared SQLite state includes event claims, rate counters, reply markers,
 Gemini leases, rotation cursors, and pair health. Platform state is scoped by a

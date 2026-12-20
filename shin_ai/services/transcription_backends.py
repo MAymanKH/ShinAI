@@ -20,6 +20,7 @@ from shin_ai.providers.gemini_errors import (
 )
 from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.providers.registry import resolve_gemini_pool
+from shin_ai.providers.usage import log_generation_usage
 from shin_ai.settings import (
     GeminiTranscriptionSettings,
     GroqTranscriptionSettings,
@@ -177,11 +178,47 @@ def _extract_interaction_text(response: Any) -> str:
     return ""
 
 
+def _usage_field(usage: Any, name: str) -> int | None:
+    value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _log_interaction_usage(
+    response: Any,
+    provider_name: str,
+    model: str,
+    *,
+    duration_ms: int | None = None,
+) -> None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    input_tokens = _usage_field(usage, "total_input_tokens")
+    cached_tokens = _usage_field(usage, "total_cached_tokens")
+    output = _usage_field(usage, "total_output_tokens")
+    thoughts = _usage_field(usage, "total_thought_tokens")
+    output_tokens = (output or 0) + (thoughts or 0) if output is not None or thoughts is not None else None
+    if input_tokens is None and cached_tokens is None and output_tokens is None:
+        return
+    log_generation_usage(
+        provider_name,
+        model,
+        "transcription",
+        1,
+        input_tokens,
+        cached_tokens or 0,
+        output_tokens,
+        duration_ms=duration_ms,
+    )
+
+
 async def _call_gemini_transcribe_once(
     api_key: str,
     audio_bytes: bytes,
     mime_type: str,
     gemini_cfg: GeminiTranscriptionSettings,
+    *,
+    provider_name: str = "transcription:gemini",
 ) -> str:
     client = _get_genai_client(api_key)
     normalized_mime = _gemini_mime_type(mime_type)
@@ -210,6 +247,7 @@ async def _call_gemini_transcribe_once(
                 "mime_type": normalized_mime,
             }
 
+        call_started = time.monotonic()
         response = await asyncio.wait_for(
             client.aio.interactions.create(
                 model=gemini_cfg.model,
@@ -220,6 +258,8 @@ async def _call_gemini_transcribe_once(
             ),
             timeout=timeout,
         )
+        duration_ms = round((time.monotonic() - call_started) * 1_000)
+        _log_interaction_usage(response, provider_name, gemini_cfg.model, duration_ms=duration_ms)
         return _extract_interaction_text(response)
     finally:
         if uploaded_file is not None and getattr(uploaded_file, "name", None):
@@ -276,6 +316,7 @@ async def transcribe_with_gemini(
                 audio_bytes,
                 mime_type,
                 gemini_cfg,
+                provider_name=pool_name,
             )
             await reservation.succeeded()
             return text

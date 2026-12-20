@@ -44,6 +44,12 @@ request_tracker:
   database_path: data/requests.sqlite3
   max_records: 10000
 
+# --- Token usage analytics ---
+token_usage:
+  # Daily model request and token totals shown in /shinai_analytics.
+  # Set to null to disable persistence.
+  database_path: data/token_usage.sqlite3
+
 # --- Response Timing ---
 response:
   # Randomized delay before the bot responds

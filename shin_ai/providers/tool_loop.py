@@ -93,6 +93,7 @@ async def run_tool_calling_chat(
         usage = getattr(response, "usage", None)
         if usage is not None:
             details = getattr(usage, "prompt_tokens_details", None)
+            completion_details = getattr(usage, "completion_tokens_details", None)
             log_generation_usage(
                 provider_name,
                 model,
@@ -101,6 +102,9 @@ async def run_tool_calling_chat(
                 getattr(usage, "prompt_tokens", None),
                 getattr(details, "cached_tokens", getattr(usage, "prompt_cache_hit_tokens", None)),
                 getattr(usage, "completion_tokens", None),
+                cached_output_tokens=getattr(
+                    completion_details, "cached_tokens", getattr(usage, "cached_output_tokens", None)
+                ),
                 duration_ms=duration_ms,
             )
         response_message = response.choices[0].message
