@@ -41,7 +41,13 @@ def test_report_groups_platform_ids_and_handles_legacy_metadata():
     with render_analytics_report(records, now) as document:
         soup = BeautifulSoup(document.read(), "html.parser")
 
-    assert [node.get_text() for node in soup.select(".metrics dd")] == ["5", "2", "4", "3"]
+    assert [node.get_text() for node in soup.select(".metrics dt")] == [
+        "Saved interactions",
+        "Platform accounts",
+        "Chats & channels",
+        "Total tokens",
+    ]
+    assert [node.get_text() for node in soup.select(".metrics dd")] == ["5", "2", "4", "0"]
     assert [node.get_text() for node in soup.select("#people p strong")] == ["2", "1", "1", "0"]
     assert soup.select_one('.day[data-tip="Nov 19 UTC, 2 saved interactions"]')
     assert soup.select_one('.heat td[data-tip="Thu 12:00 UTC, 2 saved interactions"]')
@@ -193,8 +199,8 @@ def test_report_renders_spent_tokens_categories_and_request_history():
     with render_analytics_report([], now, token_usage=usage) as document:
         soup = BeautifulSoup(document.read(), "html.parser")
 
-    # Top metrics strip stays reserved for long-term interaction totals.
-    assert [node.get_text() for node in soup.select(".metrics dd")] == ["0", "0", "0", "0"]
+    # Top metrics strip shows recorded total tokens when no untracked interactions can be calibrated.
+    assert [node.get_text() for node in soup.select(".metrics dd")] == ["0", "0", "0", "12,825"]
     # Token totals live inside #tokens: 1,725 (today) + 9,300 (Nov 19) + 1,800 (Oct 15) = 12,825.
     assert [node.get_text() for node in soup.select(".token-metrics dd")] == ["12,825", "14", "65.8%"]
     # Headline numbers: last 30d through today (11,025 / 12), prior 30d (1,800 / 2), today (1,725 / 3).
@@ -284,3 +290,44 @@ def test_report_plots_short_token_history_including_today_without_prior_zero_com
     # Expandable daily breakdown table omits leading untracked days before 2026-12-19.
     daily_rows = [row.select("td")[0].get_text() for row in soup.select("#tokens > details tbody tr")]
     assert daily_rows == ["2026-12-19", "2026-12-20 (today)"]
+
+
+def test_report_estimates_untracked_tokens_and_excludes_partial_first_day():
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+    def day_ts(day: int) -> int:
+        return int(datetime(2026, 12, day, 12, 0, tzinfo=UTC).timestamp())
+
+    records = [
+        # 10 untracked interactions on Dec 17 (before token tracking started).
+        *(
+            {"platform": "discord", "user_id": "1", "chat_id": "1", "timestamp": day_ts(17)}
+            for _ in range(10)
+        ),
+        # 10 interactions on Dec 18, which only has partial token logs (1,000 tokens total).
+        *(
+            {"platform": "discord", "user_id": "1", "chat_id": "1", "timestamp": day_ts(18)}
+            for _ in range(10)
+        ),
+        # 5 interactions on Dec 19 and 5 on Dec 20 (full tracked days: 1,000 tokens/interaction).
+        *({"platform": "discord", "user_id": "1", "chat_id": "1", "timestamp": day_ts(19)} for _ in range(5)),
+        *({"platform": "discord", "user_id": "1", "chat_id": "1", "timestamp": day_ts(20)} for _ in range(5)),
+    ]
+    usage = [
+        TokenUsageRecord("2026-12-18", "gemini", "m", "chat", 1, 1_000, 0, 0),
+        TokenUsageRecord("2026-12-19", "gemini", "m", "chat", 5, 5_000, 0, 0),
+        TokenUsageRecord("2026-12-20", "gemini", "m", "chat", 5, 5_000, 0, 0),
+    ]
+
+    with render_analytics_report(records, now, token_usage=usage) as document:
+        soup = BeautifulSoup(document.read(), "html.parser")
+
+    # Recorded = 11,000. Full-day rate = 1,000 tok/interaction.
+    # Estimated = 10 * 1,000 (Dec 17) + (10 * 1,000 - 1,000) (Dec 18 partial) = 19,000.
+    # Combined total = 30,000.
+    assert [node.get_text() for node in soup.select(".metrics dd")] == ["30", "1", "1", "~30,000"]
+    assert "estimated" not in soup.select_one('section[aria-label="All-time totals"]').get_text()
+    assert "estimated" not in soup.select_one("footer").get_text()
+    tokens_text = soup.select_one("#tokens").get_text()
+    assert "~19,000 estimated" in tokens_text
+    assert "~1,000/interaction" in tokens_text

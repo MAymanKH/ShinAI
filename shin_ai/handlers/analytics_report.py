@@ -66,10 +66,10 @@ section { margin-block: 1.8rem; scroll-margin-top: 1rem; }
 .panel { padding: clamp(.85rem, 3vw, 1.6rem); background: var(--panel); border: 1px solid var(--edge); }
 p { margin: .6rem 0; }
 .note, figcaption { color: var(--muted); font-size: .875rem; }
-.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr)); margin: 0; }
-.metrics div { padding: 1rem; border-inline-start: 3px solid var(--teal); }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .5rem 0; margin: 0; }
+.metrics div { padding: 1rem; border-inline-start: 3px solid var(--teal); min-width: 0; }
 .metrics dt { color: var(--muted); font-size: .875rem; }
-.metrics dd { font-size: clamp(1.6rem, 4vw, 2.4rem); font-weight: 700; margin: 0; }
+.metrics dd { font-size: clamp(1.3rem, 2.3vw, 1.95rem); font-weight: 700; margin: 0; overflow-wrap: anywhere; }
 .token-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
   gap: .5rem 1rem; margin: .9rem 0 .5rem; }
 .token-metrics div { padding: .65rem .9rem; border-inline-start: 3px solid var(--teal); background: var(--paper); }
@@ -123,8 +123,11 @@ summary { cursor: pointer; color: var(--teal); font-weight: 650; }
 .data td.num, .data th.num { text-align: end; white-space: nowrap; }
 .data td { overflow-wrap: anywhere; }
 footer { padding-block: 0 2rem; }
+@media (max-width: 54rem) {
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 36rem) {
-  .metrics { row-gap: .65rem; }
+  .metrics { grid-template-columns: 1fr; row-gap: .65rem; }
   .daily { height: 7rem; }
 }
 @media print {
@@ -313,8 +316,52 @@ def _bars(rows, *, denominator=None, swatches=None):
     )
 
 
-def _metric(label, count):
-    return f'<div><dt>{escape(label)}</dt><dd class="num">{count:,}</dd></div>'
+def _metric(label, count, *, approx: bool = False):
+    prefix = "~" if approx else ""
+    return f'<div><dt>{escape(label)}</dt><dd class="num">{prefix}{count:,}</dd></div>'
+
+
+def _estimate_total_tokens(
+    interactions_by_day: Counter[date],
+    undated_interactions: int,
+    tokens_by_day: Counter[date],
+    tracked_token_days: set[date],
+    recorded_tokens: int,
+) -> tuple[int, int, int, float]:
+    """Return (total_tokens, estimated_tokens, untracked_interactions, tokens_per_interaction)."""
+    if recorded_tokens <= 0 or not tracked_token_days:
+        return max(0, recorded_tokens), 0, 0, 0.0
+
+    overlapping = sorted(day for day in tracked_token_days if interactions_by_day[day] > 0)
+    if not overlapping:
+        return recorded_tokens, 0, 0, 0.0
+
+    earliest_day = min(tracked_token_days)
+    other_days = [day for day in overlapping if day > earliest_day]
+    partial_earliest = False
+    if earliest_day in overlapping and other_days:
+        other_rate = sum(tokens_by_day[d] for d in other_days) / sum(
+            interactions_by_day[d] for d in other_days
+        )
+        earliest_rate = tokens_by_day[earliest_day] / interactions_by_day[earliest_day]
+        partial_earliest = other_rate > 0 and earliest_rate < 0.5 * other_rate
+
+    cal_days = other_days if partial_earliest else overlapping
+    rate = sum(tokens_by_day[d] for d in cal_days) / sum(interactions_by_day[d] for d in cal_days)
+
+    untracked_day_interactions = sum(
+        count for day, count in interactions_by_day.items() if day not in tracked_token_days
+    ) + max(0, undated_interactions)
+    partial_shortfall = 0
+    partial_untracked = 0
+    if partial_earliest:
+        earliest_intrx = interactions_by_day[earliest_day]
+        earliest_toks = tokens_by_day[earliest_day]
+        partial_shortfall = max(0, round(earliest_intrx * rate) - earliest_toks)
+        partial_untracked = max(0, earliest_intrx - (round(earliest_toks / rate) if rate > 0 else 0))
+
+    estimated = round(untracked_day_interactions * rate) + partial_shortfall
+    return recorded_tokens + estimated, estimated, untracked_day_interactions + partial_untracked, rate
 
 
 def _daily_chart(start, counts):
@@ -556,6 +603,8 @@ def render_analytics_report(
     model_tokens: defaultdict[tuple[str, str], _TokenTotals] = defaultdict(_TokenTotals)
     earliest_token_day: date | None = None
     tracked_token_days: set[date] = set()
+    tokens_by_day: Counter[date] = Counter()
+    interactions_by_day: Counter[date] = Counter()
 
     for record in token_usage:
         try:
@@ -567,6 +616,12 @@ def render_analytics_report(
         days_ago = (today - record_day).days
         all_tokens.add(record)
         tracked_token_days.add(record_day)
+        tokens_by_day[record_day] += (
+            max(0, record.input_tokens)
+            + max(0, record.cached_input_tokens)
+            + max(0, record.output_tokens)
+            + max(0, record.cached_output_tokens)
+        )
         if earliest_token_day is None or record_day < earliest_token_day:
             earliest_token_day = record_day
         if days_ago == 0:
@@ -624,6 +679,7 @@ def render_analytics_report(
             discord_without_server += 1
         if when:
             valid_times += 1
+            interactions_by_day[when.date()] += 1
             today_count += days_ago == 0
             if in_period:
                 daily[_DAYS - days_ago] += 1
@@ -683,13 +739,28 @@ def render_analytics_report(
         previous_by_platform[platform] += user.previous > 0
     active_users = active_by_platform.total()
 
+    combined_tokens, estimated_tokens, untracked_interactions, tokens_per_interaction = (
+        _estimate_total_tokens(
+            interactions_by_day,
+            total - valid_times,
+            tokens_by_day,
+            tracked_token_days,
+            all_tokens.total_tokens,
+        )
+    )
     totals = "".join(
         (
             _metric("Saved interactions", total),
             _metric("Platform accounts", len(users)),
             _metric("Chats & channels", len(chats)),
-            _metric("Platforms", len(platforms)),
+            _metric("Total tokens", combined_tokens, approx=estimated_tokens > 0),
         )
+    )
+    token_estimate_note = (
+        f'<p class="note">Total tokens adds ~{estimated_tokens:,} estimated for {untracked_interactions:,} '
+        f"untracked interactions (~{round(tokens_per_interaction):,}/interaction).</p>"
+        if estimated_tokens > 0
+        else ""
     )
     all_input_tokens = all_tokens.input_tokens + all_tokens.cached_input_tokens
     all_cache_share = f"{all_tokens.cached_input_tokens / all_input_tokens:.1%}" if all_input_tokens else "—"
@@ -850,6 +921,7 @@ Earliest dated record: {_date(earliest)}.</p></section>
 <h2>Spent tokens &amp; model requests</h2>
 {token_totals_strip}
 {token_summary}
+{token_estimate_note}
 {_daily_token_charts(token_chart_start, daily_tokens, earliest_day=earliest_token_day)}
 <div class="grid chart-title">
 <div>
