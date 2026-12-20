@@ -42,6 +42,7 @@ from shin_ai.providers.usage import (
     log_generation_usage,
     record_provider_execution,
 )
+from shin_ai.services.media import INLINE_IMAGE_TYPES, ImageBudget
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
@@ -258,6 +259,7 @@ class _Conversation:
     pending_actions: list[dict] = field(default_factory=list)
     turn: int = 0
     pending_vision: _ToolTurn | None = None
+    image_budget: ImageBudget = field(default_factory=ImageBudget)
 
 
 def _flush_pending_vision(
@@ -672,9 +674,7 @@ async def _run_gemini_generation_loop(
             raise
 
     async def prepare_image(question: str, images: list[dict]) -> str:
-        if _is_gemini_3_or_4(model) and all(
-            image["mime_type"] in {"image/jpeg", "image/png", "image/webp"} for image in images
-        ):
+        if _is_gemini_3_or_4(model) and all(image["mime_type"] in INLINE_IMAGE_TYPES for image in images):
             image_parts.extend(
                 genai.types.FunctionResponsePart.from_bytes(data=image["bytes"], mime_type=image["mime_type"])
                 for image in images
@@ -723,7 +723,10 @@ async def _run_gemini_generation_loop(
                 try:
                     with provider_time(local=True):
                         tool_result_str, pending_action = await _dispatch_gemini_tool(
-                            fn_call, tool_context, analyze_image=prepare_image
+                            fn_call,
+                            tool_context,
+                            analyze_image=prepare_image,
+                            image_budget=conversation.image_budget,
                         )
                 except DeferredImageAnalysis as deferred:
                     tools.vision_contents = _build_gemini_contents(deferred.question, deferred.images)
@@ -816,7 +819,11 @@ def _log_gemini_usage(
 
 
 async def _dispatch_gemini_tool(
-    fn_call, tool_context: ChatToolContext | None = None, *, analyze_image: ImageAnalyzer | None = None
+    fn_call,
+    tool_context: ChatToolContext | None = None,
+    *,
+    analyze_image: ImageAnalyzer | None = None,
+    image_budget: ImageBudget | None = None,
 ) -> tuple[str, dict | None]:
     return await dispatch_tool(
         "Gemini",
@@ -824,4 +831,5 @@ async def _dispatch_gemini_tool(
         dict(fn_call.args or {}),
         tool_context,
         analyze_image=analyze_image,
+        image_budget=image_budget,
     )

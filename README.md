@@ -480,8 +480,12 @@ message or its reply chain. With no ID, the tools check the current message,
 up to 10 replies, and up to five recent candidates. The model can request
 multiple recordings and images in a single turn. There is no per-interaction
 media call counter. Both chat providers allow three rounds of tool calls and
-a final answer turn. Image count, byte limits, and the
-15-second download timeout are configurable under `runtime`. Audio downloads
+a final answer turn. The `runtime.media_max_total_bytes` limit applies to
+the combined original file sizes of inline images retained in one model
+conversation, including retries. Image count is limited per load. Native
+OpenAI-compatible models skip unsupported formats and receive JPEG, PNG,
+and WebP images with sender labels. The default image download timeout
+is 15 seconds. Audio downloads
 use `transcription.max_file_bytes` and run through the configured
 `transcription.providers` fallback chain.
 

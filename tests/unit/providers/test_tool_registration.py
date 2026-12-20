@@ -353,7 +353,7 @@ async def test_openai_native_images_follow_all_tool_results_and_survive_retry(mo
             raise httpx.ReadTimeout("transient", request=request)
         return httpx.Response(200, json={"choices": [{"index": 0, "message": message}]})
 
-    async def download(_platform, _msg, key):
+    async def download(_platform, _msg, key, *, budget):
         return [
             dict(
                 bytes=key.encode(),
@@ -393,3 +393,71 @@ async def test_openai_native_images_follow_all_tool_results_and_survive_retry(mo
         "data:image/png;base64,Mg==",
         "data:image/png;base64,Mw==",
     ]
+
+
+@pytest.mark.asyncio
+async def test_native_vision_mixed_formats_share_one_byte_limit_across_rounds(override_settings):
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMedia, UnifiedMessage, UnifiedUser
+    from shin_ai.providers.tool_loop import OpenAIConversation, run_tool_calling_chat
+    from shin_ai.services import media
+
+    override_settings(media, "runtime", media_max_file_bytes=5, media_max_total_bytes=6)
+    platform = SimpleNamespace(
+        supports_stickers=False,
+        supported_moderation_actions=frozenset(),
+        uses_integer_message_ids=True,
+        download_media=AsyncMock(side_effect=lambda handle, *, max_bytes: handle.id.encode()),
+    )
+    msg = UnifiedMessage(
+        "discord",
+        1,
+        UnifiedChat(10, None, "GROUP"),
+        UnifiedUser(2, "alice", "Alice", False),
+        photo=UnifiedMedia("PHOTO", "gif", mime_type="image/gif"),
+        extra_photos=[
+            UnifiedMedia("PHOTO", "png", mime_type="IMAGE/PNG; charset=utf-8"),
+            UnifiedMedia("PHOTO", "jpg", mime_type="image/jpg"),
+        ],
+    )
+
+    def response(*ids):
+        calls = [
+            SimpleNamespace(
+                id=key,
+                function=SimpleNamespace(
+                    name="ask_gemini_about_image", arguments='{"question":"what?", "message_id":"1"}'
+                ),
+            )
+            for key in ids
+        ]
+        message = SimpleNamespace(tool_calls=calls, content="done", model_dump=lambda **_: {})
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    complete = AsyncMock(side_effect=[response("a", "b"), TimeoutError, response("c"), response()])
+    conversation = OpenAIConversation()
+
+    async def run():
+        return await run_tool_calling_chat(
+            provider_name="test",
+            model="vision",
+            create_completion=complete,
+            system_prompt="",
+            prompt="compare",
+            tool_context=(platform, msg),
+            supports_vision=True,
+            conversation=conversation,
+        )
+
+    with pytest.raises(TimeoutError):
+        await run()
+    assert await run() == ("done", [])
+    parts = [part for m in conversation.messages if m.get("role") == "user" for part in m["content"]]
+    assert [part["image_url"]["url"] for part in parts if part["type"] == "image_url"] == [
+        "data:image/png;base64,cG5n",
+        "data:image/jpeg;base64,anBn",
+    ]
+    assert "photo from alice, Message ID 1 (2/3)" in parts[0]["text"]
+    assert platform.download_media.await_count == 2
+    results = [m["content"] for m in conversation.messages if m.get("role") == "tool"]
+    assert "unsupported" in results[0].lower()
+    assert all("limit" in text.lower() for text in results[1:])

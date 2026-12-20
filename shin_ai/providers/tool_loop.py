@@ -17,6 +17,7 @@ from shin_ai.core.chat_tools import (
 )
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
+from shin_ai.services.media import ImageBudget
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 
 
@@ -27,6 +28,7 @@ class OpenAIConversation:
     messages: list[dict] = field(default_factory=list)
     pending_actions: list[dict] = field(default_factory=list)
     rounds: int = 0
+    image_budget: ImageBudget = field(default_factory=lambda: ImageBudget(inline_only=True))
 
 
 async def run_tool_calling_chat(
@@ -112,7 +114,11 @@ async def run_tool_calling_chat(
         for tool_call in tool_calls:
             with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(
-                    provider_name, tool_call, tool_context, image_parts=image_parts
+                    provider_name,
+                    tool_call,
+                    tool_context,
+                    image_parts=image_parts,
+                    image_budget=conversation.image_budget,
                 )
             if pending_action is not None:
                 turn_actions.append(pending_action)
@@ -144,6 +150,7 @@ async def _execute_tool_call(
     tool_context: ChatToolContext | None = None,
     *,
     image_parts: list[dict] | None = None,
+    image_budget: ImageBudget | None = None,
 ) -> tuple[str, dict | None]:
     try:
         args = json.loads(tool_call.function.arguments)
@@ -154,15 +161,20 @@ async def _execute_tool_call(
         return await dispatch_tool(provider_name, name, args, tool_context)
 
     async def attach_images(question: str, images: list[dict]) -> str:
-        if any(image["mime_type"] not in {"image/jpeg", "image/png", "image/webp"} for image in images):
-            return "Unsupported image format. Use JPEG, PNG or WebP."
         for image in images:
             data = base64.b64encode(image["bytes"]).decode("ascii")
-            label = f"{image['media_type']}, {image['position']}"
+            label = f"{image['media_type']} from {image['sender']}, {image['position']}"
             image_parts.append({"type": "text", "text": f"Tool {tool_call.id}: {label}"})
             image_parts.append(
                 {"type": "image_url", "image_url": {"url": f"data:{image['mime_type']};base64,{data}"}}
             )
         return f"{IMAGE_ANALYSIS_INSTRUCTION}\n{question}"
 
-    return await dispatch_tool(provider_name, name, args, tool_context, analyze_image=attach_images)
+    return await dispatch_tool(
+        provider_name,
+        name,
+        args,
+        tool_context,
+        analyze_image=attach_images,
+        image_budget=image_budget or ImageBudget(inline_only=True),
+    )

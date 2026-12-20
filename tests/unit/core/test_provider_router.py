@@ -229,7 +229,7 @@ def test_nested_vision_charges_generation_and_excludes_image_download(monkeypatc
     now = 0
     calls = []
 
-    async def download(*args):
+    async def download(*args, budget=None):
         nonlocal now
         now += 50
         return [dict(bytes=b"x", mime_type="image/png", sender="u", position="1", media_type="photo")]
@@ -281,7 +281,7 @@ def test_nested_vision_skips_download_when_generation_budget_is_exhausted(monkey
     downloads = 0
     vision_calls = 0
 
-    async def download(*args):
+    async def download(*args, budget=None):
         nonlocal downloads, now
         downloads += 1
         now += 10

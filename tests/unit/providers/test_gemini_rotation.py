@@ -164,7 +164,7 @@ def test_slow_tool_does_not_trip_gemini_attempt_timeout(monkeypatch) -> None:
 
     clock = FakeMonotonic()
 
-    async def slow_tool(fn_call, _tool_context, *, analyze_image=None):
+    async def slow_tool(fn_call, _tool_context, *, analyze_image=None, image_budget=None):
         assert fn_call.name == "transcribe_audio"
         clock.advance(80)
         return "Whisper transcription:\nالسلام عليكم", None
@@ -1352,7 +1352,7 @@ async def test_local_tool_releases_gemini_lease_for_concurrent_chat_and_reclaims
             return SimpleNamespace(text="chat-a done", function_calls=None)
         return SimpleNamespace(text="chat-b done", function_calls=None)
 
-    async def slow_tool(_fn_call, _tool_context, *, analyze_image=None):
+    async def slow_tool(_fn_call, _tool_context, *, analyze_image=None, image_budget=None):
         tool_entered.set()
         await allow_tool_finish.wait()
         return "tool result", None

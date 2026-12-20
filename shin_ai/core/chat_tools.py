@@ -9,7 +9,7 @@ from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queu
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import current_budget, provider_time
-from shin_ai.services.media import load_chat_images, transcribe_chat_audio
+from shin_ai.services.media import ImageBudget, load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
 from shin_ai.utils.context_manager import (
     buffered_chat_messages,
@@ -161,6 +161,7 @@ async def ask_gemini_about_image(
     message_id: str | None,
     *,
     analyze: ImageAnalyzer | None = None,
+    image_budget: ImageBudget | None = None,
 ) -> str:
     """Load images only when a vision model can analyze them."""
     budget = current_budget()
@@ -191,7 +192,12 @@ async def ask_gemini_about_image(
                 )
             return answer
 
-    images = await load_chat_images(platform, msg, message_id)
+    if image_budget and image_budget.exhausted:
+        return "Image byte limit reached for this conversation."
+    images = await load_chat_images(platform, msg, message_id, budget=image_budget)
+    skipped = image_budget and image_budget.skipped_unsupported
+    if not images and skipped:
+        return "Unsupported image format. Use JPEG, PNG or WebP."
     if not images:
         logger.info(
             "No downloadable image found (trigger_id=%s target_id=%s)",
@@ -204,6 +210,10 @@ async def ask_gemini_about_image(
         return "No downloadable image found for that message."
 
     answer = await analyze(question, images)
+    if image_budget:
+        image_budget.retained_bytes += sum(len(image["bytes"]) for image in images)
+    if skipped:
+        answer += "\nSkipped unsupported image formats."
     return format_image_analysis(answer)
 
 
@@ -229,6 +239,7 @@ async def _dispatch_tool_inner(
     tool_context: ChatToolContext | None,
     *,
     analyze_image: ImageAnalyzer | None,
+    image_budget: ImageBudget | None,
 ) -> tuple[str, dict | None, str]:
     if tool_name == "search_web_tool":
         return await search_web_tool(args.get("query", "")), None, "ok"
@@ -259,8 +270,6 @@ async def _dispatch_tool_inner(
         question = args.get("question")
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1_000:
             return "Provide an image question of 1 to 1000 characters.", None, "invalid_args"
-        if analyze_image is None:
-            return await ask_gemini_about_image(question.strip(), platform, msg, message_id), None, "ok"
         return (
             await ask_gemini_about_image(
                 question.strip(),
@@ -268,6 +277,7 @@ async def _dispatch_tool_inner(
                 msg,
                 message_id,
                 analyze=analyze_image,
+                image_budget=image_budget,
             ),
             None,
             "ok",
@@ -423,6 +433,7 @@ async def dispatch_tool(
     tool_context: ChatToolContext | None = None,
     *,
     analyze_image: ImageAnalyzer | None = None,
+    image_budget: ImageBudget | None = None,
 ) -> tuple[str, dict | None]:
     """Validate and dispatch a tool call independent of provider wire format."""
     if not isinstance(args, dict):
@@ -456,6 +467,7 @@ async def dispatch_tool(
             args,
             tool_context,
             analyze_image=analyze_image,
+            image_budget=image_budget,
         )
     except DeferredImageAnalysis as deferred:
         deferred.started = started

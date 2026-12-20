@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from functools import partial
 
 from shin_ai.platforms.base import PlatformAdapter
@@ -109,7 +110,25 @@ async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) 
         return await platform.download_media(media, max_bytes=limit)
 
 
-_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+INLINE_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+def _image_mime_type(value: str | None) -> str:
+    mime = (value or "").partition(";")[0].strip().lower()
+    return "image/jpeg" if mime == "image/jpg" else mime
+
+
+@dataclass(slots=True)
+class ImageBudget:
+    """Raw image bytes retained by one model conversation."""
+
+    inline_only: bool = False
+    retained_bytes: int = 0
+    skipped_unsupported: bool = False
+
+    @property
+    def exhausted(self) -> bool:
+        return self.retained_bytes >= get_settings().runtime.media_max_total_bytes
 
 
 def _image_handles(msg: UnifiedMessage) -> list[UnifiedMedia]:
@@ -117,7 +136,7 @@ def _image_handles(msg: UnifiedMessage) -> list[UnifiedMedia]:
         return [msg.photo, *msg.extra_photos]
     if msg.sticker and not msg.sticker.is_animated and not msg.sticker.is_video:
         return [msg.sticker]
-    if msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES:
+    if msg.document and _image_mime_type(msg.document.mime_type) in INLINE_IMAGE_TYPES:
         return [msg.document]
     return []
 
@@ -145,11 +164,15 @@ async def load_chat_images(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
     message_id: str | None = None,
+    *,
+    budget: ImageBudget | None = None,
 ) -> list[dict]:
     """Load images from the selected message, reply chain, or most recent image/album."""
     limits = get_settings().runtime
     images = []
-    retained_bytes = 0
+    retained_bytes = budget.retained_bytes if budget else 0
+    if budget:
+        budget.skipped_unsupported = False
 
     async def append_images(target: UnifiedMessage) -> bool:
         nonlocal retained_bytes
@@ -162,6 +185,10 @@ async def load_chat_images(
         for index, handle in enumerate(handles, start=1):
             if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
                 break
+            mime = _image_mime_type(handle.mime_type) or ("image/jpeg" if is_photo else "image/webp")
+            if budget and budget.inline_only and mime not in INLINE_IMAGE_TYPES:
+                budget.skipped_unsupported = True
+                continue
             max_bytes = min(limits.media_max_file_bytes, limits.media_max_total_bytes - retained_bytes)
             if max_bytes <= 0 or (handle.size_bytes is not None and handle.size_bytes > max_bytes):
                 continue
@@ -181,7 +208,7 @@ async def load_chat_images(
             images.append(
                 {
                     "bytes": content,
-                    "mime_type": handle.mime_type or ("image/jpeg" if is_photo else "image/webp"),
+                    "mime_type": mime,
                     "sender": (sender.username or sender.first_name) if sender else "Unknown",
                     "position": position,
                     "media_type": "photo" if is_photo else "sticker",
@@ -210,7 +237,7 @@ async def load_chat_images(
         await append_images(target)
         if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
             break
-    if not images:
+    if not images and not (budget and budget.skipped_unsupported):
         anchor: UnifiedMessage | None = None
         async for target in _recent_candidates(platform, msg, seen):
             if anchor is not None and not _is_same_image_burst(anchor, target):

@@ -461,3 +461,51 @@ def test_multiple_audio_and_image_calls_in_one_interaction(monkeypatch):
 
     asyncio.run(scenario())
     assert transcriber.await_count == analyzer.await_count == 4
+
+
+def test_unsupported_image_does_not_select_an_unrelated_photo():
+    platform = _Platform()
+    msg = _message(1, photo=UnifiedMedia("PHOTO", "gif", mime_type="image/gif"))
+    analyzer = AsyncMock()
+    result, _ = asyncio.run(
+        dispatch_tool(
+            "test",
+            "ask_gemini_about_image",
+            {"question": "what?"},
+            (platform, msg),
+            analyze_image=analyzer,
+            image_budget=media_module.ImageBudget(inline_only=True),
+        )
+    )
+    assert "Unsupported image format" in result
+    platform.download_media.assert_not_awaited()
+    platform.get_recent_media_before.assert_not_awaited()
+    analyzer.assert_not_awaited()
+
+
+def test_image_download_uses_only_remaining_conversation_bytes(override_settings):
+    override_settings(media_module, "runtime", media_max_file_bytes=5, media_max_total_bytes=6)
+    budget = media_module.ImageBudget()
+    platform = _Platform()
+    platform.download_media.side_effect = [b"12345", b"ab", b"a"]
+    msg = _message(1, photo=UnifiedMedia("PHOTO", "pic"))
+    analyzer = AsyncMock(return_value="attached")
+
+    async def ask():
+        return await dispatch_tool(
+            "test",
+            "ask_gemini_about_image",
+            {"question": "what?"},
+            (platform, msg),
+            analyze_image=analyzer,
+            image_budget=budget,
+        )
+
+    async def scenario():
+        assert await ask() == ("attached", None)
+        assert await ask() == ("No downloadable image found in this chat.", None)
+        assert await ask() == ("attached", None)
+
+    asyncio.run(scenario())
+    assert [call.kwargs["max_bytes"] for call in platform.download_media.await_args_list] == [5, 1, 1]
+    assert budget.retained_bytes == 6
