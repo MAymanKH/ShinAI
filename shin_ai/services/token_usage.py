@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import re
@@ -43,10 +44,10 @@ CREATE TABLE IF NOT EXISTS token_usage_log_imports (
 """
 
 _TEXT_USAGE_PATTERN = re.compile(
-    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s*\|.*?"
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2}[\sT]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s*[\|\s].*?"
     r"Model usage\s+[—-]\s+"
-    r"provider=(?P<provider>\S+)\s+"
-    r"model=(?P<model>\S+)\s+"
+    r"provider=(?P<provider>.+?)\s+"
+    r"model=(?P<model>.+?)\s+"
     r"stage=(?P<stage>\S+)\s+"
     r"turn=(?P<turn>-?\d+)\s+"
     r"input=(?P<input>\S+)\s+"
@@ -527,11 +528,13 @@ def _parse_log_usage_line(line: str) -> tuple[str, str, str, str, int, int, int,
         return None
     raw_ts = match.group("timestamp")
     try:
-        when = datetime.strptime(raw_ts.split(".", 1)[0], "%Y-%m-%d %H:%M:%S")
+        when = datetime.fromisoformat(raw_ts)
     except ValueError:
         return None
-    # Text file logs record local wall-clock time; convert to UTC day.
-    day = when.astimezone().astimezone(UTC).strftime("%Y-%m-%d")
+    # Naive text file logs record local wall-clock time; aware ISO logs keep their offset.
+    if when.tzinfo is None:
+        when = when.astimezone()
+    day = when.astimezone(UTC).strftime("%Y-%m-%d")
     uncached_in, cached_in, uncached_out, cached_out = split_token_counts(
         _parse_optional_int(match.group("input")),
         _parse_optional_int(match.group("cached")),
@@ -548,6 +551,12 @@ def _parse_log_usage_line(line: str) -> tuple[str, str, str, str, int, int, int,
         uncached_out,
         cached_out,
     )
+
+
+def _open_log_file(path: Path):
+    if path.suffix.lower() == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8-sig", errors="replace")
+    return path.open("r", encoding="utf-8-sig", errors="replace")
 
 
 def backfill_from_log_files(
@@ -581,7 +590,7 @@ def backfill_from_log_files(
             if not path.is_file():
                 continue
             seen_in_file: dict[str, int] = {}
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
+            with _open_log_file(path) as handle:
                 for line in handle:
                     parsed = _parse_log_usage_line(line)
                     if parsed is None:
@@ -643,7 +652,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if args.backfill_logs:
         imported, skipped = backfill_from_log_files(args.backfill_logs, database=database)
-        print(f"Imported {imported:,} usage entries ({skipped:,} duplicates skipped).")
+        days = sorted({record.day for record in load_token_usage(database=database)})
+        span = f" Stored UTC days: {len(days)} ({days[0]} to {days[-1]})." if days else ""
+        print(f"Imported {imported:,} usage entries ({skipped:,} duplicates skipped).{span}")
         return
 
     records = load_token_usage(database=database)

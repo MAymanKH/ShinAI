@@ -247,6 +247,7 @@ def test_cli_backfill_and_dump(tmp_path) -> None:
         text=True,
     )
     assert "Imported 1 usage entries (0 duplicates skipped)." in backfill_out
+    assert "Stored UTC days: 1 (2026-12-10 to 2026-12-10)." in backfill_out
 
     dump_out = subprocess.check_output(
         [sys.executable, "-m", "shin_ai.services.token_usage", "--database", str(database)],
@@ -255,6 +256,30 @@ def test_cli_backfill_and_dump(tmp_path) -> None:
     dumped = json.loads(dump_out.strip())
     assert dumped["day"] == "2026-12-10"
     assert dumped["total_tokens"] == 450
+
+
+def test_backfill_supports_gzip_and_iso_timestamps(tmp_path) -> None:
+    import gzip
+
+    database = tmp_path / "gz.sqlite3"
+    gz_log = tmp_path / "shinai_bot.log.2.gz"
+    with gzip.open(gz_log, "wt", encoding="utf-8") as handle:
+        handle.write(
+            "2026-12-14T23:30:00.123Z 23:30:00 | INFO | provider.usage | "
+            "Model usage — provider=my_gemini model=gemini-3-flash stage=chat turn=1 "
+            "input=900 cached=300 output=100 cache_hit=33.3% duration_ms=250\n"
+        )
+
+    imported, skipped = token_usage.backfill_from_log_files([gz_log], database=database)
+    assert (imported, skipped) == (1, 0)
+    rows = token_usage.load_token_usage(database=database)
+    assert len(rows) == 1
+    assert (rows[0].day, rows[0].input_tokens, rows[0].cached_input_tokens, rows[0].output_tokens) == (
+        "2026-12-14",
+        600,
+        300,
+        100,
+    )
 
 
 @pytest.mark.asyncio

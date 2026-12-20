@@ -70,6 +70,11 @@ p { margin: .6rem 0; }
 .metrics div { padding: 1rem; border-inline-start: 3px solid var(--teal); }
 .metrics dt { color: var(--muted); font-size: .875rem; }
 .metrics dd { font-size: clamp(1.6rem, 4vw, 2.4rem); font-weight: 700; margin: 0; }
+.token-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: .5rem 1rem; margin: .9rem 0 .5rem; }
+.token-metrics div { padding: .65rem .9rem; border-inline-start: 3px solid var(--teal); background: var(--paper); }
+.token-metrics dt { color: var(--muted); font-size: .8rem; }
+.token-metrics dd { font-size: clamp(1.25rem, 3vw, 1.85rem); font-weight: 700; margin: 0; overflow-wrap: anywhere; }
 .num, dd { font-variant-numeric: tabular-nums; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
 .grid > * { min-width: 0; }
@@ -86,6 +91,7 @@ figure { margin: 1rem 0 0; }
 .day-stack span { display: block; width: 100%; height: var(--seg); background: var(--swatch); }
 .day-stack span:last-child { border-radius: 2px 2px 0 0; }
 .day-stack:hover, .day-stack:focus-visible { filter: brightness(1.18); }
+.today-bar { opacity: .82; }
 .legend { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; margin: .85rem 0 0; font-size: .85rem; color: var(--muted); }
 .legend span { display: inline-flex; align-items: center; gap: .4rem; }
 .swatch { width: .75rem; height: .75rem; border-radius: 2px; background: var(--swatch, var(--teal)); flex-shrink: 0; }
@@ -335,8 +341,14 @@ def _daily_chart(start, counts):
     )
 
 
-def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
+def _daily_token_charts(
+    start: date,
+    daily_tokens: list[_TokenTotals],
+    *,
+    earliest_day: date | None,
+) -> str:
     days = [(start + offset * _DAY, totals) for offset, totals in enumerate(daily_tokens)]
+    today_index = len(days) - 1
     token_peak = max((totals.total_tokens for _, totals in days), default=0)
     request_peak = max((totals.requests for _, totals in days), default=0)
 
@@ -356,13 +368,15 @@ def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
             for _, attr, swatch in _TOKEN_CATEGORIES
             if token_peak and getattr(totals, attr) > 0
         )
+        day_label = f"{day:%b %d} UTC (today so far)" if index == today_index else f"{day:%b %d} UTC"
         tip = (
-            f"{day:%b %d} UTC, {totals.total_tokens:,} tokens ({totals.requests:,} reqs) · "
+            f"{day_label}, {totals.total_tokens:,} tokens ({totals.requests:,} reqs) · "
             f"In {totals.input_tokens:,} · Cached in {totals.cached_input_tokens:,} · "
             f"Out {totals.output_tokens:,} · Cached out {totals.cached_output_tokens:,}"
         )
+        bar_class = "day-stack today-bar" if index == today_index else "day-stack"
         token_bars.append(
-            f'<div class="day-stack" role="img" {_tooltip(tip, first=index == 0)}>{segments}</div>'
+            f'<div class="{bar_class}" role="img" {_tooltip(tip, first=index == 0)}>{segments}</div>'
         )
 
     if token_peak:
@@ -374,20 +388,25 @@ def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
     else:
         token_caption = "No dated token spend in this period."
 
-    request_bars = "".join(
-        f'<div class="day" role="img" {_tooltip(f"{day:%b %d} UTC, {totals.requests:,} model requests", first=index == 0)}>'
-        f'<i style="--fill:{100 * totals.requests / (request_peak or 1):.4f}%"></i></div>'
-        for index, (day, totals) in enumerate(days)
-    )
+    request_bars = []
+    for index, (day, totals) in enumerate(days):
+        day_label = f"{day:%b %d} UTC (today so far)" if index == today_index else f"{day:%b %d} UTC"
+        bar_class = "day today-bar" if index == today_index else "day"
+        request_bars.append(
+            f'<div class="{bar_class}" role="img" '
+            f"{_tooltip(f'{day_label}, {totals.requests:,} model requests', first=index == 0)}>"
+            f'<i style="--fill:{100 * totals.requests / (request_peak or 1):.4f}%"></i></div>'
+        )
     if request_peak:
         req_peak_day, req_peak_totals = max(days, key=lambda item: item[1].requests)
         request_caption = f"Peak of {req_peak_totals.requests:,} model requests on {req_peak_day:%b %d}."
     else:
         request_caption = "No dated model requests in this period."
 
+    table_start = max(start, earliest_day) if earliest_day is not None else start
     table_rows = [
         (
-            day,
+            f"{day} (today)" if index == today_index else day,
             f"{totals.requests:,}",
             f"{totals.input_tokens:,}",
             f"{totals.cached_input_tokens:,}",
@@ -395,7 +414,8 @@ def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
             f"{totals.cached_output_tokens:,}",
             f"{totals.total_tokens:,}",
         )
-        for day, totals in days
+        for index, (day, totals) in enumerate(days)
+        if day >= table_start
     ]
 
     return (
@@ -403,13 +423,13 @@ def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
         f'<figure><div class="daily" role="group" aria-label="Daily spent tokens by category" data-chart="0">'
         f"{''.join(token_bars)}</div>"
         f'<div class="axis"><span>{days[0][0]:%b %d}</span>'
-        f"<span>{days[-1][0]:%b %d} UTC</span></div>"
+        f"<span>{days[-1][0]:%b %d} UTC (today)</span></div>"
         f"<figcaption>{token_caption}</figcaption></figure>"
         f'<h3 class="chart-title">Model requests</h3>'
         f'<figure><div class="daily" role="group" aria-label="Daily model requests" data-chart="0">'
-        f"{request_bars}</div>"
+        f"{''.join(request_bars)}</div>"
         f'<div class="axis"><span>{days[0][0]:%b %d}</span>'
-        f"<span>{days[-1][0]:%b %d} UTC</span></div>"
+        f"<span>{days[-1][0]:%b %d} UTC (today)</span></div>"
         f"<figcaption>{request_caption}</figcaption></figure>"
         f"<details><summary>Daily tokens &amp; requests</summary>{
             _table(
@@ -526,6 +546,7 @@ def render_analytics_report(
     recent_rows = []
     today_count = valid_times = discord_without_server = unknown_users = unknown_chats = legacy_platform = 0
 
+    token_chart_start = today - (_DAYS - 1) * _DAY
     all_tokens = _TokenTotals()
     recent_tokens = _TokenTotals()
     previous_tokens = _TokenTotals()
@@ -534,6 +555,7 @@ def render_analytics_report(
     stage_tokens: defaultdict[str, _TokenTotals] = defaultdict(_TokenTotals)
     model_tokens: defaultdict[tuple[str, str], _TokenTotals] = defaultdict(_TokenTotals)
     earliest_token_day: date | None = None
+    tracked_token_days: set[date] = set()
 
     for record in token_usage:
         try:
@@ -544,14 +566,15 @@ def render_analytics_report(
             continue
         days_ago = (today - record_day).days
         all_tokens.add(record)
+        tracked_token_days.add(record_day)
         if earliest_token_day is None or record_day < earliest_token_day:
             earliest_token_day = record_day
         if days_ago == 0:
             today_tokens.add(record)
-        elif 1 <= days_ago <= _DAYS:
+        if 0 <= days_ago < _DAYS:
             recent_tokens.add(record)
-            daily_tokens[_DAYS - days_ago].add(record)
-        elif _DAYS < days_ago <= 2 * _DAYS:
+            daily_tokens[_DAYS - 1 - days_ago].add(record)
+        elif _DAYS <= days_ago < 2 * _DAYS:
             previous_tokens.add(record)
         stage_label = _STAGES.get(record.stage.casefold(), record.stage.title() if record.stage else "Other")
         stage_tokens[stage_label].add(record)
@@ -666,10 +689,46 @@ def render_analytics_report(
             _metric("Platform accounts", len(users)),
             _metric("Chats & channels", len(chats)),
             _metric("Platforms", len(platforms)),
-            _metric("Spent tokens", all_tokens.total_tokens),
-            _metric("Model requests", all_tokens.requests),
         )
     )
+    all_input_tokens = all_tokens.input_tokens + all_tokens.cached_input_tokens
+    all_cache_share = f"{all_tokens.cached_input_tokens / all_input_tokens:.1%}" if all_input_tokens else "—"
+    token_totals_strip = (
+        '<dl class="token-metrics">'
+        f'<div><dt>Recorded tokens</dt><dd class="num">{all_tokens.total_tokens:,}</dd></div>'
+        f'<div><dt>Model requests</dt><dd class="num">{all_tokens.requests:,}</dd></div>'
+        f'<div><dt>Input cache share</dt><dd class="num">{all_cache_share}</dd></div>'
+        "</dl>"
+    )
+    token_period = f"{token_chart_start:%d %b %Y} to {today:%d %b %Y} UTC"
+    has_prior_token_window = earliest_token_day is not None and earliest_token_day < token_chart_start
+    if earliest_token_day is None:
+        token_summary = (
+            "<p>No model token usage has been recorded yet. Counts begin accumulating once token "
+            "persistence is enabled.</p>"
+        )
+    elif has_prior_token_window:
+        token_summary = (
+            f'<p><strong class="num">{recent_tokens.total_tokens:,}</strong> spent tokens across '
+            f'<strong class="num">{recent_tokens.requests:,}</strong> model requests in the last 30 days '
+            f'through today, compared with <strong class="num">{previous_tokens.total_tokens:,}</strong> '
+            f'tokens (<strong class="num">{previous_tokens.requests:,}</strong> requests) in the prior 30 days.</p>'
+            f'<p class="note">{token_period}. Today so far: '
+            f'<strong class="num">{today_tokens.total_tokens:,}</strong> tokens across '
+            f'<strong class="num">{today_tokens.requests:,}</strong> requests. '
+            f"Tracked since {earliest_token_day.isoformat()}.</p>"
+        )
+    else:
+        day_word = "day" if len(tracked_token_days) == 1 else "days"
+        token_summary = (
+            f'<p><strong class="num">{recent_tokens.total_tokens:,}</strong> spent tokens across '
+            f'<strong class="num">{recent_tokens.requests:,}</strong> model requests over '
+            f'<strong class="num">{len(tracked_token_days):,}</strong> tracked {day_word} since '
+            f"{earliest_token_day.isoformat()} UTC.</p>"
+            f'<p class="note">{token_period}. Today so far: '
+            f'<strong class="num">{today_tokens.total_tokens:,}</strong> tokens across '
+            f'<strong class="num">{today_tokens.requests:,}</strong> requests.</p>'
+        )
     token_category_rows = [(label, getattr(all_tokens, attr)) for label, attr, _ in _TOKEN_CATEGORIES]
     token_swatches = {label: swatch for label, _, swatch in _TOKEN_CATEGORIES}
     token_period_rows = [
@@ -789,17 +848,9 @@ Earliest dated record: {_date(earliest)}.</p></section>
 </section>
 <section id="tokens" class="panel">
 <h2>Spent tokens &amp; model requests</h2>
-<p><strong class="num">{recent_tokens.total_tokens:,}</strong> spent tokens across
-<strong class="num">{
-        recent_tokens.requests:,}</strong> model requests in the last 30 complete days, compared with
-<strong class="num">{previous_tokens.total_tokens:,}</strong> tokens (<strong class="num">{
-        previous_tokens.requests:,}</strong> requests) in the previous 30 days.</p>
-<p class="note">{period}. Today so far: <strong class="num">{
-        today_tokens.total_tokens:,}</strong> tokens across
-<strong class="num">{today_tokens.requests:,}</strong> requests. Earliest token record: {
-        earliest_token_day.isoformat() if earliest_token_day else "None yet"
-    }.</p>
-{_daily_token_charts(start, daily_tokens)}
+{token_totals_strip}
+{token_summary}
+{_daily_token_charts(token_chart_start, daily_tokens, earliest_day=earliest_token_day)}
 <div class="grid chart-title">
 <div>
 <h3>Token categories</h3>
