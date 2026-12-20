@@ -1,7 +1,7 @@
 import asyncio
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 from pyrogram import Client, StopPropagation, filters
 from pyrogram.enums import ChatType
@@ -10,6 +10,7 @@ from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMa
 
 from shin_ai.handlers.analytics_report import render_analytics_report
 from shin_ai.handlers.common import COMMAND_HANDLER_GROUP
+from shin_ai.services.token_usage import load_token_usage
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory import _get_memory_collection
@@ -127,15 +128,23 @@ def _compute_analytics_data():
             logger.error("Error loading analytics data batch at offset %s", offset)
             raise
 
+    token_usage = load_token_usage()
+
     if not metadatas:
         return {
             "metadatas": [],
             "user_counts": Counter(),
             "chat_counts": Counter(),
             "chat_label_by_id": {},
+            "platform_counts": Counter(),
+            "last_1h_interactions": 0,
             "last_24h_interactions": 0,
+            "last_7d_interactions": 0,
+            "last_30d_interactions": 0,
+            "last_year_interactions": 0,
             "recent_activities": [],
             "total_interactions": 0,
+            "token_usage": token_usage,
             "snapshot_time": datetime.now(UTC),
         }
 
@@ -195,6 +204,7 @@ def _compute_analytics_data():
         "last_year_interactions": last_year_interactions,
         "recent_activities": recent_activities,
         "total_interactions": len(metadatas),
+        "token_usage": token_usage,
         "snapshot_time": datetime.fromtimestamp(current_time, UTC),
     }
 
@@ -234,6 +244,37 @@ def _view_item_count(analytics, view: str) -> int:
     return 0
 
 
+def _summarize_token_usage(token_usage, snapshot_time: datetime) -> tuple[dict[str, int], dict[str, int]]:
+    today = snapshot_time.date()
+    cutoff_30d = today - timedelta(days=30)
+    all_time = {
+        "requests": 0,
+        "input": 0,
+        "cached_input": 0,
+        "output": 0,
+        "cached_output": 0,
+        "total": 0,
+    }
+    last_30d = {"requests": 0, "total": 0}
+    for record in token_usage:
+        try:
+            record_day = date.fromisoformat(record.day)
+        except ValueError:
+            continue
+        if record_day > today:
+            continue
+        all_time["requests"] += record.requests
+        all_time["input"] += record.input_tokens
+        all_time["cached_input"] += record.cached_input_tokens
+        all_time["output"] += record.output_tokens
+        all_time["cached_output"] += record.cached_output_tokens
+        all_time["total"] += record.total_tokens
+        if cutoff_30d <= record_day <= today:
+            last_30d["requests"] += record.requests
+            last_30d["total"] += record.total_tokens
+    return all_time, last_30d
+
+
 def _main_view_text(analytics):
     top_users = analytics["user_counts"].most_common(10)
     user_text = "\n".join(
@@ -267,6 +308,11 @@ def _main_view_text(analytics):
     if not recent_text:
         recent_text = "No recent activity."
 
+    token_all, token_30d = _summarize_token_usage(
+        analytics.get("token_usage", ()),
+        analytics.get("snapshot_time") or datetime.now(UTC),
+    )
+
     return (
         f"📊 **Bot Analytics**\n\n"
         f"**Total Interactions:** {analytics['total_interactions']}\n"
@@ -275,6 +321,11 @@ def _main_view_text(analytics):
         f"**Last 7 Days:** {analytics['last_7d_interactions']}\n"
         f"**Last 24 Hours:** {analytics['last_24h_interactions']}\n"
         f"**Last 1 Hour:** {analytics['last_1h_interactions']}\n\n"
+        f"🪙 **Token Usage:**\n"
+        f"• All Time: {token_all['total']:,} tokens ({token_all['requests']:,} reqs)\n"
+        f"• Last 30 Days: {token_30d['total']:,} tokens ({token_30d['requests']:,} reqs)\n"
+        f"• Input: {token_all['input']:,} | Cached In: {token_all['cached_input']:,}\n"
+        f"• Output: {token_all['output']:,} | Cached Out: {token_all['cached_output']:,}\n\n"
         f"👤 **Top 10 Users:**\n{user_text}\n\n"
         f"💬 **Top 10 Chats/Groups:**\n{chat_text}\n\n"
         f"🧭 **Top Platforms:**\n{platform_text}\n\n"
@@ -392,7 +443,7 @@ def _render_activity_view(analytics, requested_page: int):
 
 
 def _render_view(analytics, view: str, page: int):
-    if analytics["total_interactions"] == 0:
+    if analytics["total_interactions"] == 0 and not analytics.get("token_usage"):
         return "No interaction data found in database.", _main_keyboard()
 
     if view == "main":
@@ -426,7 +477,10 @@ def register(client) -> None:
                 else:
                     analytics = await load_analytics_data()
                     document = await asyncio.to_thread(
-                        render_analytics_report, analytics["recent_activities"], analytics["snapshot_time"]
+                        render_analytics_report,
+                        analytics["recent_activities"],
+                        analytics["snapshot_time"],
+                        analytics.get("token_usage", ()),
                     )
                     with document:
                         if msg.chat.type == ChatType.PRIVATE:

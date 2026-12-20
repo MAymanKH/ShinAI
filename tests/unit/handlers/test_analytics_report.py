@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from bs4 import BeautifulSoup
 
 from shin_ai.handlers.analytics_report import render_analytics_report
+from shin_ai.services.token_usage import TokenUsageRecord
 
 
 def test_report_groups_platform_ids_and_handles_legacy_metadata():
@@ -40,7 +41,7 @@ def test_report_groups_platform_ids_and_handles_legacy_metadata():
     with render_analytics_report(records, now) as document:
         soup = BeautifulSoup(document.read(), "html.parser")
 
-    assert [node.get_text() for node in soup.select(".metrics dd")] == ["5", "2", "4", "3"]
+    assert [node.get_text() for node in soup.select(".metrics dd")] == ["5", "2", "4", "3", "0", "0"]
     assert [node.get_text() for node in soup.select("#people p strong")] == ["2", "1", "1", "0"]
     assert soup.select_one('.day[data-tip="Nov 19 UTC, 2 saved interactions"]')
     assert soup.select_one('.heat td[data-tip="Thu 12:00 UTC, 2 saved interactions"]')
@@ -118,5 +119,126 @@ def test_report_with_no_saved_interactions():
     with render_analytics_report([], datetime(2026, 11, 20, tzinfo=UTC)) as document:
         soup = BeautifulSoup(document.read(), "html.parser")
 
-    assert [node.get_text() for node in soup.select(".metrics dd")] == ["0"] * 4
+    assert [node.get_text() for node in soup.select(".metrics dd")] == ["0"] * 6
     assert "No dated interactions in this period." in soup.get_text()
+    assert "No dated token spend in this period." in soup.get_text()
+    assert "No dated model requests in this period." in soup.get_text()
+
+
+def test_report_renders_spent_tokens_categories_and_request_history():
+    now = datetime(2026, 11, 20, 12, tzinfo=UTC)
+    usage = [
+        # Today (UTC): counted in all-time and "Today so far", excluded from the 30 complete days.
+        TokenUsageRecord(
+            day="2026-11-20",
+            provider="gemini",
+            model="gemini-3-flash",
+            stage="chat",
+            requests=3,
+            input_tokens=500,
+            cached_input_tokens=1_000,
+            output_tokens=200,
+            cached_output_tokens=25,
+        ),
+        # Inside last 30 complete days.
+        TokenUsageRecord(
+            day="2026-11-19",
+            provider="gemini",
+            model="gemini-3-flash",
+            stage="chat",
+            requests=5,
+            input_tokens=2_000,
+            cached_input_tokens=6_000,
+            output_tokens=800,
+            cached_output_tokens=100,
+        ),
+        TokenUsageRecord(
+            day="2026-11-19",
+            provider="gemini",
+            model="gemini-decision-2",
+            stage="preflight",
+            requests=4,
+            input_tokens=400,
+            cached_input_tokens=0,
+            output_tokens=0,
+            cached_output_tokens=0,
+        ),
+        # Inside previous 30 complete days.
+        TokenUsageRecord(
+            day="2026-10-15",
+            provider="openai<script>",
+            model="gpt-test",
+            stage="chat",
+            requests=2,
+            input_tokens=1_000,
+            cached_input_tokens=500,
+            output_tokens=300,
+            cached_output_tokens=0,
+        ),
+        # Future day relative to snapshot must be ignored.
+        TokenUsageRecord(
+            day="2026-11-21",
+            provider="gemini",
+            model="gemini-3-flash",
+            stage="chat",
+            requests=99,
+            input_tokens=99_000,
+            cached_input_tokens=0,
+            output_tokens=0,
+            cached_output_tokens=0,
+        ),
+    ]
+
+    with render_analytics_report([], now, token_usage=usage) as document:
+        soup = BeautifulSoup(document.read(), "html.parser")
+
+    # All-time totals: 1,725 (today) + 9,300 (Nov 19) + 1,800 (Oct 15) = 12,825 tokens across 14 requests.
+    assert [node.get_text() for node in soup.select(".metrics dd")] == [
+        "0",
+        "0",
+        "0",
+        "0",
+        "12,825",
+        "14",
+    ]
+    # Headline numbers: recent tokens, recent reqs, prior tokens, prior reqs, today tokens, today reqs.
+    assert [node.get_text() for node in soup.select("#tokens > p strong")] == [
+        "9,300",
+        "9",
+        "1,800",
+        "2",
+        "1,725",
+        "3",
+    ]
+    # Stacked token bar & daily request bar tooltips on Nov 19.
+    nov_19_tokens = soup.select_one(
+        '#tokens .day-stack[data-tip="Nov 19 UTC, 9,300 tokens (9 reqs) · '
+        'In 2,400 · Cached in 6,000 · Out 800 · Cached out 100"]'
+    )
+    assert nov_19_tokens is not None
+    assert len(nov_19_tokens.select("span")) == 4
+    assert soup.select_one('#tokens .day[data-tip="Nov 19 UTC, 9 model requests"]') is not None
+
+    # All 4 categories appear in the category breakdown with exact counts.
+    category_items = [
+        (li.select("span")[0].get_text(), li.select("span")[1].get_text())
+        for li in soup.select("#tokens .grid > div:first-child .bars li")
+    ]
+    assert category_items == [
+        ("Input", "3,900 (30.4%)"),
+        ("Cached input", "7,500 (58.5%)"),
+        ("Output", "1,300 (10.1%)"),
+        ("Cached output", "125 (1.0%)"),
+    ]
+
+    # Provider/model names are HTML-escaped and sorted by total tokens descending.
+    assert soup.find("script", string=lambda text: text and "openai" in text) is None
+    model_rows = [
+        [cell.get_text() for cell in row.select("td")]
+        for row in soup.select("#tokens .grid > div:last-child details tbody tr")
+    ]
+    assert model_rows == [
+        ["gemini", "gemini-3-flash", "8", "2,500", "7,000", "1,000", "125", "10,625"],
+        ["openai<script>", "gpt-test", "2", "1,000", "500", "300", "0", "1,800"],
+        ["gemini", "gemini-decision-2", "4", "400", "0", "0", "0", "400"],
+    ]

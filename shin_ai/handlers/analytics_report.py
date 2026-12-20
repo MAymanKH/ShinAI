@@ -1,10 +1,13 @@
 """Build the standalone admin report from saved interaction metadata."""
 
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html import escape
 from io import BytesIO
+
+from shin_ai.services.token_usage import TokenUsageRecord
 
 _DAY = timedelta(days=1)
 _DAYS = 30
@@ -17,6 +20,18 @@ _TRIGGERS = {
     "automatic": "Proactive interaction",
 }
 _DELIVERIES = {"text": "Text", "reaction": "Reaction", "sticker": "Sticker", "moderation": "Moderation"}
+_STAGES = {
+    "chat": "Chat",
+    "preflight": "Preflight",
+    "image": "Image analysis",
+    "transcription": "Transcription",
+}
+_TOKEN_CATEGORIES = (
+    ("Input", "input_tokens", "var(--tok-in)"),
+    ("Cached input", "cached_input_tokens", "var(--tok-cin)"),
+    ("Output", "output_tokens", "var(--tok-out)"),
+    ("Cached output", "cached_output_tokens", "var(--tok-cout)"),
+)
 _CHAT_TYPES = {
     "PRIVATE": "Direct message",
     "BOT": "Direct message",
@@ -33,6 +48,7 @@ _STYLE = """
   --paper: #101923; --panel: #172430; --ink: #edf5f8; --muted: #b0c3d0;
   --edge: #364b5a; --teal: #79e4cc; --header: #0c141d;
   --heat: 121, 228, 204;
+  --tok-in: #79e4cc; --tok-cin: #62b6ff; --tok-out: #f5b963; --tok-cout: #c699ff;
   font: 100%/1.5 system-ui, sans-serif; color: var(--ink); background: var(--paper);
 }
 * { box-sizing: border-box; }
@@ -66,6 +82,14 @@ figure { margin: 1rem 0 0; }
 .day { display: flex; align-items: end; }
 .day i { display: block; width: 100%; height: var(--fill); background: var(--teal); border-radius: 2px 2px 0 0; }
 .day:hover i, .day:focus-visible i { background: var(--ink); }
+.day-stack { display: flex; flex-direction: column-reverse; align-items: stretch; justify-content: flex-start; height: 100%; }
+.day-stack span { display: block; width: 100%; height: var(--seg); background: var(--swatch); }
+.day-stack span:last-child { border-radius: 2px 2px 0 0; }
+.day-stack:hover, .day-stack:focus-visible { filter: brightness(1.18); }
+.legend { display: flex; flex-wrap: wrap; gap: .45rem 1.1rem; margin: .85rem 0 0; font-size: .85rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: .4rem; }
+.swatch { width: .75rem; height: .75rem; border-radius: 2px; background: var(--swatch, var(--teal)); flex-shrink: 0; }
+.chart-title { margin-top: 1.25rem; }
 .axis { display: flex; justify-content: space-between; gap: .5rem; color: var(--muted); font-size: .8rem; }
 .heat { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 2px; margin: .8rem 0; }
 .heat th { font-size: .7rem; font-weight: 500; color: var(--muted); padding: 0; text-align: left; }
@@ -83,7 +107,7 @@ figure { margin: 1rem 0 0; }
 .bar-label { display: flex; justify-content: space-between; gap: .75rem; overflow-wrap: anywhere; }
 .bar-label .num { flex-shrink: 0; }
 .track { display: block; height: .38rem; background: var(--paper); margin-top: .25rem; }
-.track i { display: block; height: 100%; width: var(--fill); background: var(--teal); }
+.track i { display: block; height: 100%; width: var(--fill); background: var(--swatch, var(--teal)); }
 details { margin-top: 1rem; border-top: 1px solid var(--edge); padding-top: .7rem; }
 summary { cursor: pointer; color: var(--teal); font-weight: 650; }
 .scroll { overflow-x: auto; }
@@ -102,6 +126,7 @@ footer { padding-block: 0 2rem; }
     color-scheme: light;
     --paper: #fff; --panel: #fff; --ink: #142c38; --muted: #49616d;
     --edge: #ccdae0; --teal: #056b66; --header: #fff; --heat: 5, 107, 102;
+    --tok-in: #056b66; --tok-cin: #1759a5; --tok-out: #a85d00; --tok-cout: #6b3fa0;
   }
   .wrap { width: 100%; } nav { display: none; } section, figure { break-inside: avoid; }
   * { print-color-adjust: exact; }
@@ -202,6 +227,26 @@ class _Usage:
             self.kind = self.kind or kind
 
 
+@dataclass(slots=True)
+class _TokenTotals:
+    requests: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    cached_output_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.cached_input_tokens + self.output_tokens + self.cached_output_tokens
+
+    def add(self, record: TokenUsageRecord) -> None:
+        self.requests += max(0, record.requests)
+        self.input_tokens += max(0, record.input_tokens)
+        self.cached_input_tokens += max(0, record.cached_input_tokens)
+        self.output_tokens += max(0, record.output_tokens)
+        self.cached_output_tokens += max(0, record.cached_output_tokens)
+
+
 def _value(meta: dict, key: str) -> str:
     value = meta.get(key)
     text = str(value).strip() if value is not None else ""
@@ -244,16 +289,18 @@ def _table(headers, rows, *, numeric=()):
     )
 
 
-def _bars(rows, *, denominator=None):
+def _bars(rows, *, denominator=None, swatches=None):
     if not rows:
         return '<p class="note">No records to show.</p>'
-    scale = denominator or max(count for _, count in rows)
+    scale = denominator if denominator is not None else max(count for _, count in rows)
+    color_map = swatches or {}
     return (
         '<ul class="bars">'
         + "".join(
             f'<li><div class="bar-label"><span>{escape(label)}</span><span class="num">'
-            f"{count:,}{f' ({count / scale:.1%})' if denominator else ''}</span></div>"
-            f'<span class="track" aria-hidden="true"><i style="--fill:{100 * count / scale:.4f}%"></i></span></li>'
+            f"{count:,}{f' ({count / scale:.1%})' if denominator is not None and scale else ''}</span></div>"
+            f'<span class="track" aria-hidden="true"><i style="--fill:{(100 * count / scale) if scale else 0.0:.4f}%'
+            f'{f";--swatch:{color_map[label]}" if label in color_map else ""}"></i></span></li>'
             for label, count in rows
         )
         + "</ul>"
@@ -284,6 +331,100 @@ def _daily_chart(start, counts):
         f"<figcaption>{caption}</figcaption></figure>"
         f"<details><summary>Daily counts</summary>{
             _table(('Date (UTC)', 'Interactions'), [(day, f'{count:,}') for day, count in days], numeric=(1,))
+        }</details>"
+    )
+
+
+def _daily_token_charts(start: date, daily_tokens: list[_TokenTotals]) -> str:
+    days = [(start + offset * _DAY, totals) for offset, totals in enumerate(daily_tokens)]
+    token_peak = max((totals.total_tokens for _, totals in days), default=0)
+    request_peak = max((totals.requests for _, totals in days), default=0)
+
+    legend = (
+        '<div class="legend" aria-label="Token categories">'
+        + "".join(
+            f'<span><i class="swatch" style="--swatch:{swatch}" aria-hidden="true"></i>{escape(label)}</span>'
+            for label, _, swatch in _TOKEN_CATEGORIES
+        )
+        + "</div>"
+    )
+
+    token_bars = []
+    for index, (day, totals) in enumerate(days):
+        segments = "".join(
+            f'<span style="--seg:{100 * getattr(totals, attr) / token_peak:.4f}%;--swatch:{swatch}"></span>'
+            for _, attr, swatch in _TOKEN_CATEGORIES
+            if token_peak and getattr(totals, attr) > 0
+        )
+        tip = (
+            f"{day:%b %d} UTC, {totals.total_tokens:,} tokens ({totals.requests:,} reqs) · "
+            f"In {totals.input_tokens:,} · Cached in {totals.cached_input_tokens:,} · "
+            f"Out {totals.output_tokens:,} · Cached out {totals.cached_output_tokens:,}"
+        )
+        token_bars.append(
+            f'<div class="day-stack" role="img" {_tooltip(tip, first=index == 0)}>{segments}</div>'
+        )
+
+    if token_peak:
+        peak_day, peak_totals = max(days, key=lambda item: item[1].total_tokens)
+        period_input = sum(totals.input_tokens + totals.cached_input_tokens for _, totals in days)
+        period_cached_in = sum(totals.cached_input_tokens for _, totals in days)
+        cache_note = f" Input cache share: {period_cached_in / period_input:.1%}." if period_input else ""
+        token_caption = f"Peak of {peak_totals.total_tokens:,} tokens on {peak_day:%b %d}.{cache_note}"
+    else:
+        token_caption = "No dated token spend in this period."
+
+    request_bars = "".join(
+        f'<div class="day" role="img" {_tooltip(f"{day:%b %d} UTC, {totals.requests:,} model requests", first=index == 0)}>'
+        f'<i style="--fill:{100 * totals.requests / (request_peak or 1):.4f}%"></i></div>'
+        for index, (day, totals) in enumerate(days)
+    )
+    if request_peak:
+        req_peak_day, req_peak_totals = max(days, key=lambda item: item[1].requests)
+        request_caption = f"Peak of {req_peak_totals.requests:,} model requests on {req_peak_day:%b %d}."
+    else:
+        request_caption = "No dated model requests in this period."
+
+    table_rows = [
+        (
+            day,
+            f"{totals.requests:,}",
+            f"{totals.input_tokens:,}",
+            f"{totals.cached_input_tokens:,}",
+            f"{totals.output_tokens:,}",
+            f"{totals.cached_output_tokens:,}",
+            f"{totals.total_tokens:,}",
+        )
+        for day, totals in days
+    ]
+
+    return (
+        f"{legend}"
+        f'<figure><div class="daily" role="group" aria-label="Daily spent tokens by category" data-chart="0">'
+        f"{''.join(token_bars)}</div>"
+        f'<div class="axis"><span>{days[0][0]:%b %d}</span>'
+        f"<span>{days[-1][0]:%b %d} UTC</span></div>"
+        f"<figcaption>{token_caption}</figcaption></figure>"
+        f'<h3 class="chart-title">Model requests</h3>'
+        f'<figure><div class="daily" role="group" aria-label="Daily model requests" data-chart="0">'
+        f"{request_bars}</div>"
+        f'<div class="axis"><span>{days[0][0]:%b %d}</span>'
+        f"<span>{days[-1][0]:%b %d} UTC</span></div>"
+        f"<figcaption>{request_caption}</figcaption></figure>"
+        f"<details><summary>Daily tokens &amp; requests</summary>{
+            _table(
+                (
+                    'Date (UTC)',
+                    'Requests',
+                    'Input',
+                    'Cached input',
+                    'Output',
+                    'Cached output',
+                    'Total tokens',
+                ),
+                table_rows,
+                numeric=(1, 2, 3, 4, 5, 6),
+            )
         }</details>"
     )
 
@@ -349,7 +490,23 @@ def _leaderboard(items, name, row, headers, numeric):
     )
 
 
-def render_analytics_report(newest_first: list[dict], as_of: datetime) -> BytesIO:
+def _token_row(label: str, totals: _TokenTotals) -> tuple[str, ...]:
+    return (
+        label,
+        f"{totals.requests:,}",
+        f"{totals.input_tokens:,}",
+        f"{totals.cached_input_tokens:,}",
+        f"{totals.output_tokens:,}",
+        f"{totals.cached_output_tokens:,}",
+        f"{totals.total_tokens:,}",
+    )
+
+
+def render_analytics_report(
+    newest_first: list[dict],
+    as_of: datetime,
+    token_usage: Sequence[TokenUsageRecord] = (),
+) -> BytesIO:
     """Return a named upload with an offline report as of the snapshot time."""
     today = as_of.date()
     start = today - _DAYS * _DAY
@@ -368,6 +525,37 @@ def render_analytics_report(newest_first: list[dict], as_of: datetime) -> BytesI
     deliveries = Counter()
     recent_rows = []
     today_count = valid_times = discord_without_server = unknown_users = unknown_chats = legacy_platform = 0
+
+    all_tokens = _TokenTotals()
+    recent_tokens = _TokenTotals()
+    previous_tokens = _TokenTotals()
+    today_tokens = _TokenTotals()
+    daily_tokens = [_TokenTotals() for _ in range(_DAYS)]
+    stage_tokens: defaultdict[str, _TokenTotals] = defaultdict(_TokenTotals)
+    model_tokens: defaultdict[tuple[str, str], _TokenTotals] = defaultdict(_TokenTotals)
+    earliest_token_day: date | None = None
+
+    for record in token_usage:
+        try:
+            record_day = date.fromisoformat(record.day)
+        except ValueError:
+            continue
+        if record_day > today:
+            continue
+        days_ago = (today - record_day).days
+        all_tokens.add(record)
+        if earliest_token_day is None or record_day < earliest_token_day:
+            earliest_token_day = record_day
+        if days_ago == 0:
+            today_tokens.add(record)
+        elif 1 <= days_ago <= _DAYS:
+            recent_tokens.add(record)
+            daily_tokens[_DAYS - days_ago].add(record)
+        elif _DAYS < days_ago <= 2 * _DAYS:
+            previous_tokens.add(record)
+        stage_label = _STAGES.get(record.stage.casefold(), record.stage.title() if record.stage else "Other")
+        stage_tokens[stage_label].add(record)
+        model_tokens[record.provider or "unknown", record.model or "unknown"].add(record)
 
     for meta in newest_first:
         platform_key = _value(meta, "platform").lower()
@@ -478,8 +666,39 @@ def render_analytics_report(newest_first: list[dict], as_of: datetime) -> BytesI
             _metric("Platform accounts", len(users)),
             _metric("Chats & channels", len(chats)),
             _metric("Platforms", len(platforms)),
+            _metric("Spent tokens", all_tokens.total_tokens),
+            _metric("Model requests", all_tokens.requests),
         )
     )
+    token_category_rows = [(label, getattr(all_tokens, attr)) for label, attr, _ in _TOKEN_CATEGORIES]
+    token_swatches = {label: swatch for label, _, swatch in _TOKEN_CATEGORIES}
+    token_period_rows = [
+        _token_row("Today (UTC)", today_tokens),
+        _token_row("Last 30 days", recent_tokens),
+        _token_row("Previous 30 days", previous_tokens),
+        _token_row("All time", all_tokens),
+    ]
+    ranked_stages = sorted(
+        stage_tokens.items(),
+        key=lambda item: (-item[1].total_tokens, -item[1].requests, item[0]),
+    )
+    ranked_models = sorted(
+        model_tokens.items(),
+        key=lambda item: (-item[1].total_tokens, -item[1].requests, item[0][0], item[0][1]),
+    )[:_RANK_LIMIT]
+    model_rows = [
+        (
+            provider,
+            model,
+            f"{usage.requests:,}",
+            f"{usage.input_tokens:,}",
+            f"{usage.cached_input_tokens:,}",
+            f"{usage.output_tokens:,}",
+            f"{usage.cached_output_tokens:,}",
+            f"{usage.total_tokens:,}",
+        )
+        for (provider, model), usage in ranked_models
+    ]
     ranked_platforms = sorted(platforms.items(), key=lambda item: (-item[1].recent, -item[1].total, item[0]))
     platform_rows = [
         (
@@ -552,7 +771,7 @@ def render_analytics_report(newest_first: list[dict], as_of: datetime) -> BytesI
 <h1>ShinAI usage report</h1>
 <p>Snapshot as of {as_of:%d %b %Y, %H:%M} UTC</p>
 <nav aria-label="Report sections">
-<a href="#usage">Usage</a><a href="#platforms">Platforms</a><a href="#people">Accounts</a>
+<a href="#usage">Usage</a><a href="#tokens">Tokens</a><a href="#platforms">Platforms</a><a href="#people">Accounts</a>
 <a href="#chats">Chats &amp; servers</a><a href="#interaction-types">Interaction types</a><a href="#activity">Recent activity</a>
 </nav>
 </div></header>
@@ -567,6 +786,59 @@ Earliest dated record: {_date(earliest)}.</p></section>
         sum(usage.previous for usage in platforms.values()):,}</strong> in the previous 30 days.</p>
 <p class="note">{period}. Today so far: <strong class="num">{today_count:,}</strong> interactions.</p>
 {_daily_chart(start, daily)}
+</section>
+<section id="tokens" class="panel">
+<h2>Spent tokens &amp; model requests</h2>
+<p><strong class="num">{recent_tokens.total_tokens:,}</strong> spent tokens across
+<strong class="num">{
+        recent_tokens.requests:,}</strong> model requests in the last 30 complete days, compared with
+<strong class="num">{previous_tokens.total_tokens:,}</strong> tokens (<strong class="num">{
+        previous_tokens.requests:,}</strong> requests) in the previous 30 days.</p>
+<p class="note">{period}. Today so far: <strong class="num">{
+        today_tokens.total_tokens:,}</strong> tokens across
+<strong class="num">{today_tokens.requests:,}</strong> requests. Earliest token record: {
+        earliest_token_day.isoformat() if earliest_token_day else "None yet"
+    }.</p>
+{_daily_token_charts(start, daily_tokens)}
+<div class="grid chart-title">
+<div>
+<h3>Token categories</h3>
+<p class="note">All-time split of spent tokens across input, cached input, output, and cached output.</p>
+{_bars(token_category_rows, denominator=all_tokens.total_tokens, swatches=token_swatches)}
+<details><summary>Period totals</summary>
+{
+        _table(
+            ("Period", "Requests", "Input", "Cached input", "Output", "Cached output", "Total tokens"),
+            token_period_rows,
+            numeric=(1, 2, 3, 4, 5, 6),
+        )
+    }
+</details>
+</div>
+<div>
+<h3>Tokens by stage</h3>
+<p class="note">All-time share across chat, preflight, image analysis, and transcription calls.</p>
+{_bars([(label, usage.total_tokens) for label, usage in ranked_stages], denominator=all_tokens.total_tokens)}
+<details><summary>By provider &amp; model</summary>
+{
+        _table(
+            (
+                "Provider",
+                "Model",
+                "Requests",
+                "Input",
+                "Cached input",
+                "Output",
+                "Cached output",
+                "Total tokens",
+            ),
+            model_rows,
+            numeric=(2, 3, 4, 5, 6, 7),
+        )
+    }
+</details>
+</div>
+</div>
 </section>
 <div class="grid">
 <section id="platforms" class="panel">
@@ -643,6 +915,10 @@ interaction in the saved history.</p>
 {total - valid_times:,} interactions have unusable timestamps and only count in all-time totals.
 {unknown_users:,} lack account IDs, {unknown_chats:,} lack chat IDs, and {
         kinds["Unclassified"]:,} lack a known chat type.</p>
+<p>Spent token and model request counts are recorded per provider call from when token tracking was enabled
+(earliest token record: {earliest_token_day.isoformat() if earliest_token_day else "none yet"}).
+Input excludes cached input tokens so categories sum to total spent tokens. Cached output stays 0 unless a
+provider reports cached output tokens. Earlier saved interactions in chat memory do not contain token counts.</p>
 </details>
 </footer>
 <div id="chart-tip" aria-hidden="true" hidden></div>

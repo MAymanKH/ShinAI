@@ -147,6 +147,7 @@ async def test_analytics_command_modes(registered, monkeypatch, command, chat_ty
 
     if delivery == "short":
         assert "Bot Analytics" in msg.reply.call_args.args[0]
+        assert "Token Usage" in msg.reply.call_args.args[0]
         assert msg.reply.call_args.kwargs["reply_markup"]
     elif delivery == "usage":
         assert "/shinai_analytics short" in msg.reply.call_args.args[0]
@@ -156,6 +157,7 @@ async def test_analytics_command_modes(registered, monkeypatch, command, chat_ty
         [(name, html)] = files
         assert name.endswith(".html")
         assert "<title>ShinAI usage report</title>" in html
+        assert "Spent tokens &amp; model requests" in html
         if delivery == "attachment":
             msg.reply_document.assert_awaited_once()
             msg.reply.assert_not_called()
