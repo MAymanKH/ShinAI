@@ -91,3 +91,8 @@ def test_split_whatsapp_id_is_one_control_tag():
     assert split_reply_messages("[REPLY_TO:ABC]") == []
     for partial in ("REPLY_TO:ABC hello", "[REPLY_TO:ABC hello", "REPLY_TO:ABC] hello"):
         assert split_reply_messages(partial) == [("hello", "ABC")]
+
+
+def test_unclosed_reply_tag_preserves_bracketed_text():
+    for text in ("hello [photo]", "check [link](https://example.com) please", "line one\n[sticker]"):
+        assert split_reply_messages(f"[REPLY_TO:12345 {text}") == [(text, "12345")]

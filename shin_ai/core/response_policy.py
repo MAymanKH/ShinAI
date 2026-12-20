@@ -23,7 +23,7 @@ class ResponseDecision:
 
 
 _REPLY_TO_TAG_PATTERN = re.compile(
-    r"^\s*`*\s*(?:\[\s*REPLY_TO\s*[:=]\s*([^\]]*)\]|\[?\s*REPLY_TO\s*[:=]\s*([A-Za-z0-9_-]+)\]?)"
+    r"^\s*`*\s*(?:\[\s*REPLY_TO\s*[:=]\s*([^\[\]]{0,256})\]|\[?\s*REPLY_TO\s*[:=]\s*([A-Za-z0-9_-]+)\]?)"
     r"\s*,?`*\s*[:.\-]*[ \t]*\n?",
     re.IGNORECASE,
 )
