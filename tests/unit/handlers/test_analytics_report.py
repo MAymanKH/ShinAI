@@ -203,29 +203,25 @@ def test_report_renders_spent_tokens_categories_and_request_history():
     assert [node.get_text() for node in soup.select(".metrics dd")] == ["0", "0", "0", "12,825"]
     # Token totals live inside #tokens: 1,725 (today) + 9,300 (Nov 19) + 1,800 (Oct 15) = 12,825.
     assert [node.get_text() for node in soup.select(".token-metrics dd")] == ["12,825", "14", "65.8%"]
-    # Headline numbers: last 30d through today (11,025 / 12), prior 30d (1,800 / 2), today (1,725 / 3).
+    # Headline numbers: last 30 complete days (9,300 / 9), prior 30d (1,800 / 2), today so far (1,725 / 3).
     assert [node.get_text() for node in soup.select("#tokens > p strong")] == [
-        "11,025",
-        "12",
+        "9,300",
+        "9",
         "1,800",
         "2",
         "1,725",
         "3",
     ]
-    # Stacked token bars & daily request bars include both Nov 19 and today (Nov 20).
+    # Stacked token bars & daily request bars cover the 30 complete days through Nov 19 (excluding today).
     nov_19_tokens = soup.select_one(
         '#tokens .day-stack[data-tip="Nov 19 UTC, 9,300 tokens (9 reqs) · '
         'In 2,400 · Cached in 6,000 · Out 800 · Cached out 100"]'
     )
     assert nov_19_tokens is not None
     assert len(nov_19_tokens.select("span")) == 4
-    nov_20_tokens = soup.select_one(
-        '#tokens .day-stack.today-bar[data-tip="Nov 20 UTC (today so far), 1,725 tokens (3 reqs) · '
-        'In 500 · Cached in 1,000 · Out 200 · Cached out 25"]'
-    )
-    assert nov_20_tokens is not None
+    assert soup.select_one('#tokens .day-stack[data-tip^="Nov 20"]') is None
     assert soup.select_one('#tokens .day[data-tip="Nov 19 UTC, 9 model requests"]') is not None
-    assert soup.select_one('#tokens .day.today-bar[data-tip="Nov 20 UTC (today so far), 3 model requests"]')
+    assert soup.select_one('#tokens .day[data-tip^="Nov 20"]') is None
 
     # All 4 categories appear in the category breakdown with exact counts.
     category_items = [
@@ -252,7 +248,7 @@ def test_report_renders_spent_tokens_categories_and_request_history():
     ]
 
 
-def test_report_plots_short_token_history_including_today_without_prior_zero_comparison():
+def test_report_plots_short_token_history_excluding_today_from_charts():
     now = datetime(2026, 12, 20, 22, 0, tzinfo=UTC)
     usage = [
         TokenUsageRecord(
@@ -283,13 +279,14 @@ def test_report_plots_short_token_history_including_today_without_prior_zero_com
         soup = BeautifulSoup(document.read(), "html.parser")
 
     tokens_text = soup.select_one("#tokens").get_text()
-    assert "over 2 tracked days since 2026-12-19 UTC" in tokens_text
+    assert "over 1 complete tracked day since 2026-12-19 UTC" in tokens_text
+    assert "Today so far: 3,300 tokens across 15 requests." in tokens_text
     assert "prior 30 days" not in tokens_text
     assert soup.select_one('#tokens .day[data-tip="Dec 19 UTC, 10 model requests"]') is not None
-    assert soup.select_one('#tokens .day.today-bar[data-tip="Dec 20 UTC (today so far), 15 model requests"]')
-    # Expandable daily breakdown table omits leading untracked days before 2026-12-19.
+    assert soup.select_one('#tokens .day[data-tip^="Dec 20"]') is None
+    # Expandable daily breakdown table omits leading untracked days and today.
     daily_rows = [row.select("td")[0].get_text() for row in soup.select("#tokens > details tbody tr")]
-    assert daily_rows == ["2026-12-19", "2026-12-20 (today)"]
+    assert daily_rows == ["2026-12-19"]
 
 
 def test_report_estimates_untracked_tokens_and_excludes_partial_first_day():
