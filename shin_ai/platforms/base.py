@@ -1,9 +1,16 @@
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, Awaitable, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
+
+HistoryRecoveryMode = Literal[
+    "authoritative_live",
+    "merge_live_and_persisted",
+    "persisted_with_local_sync",
+    "persisted_only",
+]
 
 
 class HistoryLookupError(RuntimeError):
@@ -86,6 +93,11 @@ class PlatformAdapter(ABC):
         return False
 
     @property
+    def history_recovery_mode(self) -> HistoryRecoveryMode:
+        """How cold-start recovery reconciles live platform history and persisted SQLite context."""
+        return "merge_live_and_persisted"
+
+    @property
     def coordination_scope(self) -> str:
         """Stable, non-secret identity used to coordinate duplicate events.
 
@@ -136,6 +148,12 @@ class PlatformAdapter(ABC):
         """Return the sent ID and the reply target used for outgoing history."""
         sent_id = await self.send_message(chat_id, text, reply_to_message_id)
         return sent_id, reply_to_message_id
+
+    async def send_thread_message(
+        self, chat_id: int | str, thread_id: int | str, text: str, reply_to_message_id: int | str | None
+    ) -> int | str:
+        """Send in a topic on adapters that populate UnifiedChat.thread_id."""
+        raise NotImplementedError(f"{self.platform_name} does not support topic routing")
 
     async def reply_to_message(self, message: UnifiedMessage, text: str) -> int | str:
         """Replies using the platform-native trigger message when available."""

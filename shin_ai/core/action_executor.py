@@ -105,7 +105,11 @@ async def execute_text_messages(
 
         requested_target = reply_to_id
         try:
-            if platform.prefers_native_reply and idx == 0 and tag_target is None:
+            if msg.chat.thread_id is not None:
+                sent_id = await platform.send_thread_message(
+                    msg.chat.id, msg.chat.thread_id, text, reply_to_id
+                )
+            elif platform.prefers_native_reply and idx == 0 and tag_target is None:
                 sent_id = await platform.reply_to_message(msg, text)
             else:
                 sent_id, reply_to_id = await platform.send_message_with_target(msg.chat.id, text, reply_to_id)
@@ -137,6 +141,7 @@ async def execute_text_messages(
                     sent_id,
                     platform.platform_name,
                     coordination_scope=platform.coordination_scope,
+                    thread_id=msg.chat.thread_id,
                 )
                 await _record_outgoing_context(
                     platform=platform,
@@ -284,6 +289,7 @@ async def _execute_sticker(
                 sent_id,
                 platform.platform_name,
                 coordination_scope=platform.coordination_scope,
+                thread_id=msg.chat.thread_id,
             )
             await _record_outgoing_context(
                 platform=platform,
@@ -472,6 +478,7 @@ async def _record_outgoing_context(
             reply_to_user_id=reply_to_user_id,
             media_type=media_type,
             coordination_scope=platform.coordination_scope,
+            thread_id=msg.chat.thread_id,
         )
     except Exception as e:
         logger.debug("Failed to record outgoing context: %s", e)

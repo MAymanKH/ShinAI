@@ -24,6 +24,7 @@ class UnifiedChat:
     type: str  # "PRIVATE", "GROUP", "SUPERGROUP", "CHANNEL"
     guild_id: int | str | None = None
     guild_name: str | None = None
+    thread_id: int | str | None = None
 
 
 @dataclass

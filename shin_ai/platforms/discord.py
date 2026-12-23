@@ -3,7 +3,12 @@ import asyncio
 import discord
 import httpx
 
-from shin_ai.platforms.base import HistoryLookupError, PlatformAdapter, collect_media_bytes
+from shin_ai.platforms.base import (
+    HistoryLookupError,
+    HistoryRecoveryMode,
+    PlatformAdapter,
+    collect_media_bytes,
+)
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -55,6 +60,10 @@ class DiscordPlatform(PlatformAdapter):
     @property
     def coordination_scope(self) -> str:
         return f"discord:{self.credential_fingerprint(self.token)}"
+
+    @property
+    def history_recovery_mode(self) -> HistoryRecoveryMode:
+        return "authoritative_live"
 
     async def get_bot_user(self) -> UnifiedUser:
         if self._bot_user:
@@ -232,15 +241,23 @@ class DiscordPlatform(PlatformAdapter):
         try:
             channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
             if not channel or not hasattr(channel, "history"):
-                return []
+                raise HistoryLookupError(f"Discord channel {chat_id} history unavailable")
             raw_messages = [
                 native async for native in channel.history(limit=count, before=discord.Object(id=before_id))
             ]
+        except HistoryLookupError:
+            raise
         except Exception as error:
             logger.warning("Discord recent history lookup failed (%s)", type(error).__name__)
             raise HistoryLookupError(f"Discord recent history lookup failed: {error}") from error
 
-        unified = [self.to_unified_message(native) for native in raw_messages if native is not None]
+        unified = [
+            self.to_unified_message(native)
+            for native in raw_messages
+            if native is not None
+            and getattr(getattr(native, "channel", None), "id", chat_id) == chat_id
+            and int(native.id) < before_id
+        ]
         unified.sort(key=lambda target: int(target.id))
         logger.info(
             "Discord recent history lookup — requested=%d found=%d",

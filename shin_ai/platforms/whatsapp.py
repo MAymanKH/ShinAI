@@ -9,7 +9,7 @@ from threading import RLock
 from typing import Any
 
 from shin_ai.data.loader import DATA_DIR
-from shin_ai.platforms.base import PlatformAdapter
+from shin_ai.platforms.base import HistoryRecoveryMode, PlatformAdapter
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -272,6 +272,10 @@ class WhatsAppPlatform(PlatformAdapter):
         return None
 
     @property
+    def history_recovery_mode(self) -> HistoryRecoveryMode:
+        return "persisted_with_local_sync"
+
+    @property
     def platform_name(self) -> str:
         return "whatsapp"
 
@@ -428,6 +432,7 @@ class WhatsAppPlatform(PlatformAdapter):
         if data is None:
             return {"mappings": 0, "pushnames": 0, "chats": 0, "messages": 0}
 
+        max_per_chat = max(1, min(max_per_chat, get_settings().runtime.context_messages_per_chat))
         directory = self._participants()
         self._record_bot_identity()
         mappings_count = 0
@@ -476,6 +481,9 @@ class WhatsAppPlatform(PlatformAdapter):
                     continue
                 key = getattr(web_msg, "key", None)
                 msg_id = getattr(key, "ID", "") if key is not None else ""
+                remote = getattr(key, "remoteJID", "")
+                if remote and not is_same_chat_identity(remote, chat_id):
+                    continue
                 wa_payload = getattr(web_msg, "message", None)
                 if not msg_id or wa_payload is None or not wa_payload.ListFields():
                     continue
@@ -572,6 +580,8 @@ class WhatsAppPlatform(PlatformAdapter):
             recent_msgs = [msg for _, msg in ordered[-max_per_chat:]]
             with self._cache_lock:
                 for unified in recent_msgs:
+                    if find_cache_key(self._unified_message_cache, unified.chat.id, unified.id) is not None:
+                        continue
                     cache_key = (str(unified.chat.id), str(unified.id))
                     self._unified_message_cache[cache_key] = unified
                     self._unified_message_cache.move_to_end(cache_key)

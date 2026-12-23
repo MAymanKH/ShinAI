@@ -9,7 +9,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage
 from shin_ai.services.audio_transcriber import transcribe_audio_source
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import normalize_chat_id
+from shin_ai.utils.chat_identity import normalize_chat_id, normalize_thread_id
 from shin_ai.utils.context_manager import get_recent_audio_messages, get_recent_media_messages
 from shin_ai.utils.logger_config import logger
 
@@ -33,8 +33,10 @@ def extract_prompt(msg: UnifiedMessage) -> str:
 
 
 def _same_chat(msg: UnifiedMessage, chat: UnifiedMessage) -> bool:
-    return msg.platform == chat.platform and (
-        normalize_chat_id(chat.platform, msg.chat.id) == normalize_chat_id(chat.platform, chat.chat.id)
+    return (
+        msg.platform == chat.platform
+        and normalize_chat_id(chat.platform, msg.chat.id) == normalize_chat_id(chat.platform, chat.chat.id)
+        and normalize_thread_id(msg.chat.thread_id) == normalize_thread_id(chat.chat.thread_id)
     )
 
 
@@ -68,7 +70,7 @@ async def _reply_chain(
     current = start
     for depth in range(11):
         key = str(current.id)
-        if key in seen:
+        if key in seen or not _same_chat(current, start):
             break
         seen.add(key)
         yield current
@@ -77,7 +79,7 @@ async def _reply_chain(
         reply = current.reply_to_message
         if reply is None and current.reply_to_message_id is not None:
             reply = await platform.get_message(start.chat.id, current.reply_to_message_id)
-        if not reply or not _same_chat(reply, start):
+        if not reply:
             break
         current = reply
 
@@ -87,13 +89,17 @@ async def _recent_candidates(
 ) -> AsyncIterator[UnifiedMessage]:
     recent_messages = get_recent_audio_messages if audio else get_recent_media_messages
     for entry in recent_messages(
-        platform.platform_name, msg.chat.id, max_count=5, coordination_scope=platform.coordination_scope
+        platform.platform_name,
+        msg.chat.id,
+        max_count=5,
+        coordination_scope=platform.coordination_scope,
+        thread_id=msg.chat.thread_id,
     ):
         target_id = entry["msg_id"]
         if str(target_id) in seen:
             continue
         target = await platform.get_message(msg.chat.id, target_id)
-        if target and _same_chat(target, msg):
+        if target and str(target.id) == str(target_id) and _same_chat(target, msg):
             seen.add(str(target_id))
             yield target
 

@@ -87,6 +87,7 @@ async def should_respond_to_message(
         msg.platform,
         msg.chat.id,
         coordination_scope=coordination_scope,
+        thread_id=msg.chat.thread_id,
     )
 
     text = _message_text(msg)

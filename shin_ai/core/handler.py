@@ -12,6 +12,7 @@ import re as _re
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +28,7 @@ from shin_ai.core.prompt_builder import (
     build_runtime_context,
     build_target_instructions,
     build_user_prompt,
+    escape_prompt_tags,
     get_static_system_prompt,
 )
 from shin_ai.core.provider_router import call_ai_provider
@@ -46,16 +48,22 @@ from shin_ai.services.social import get_social_context
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.stylers.style_retriever import get_style_examples
+from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.context_manager import (
+    ORIGIN_LIVE,
+    ORIGIN_SYNC,
     RecentContextStats,
     buffered_chat_messages,
     compact_user_id,
+    context_mutation_seq,
     get_recent_context_with_stats,
     is_chat_history_hydrated,
     is_chat_store_loaded,
     mark_chat_history_hydrated,
+    mark_chat_store_loaded,
     mentioned_user_labels,
     mentioned_users,
+    reconcile_authoritative_history,
     reply_parent_id,
     restore_chat_history,
     seed_chat_history,
@@ -205,6 +213,32 @@ _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
 _memory_save_queue: MemorySaveQueue | None = None
 _shutting_down = False
 _COLD_BACKFILL_LIMIT = 30
+_hydration_locks: dict[str, asyncio.Lock] = {}
+_hydration_lock_waiters: dict[str, int] = {}
+
+
+def _cold_backfill_limit() -> int:
+    return max(1, min(_COLD_BACKFILL_LIMIT, get_settings().runtime.context_messages_per_chat))
+
+
+@asynccontextmanager
+async def _chat_hydration_lock(lock_key: str):
+    lock = _hydration_locks.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _hydration_locks[lock_key] = lock
+    _hydration_lock_waiters[lock_key] = _hydration_lock_waiters.get(lock_key, 0) + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        remaining = _hydration_lock_waiters.get(lock_key, 1) - 1
+        if remaining <= 0:
+            _hydration_lock_waiters.pop(lock_key, None)
+            _hydration_locks.pop(lock_key, None)
+        else:
+            _hydration_lock_waiters[lock_key] = remaining
+
 
 _CAPACITY_MESSAGE = (
     "وصلنا لحد الاستخدام المتاح، فجرّب تاني كمان شوية. البوت ده مجاني ومفتوح المصدر "
@@ -239,8 +273,14 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
         else:
             delay = random.uniform(get_settings().min_delay_seconds, get_settings().max_delay_seconds)
             scheduler = _get_interaction_scheduler()
+            scheduler_chat_key = chat_scope_key(
+                platform.coordination_scope,
+                msg.platform,
+                msg.chat.id,
+                thread_id=msg.chat.thread_id,
+            )
             result = await scheduler.submit(
-                (platform.coordination_scope, str(msg.chat.id)),
+                (platform.coordination_scope, scheduler_chat_key),
                 _AdmittedInteraction(platform, msg, trace),
                 delay_seconds=delay,
             )
@@ -633,89 +673,166 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
 
 
-async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
-    """Restore persisted context and backfill recent platform messages once per cold chat."""
-    scope = getattr(platform, "coordination_scope", None)
-    timeout = get_settings().runtime.context_lookup_timeout_seconds
+async def _restore_persisted_once(
+    platform_name: str,
+    chat_id: int | str,
+    *,
+    scope: str | None,
+    thread_id: int | str | None,
+    timeout_seconds: float,
+    reference_timestamp: float | None,
+) -> None:
     try:
-        hydrated = is_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
-        store_loaded = is_chat_store_loaded(msg.platform, msg.chat.id, coordination_scope=scope)
-        if hydrated and store_loaded:
-            return
-
-        live_buffered = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=scope)
-        live_prior_count = sum(1 for entry in live_buffered if str(entry.get("msg_id")) != str(msg.id))
-
-        if not store_loaded:
-            try:
-                async with asyncio.timeout(timeout):
-                    restored = await restore_chat_history(msg.platform, msg.chat.id, coordination_scope=scope)
-                if restored:
-                    logger.info(
-                        "Persisted context restored — restored=%d",
-                        restored,
-                        extra={
-                            "event_name": "context.restored",
-                            "event_fields": {"restored": restored},
-                        },
-                    )
-            except TimeoutError:
-                logger.warning(
-                    "Persisted context restore timed out after %.1fs",
-                    timeout,
-                    extra={
-                        "event_name": "context.restore_timeout",
-                        "event_fields": {"timeout_seconds": timeout},
-                    },
-                )
-            except Exception as error:
-                logger.warning("Persisted context restore skipped (%s)", type(error).__name__)
-
-        if hydrated:
-            return
-        # After a failed fetch, restored rows may fill the buffer without covering the missing gap.
-        if not store_loaded and live_prior_count >= _COLD_BACKFILL_LIMIT:
-            mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
-            return
-
-        fetcher = getattr(platform, "get_recent_messages_before", None)
-        if not callable(fetcher):
-            mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
-            return
-
-        async with asyncio.timeout(timeout):
-            fetched = await fetcher(msg, limit=_COLD_BACKFILL_LIMIT)
-        seeded = seed_chat_history(
-            msg.platform,
-            msg.chat.id,
-            [item for item in fetched if str(item.id) != str(msg.id)],
-            coordination_scope=scope,
-        )
-        mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
-        if seeded:
+        async with asyncio.timeout(timeout_seconds):
+            restored = await restore_chat_history(
+                platform_name,
+                chat_id,
+                coordination_scope=scope,
+                thread_id=thread_id,
+                reference_timestamp=reference_timestamp,
+            )
+        if restored:
             logger.info(
-                "Cold context hydrated — seeded=%d",
-                seeded,
-                extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
+                "Persisted context restored — restored=%d",
+                restored,
+                extra={
+                    "event_name": "context.restored",
+                    "event_fields": {"restored": restored},
+                },
             )
     except TimeoutError:
         logger.warning(
-            "Cold context hydration timed out after %.1fs; will retry",
-            timeout,
+            "Persisted context restore timed out after %.1fs",
+            timeout_seconds,
             extra={
-                "event_name": "context.hydrate_timeout",
-                "event_fields": {"timeout_seconds": timeout},
+                "event_name": "context.restore_timeout",
+                "event_fields": {"timeout_seconds": timeout_seconds},
             },
         )
     except Exception as error:
-        logger.warning(
-            "Cold context hydration skipped (%s); will retry",
-            type(error).__name__,
-            extra={
-                "event_name": "context.hydrate_failed",
-                "event_fields": {"error_type": type(error).__name__},
-            },
+        logger.warning("Persisted context restore skipped (%s)", type(error).__name__)
+
+
+async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
+    """Restore persisted context and backfill recent platform messages according to adapter policy."""
+    scope = getattr(platform, "coordination_scope", None)
+    thread_id = msg.chat.thread_id
+    timeout = get_settings().runtime.context_lookup_timeout_seconds
+    fetch_limit = _cold_backfill_limit()
+    ref_ts = msg.date if msg.date > 0 else None
+    lock_key = chat_scope_key(scope or msg.platform, msg.platform, msg.chat.id, thread_id=thread_id)
+    fetcher = getattr(platform, "get_recent_messages_before", None)
+    mode = getattr(platform, "history_recovery_mode", None)
+    if mode is None:
+        mode = "merge_live_and_persisted" if callable(fetcher) else "persisted_only"
+
+    authoritative = mode == "authoritative_live"
+    identity = {"coordination_scope": scope, "thread_id": thread_id}
+
+    async def restore() -> None:
+        await _restore_persisted_once(
+            msg.platform,
+            msg.chat.id,
+            scope=scope,
+            thread_id=thread_id,
+            timeout_seconds=timeout,
+            reference_timestamp=ref_ts,
         )
+
+    async with _chat_hydration_lock(lock_key):
+        hydrated = is_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
+        store_loaded = is_chat_store_loaded(msg.platform, msg.chat.id, **identity)
+        if hydrated:
+            if not store_loaded:
+                await restore()
+            return
+
+        # Count live turns before restoring SQLite. A failed lookup must still
+        # be retried even if the fallback later fills the entire buffer.
+        live = buffered_chat_messages(msg.platform, msg.chat.id, **identity)
+        enough_live = (
+            not store_loaded and sum(str(entry.get("msg_id")) != str(msg.id) for entry in live) >= fetch_limit
+        )
+        if enough_live or mode == "persisted_only" or not callable(fetcher):
+            if authoritative and enough_live:
+                mark_chat_store_loaded(msg.platform, msg.chat.id, **identity)
+            elif not store_loaded:
+                await restore()
+            mark_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
+            return
+
+        async def fetch_page() -> list[UnifiedMessage]:
+            async with asyncio.timeout(timeout):
+                return await fetcher(msg, limit=fetch_limit)
+
+        try:
+            fetch_start_seq = context_mutation_seq(msg.platform, msg.chat.id, **identity)
+            if mode == "merge_live_and_persisted" and not store_loaded:
+                # Both reads have independent timeouts. Complete the local restore
+                # even if the platform fails, then apply the live page last.
+                _, fetched = await asyncio.gather(restore(), fetch_page(), return_exceptions=True)
+                if isinstance(fetched, BaseException):
+                    raise fetched
+            else:
+                if not authoritative and not store_loaded:
+                    await restore()
+                fetched = await fetch_page()
+            before_id = int(msg.id) if authoritative and str(msg.id).isdecimal() else None
+            if before_id is not None:
+                seeded = reconcile_authoritative_history(
+                    msg.platform,
+                    msg.chat.id,
+                    fetched,
+                    before_id=before_id,
+                    requested_limit=fetch_limit,
+                    min_mutation_seq=fetch_start_seq,
+                    reference_timestamp=ref_ts,
+                    **identity,
+                )
+            else:
+                is_local_sync = mode == "persisted_with_local_sync"
+                seeded = seed_chat_history(
+                    msg.platform,
+                    msg.chat.id,
+                    [item for item in fetched if str(item.id) != str(msg.id)],
+                    origin=ORIGIN_SYNC if is_local_sync else ORIGIN_LIVE,
+                    overwrite_persisted=not is_local_sync,
+                    min_mutation_seq=fetch_start_seq,
+                    reference_timestamp=ref_ts,
+                    **identity,
+                )
+        except TimeoutError:
+            logger.warning(
+                "Cold context hydration timed out after %.1fs; will retry",
+                timeout,
+                extra={
+                    "event_name": "context.hydrate_timeout",
+                    "event_fields": {"timeout_seconds": timeout},
+                },
+            )
+        except Exception as error:
+            logger.warning(
+                "Cold context hydration skipped (%s); will retry",
+                type(error).__name__,
+                extra={
+                    "event_name": "context.hydrate_failed",
+                    "event_fields": {"error_type": type(error).__name__},
+                },
+            )
+        else:
+            if authoritative:
+                mark_chat_store_loaded(msg.platform, msg.chat.id, **identity)
+            mark_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
+            if seeded:
+                logger.info(
+                    "Cold context hydrated — seeded=%d",
+                    seeded,
+                    extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
+                )
+            return
+
+        if authoritative and not store_loaded:
+            await restore()
 
 
 def _safe_recent_context(
@@ -728,7 +845,9 @@ def _safe_recent_context(
 ) -> RecentContextStats:
     kwargs: dict = {
         "coordination_scope": platform.coordination_scope,
+        "thread_id": msg.chat.thread_id,
         "max_messages": max_messages,
+        "reference_timestamp": msg.date if msg.date > 0 else None,
     }
     if max_chars is not None:
         kwargs["max_chars"] = max_chars
@@ -766,8 +885,8 @@ async def _passes_speculative_preflight(
     recent_lines = recent_context_section.splitlines()[-6:]
     recent_turns = "\n".join(recent_lines)[-2_000:]
     eval_prompt = (
-        f"<chat_history>\n{recent_turns}\n</chat_history>\n"
-        f"{_build_target_instructions(msg)}\n<input_message>{prompt[:1_000]}</input_message>"
+        f"<chat_history>\n{escape_prompt_tags(recent_turns)}\n</chat_history>\n"
+        f"{escape_prompt_tags(_build_target_instructions(msg))}\n<input_message>{escape_prompt_tags(prompt[:1_000])}</input_message>"
     )
     timeout = preflight_cfg.timeout_seconds or ai_settings.preflight_timeout_seconds
     started = time.monotonic()

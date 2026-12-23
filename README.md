@@ -461,12 +461,19 @@ change. Each command can apply one change to the current group or channel.
 message buffer and returns message IDs, senders, timestamps, and snippets.
 Pass a message ID to read the retained text of a single message, including
 parts omitted from the prompt excerpt.
-By default, the bot saves recent message text, speaker and reply IDs, and
-attachment labels in `data/chat_context.sqlite3`. It keeps up to 50 messages
-per chat across 2,000 chats, with a seven-day retention window. Media bytes
-stay out of the database. Set `runtime.context.database_path` to `null` to
-keep recent context in RAM only. Use
-`memory_lookup_tool` for older exchanges recorded in long-term memory.
+By default, the bot saves recent message text, speaker and reply IDs,
+and attachment labels in `data/chat_context.sqlite3`.
+It keeps up to `runtime.context.messages_per_chat` (default 50) messages per
+chat or Telegram forum topic across 2,000 chats, with a seven-day retention
+window (`runtime.context.retention_seconds`) and a two-hour silent-gap cutoff
+(`runtime.context.ttl_seconds`) that prevents unrelated old turns from entering
+`<chat_history>` after a long pause. On cold recovery, Discord prefers live
+authoritative channel history (falling back to SQLite on lookup errors),
+Telegram merges sparse live `get_messages` results with persisted history, and
+WhatsApp relies on persisted history plus local `HistorySyncEv` without letting
+sync overwrite newer live changes. Media bytes stay out of the database. Set
+`runtime.context.database_path` to `null` to keep recent context in RAM only.
+Use `memory_lookup_tool` for older exchanges recorded in long-term memory.
 
 #### On-demand media
 

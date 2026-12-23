@@ -99,6 +99,9 @@ def is_same_chat_identity(first_chat_id: str, second_chat_id: str) -> bool:
     if normalized_first and normalized_first == normalized_second:
         return True
 
+    if "@" in normalized_first and "@" in normalized_second:
+        return False
+
     first_local = extract_local_user_id(first_chat_id)
     second_local = extract_local_user_id(second_chat_id)
     return bool(first_local and first_local == second_local)

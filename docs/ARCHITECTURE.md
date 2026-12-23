@@ -58,7 +58,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
-| Short context | `utils/context_manager.py`, `services/context_store.py` | Credential-scoped RAM buffer with LRU, per-chat size, chronological merge, and bounded SQLite WAL persistence |
+| Short context | `utils/context_manager.py`, `services/context_store.py` | Credential-, chat-, and topic-scoped RAM buffer + SQLite WAL persistence with platform recovery modes and age/gap bounds |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
@@ -75,10 +75,32 @@ It is deliberately bounded and released during shutdown.
 The prompt sends up to 12,000 characters of recent chat activity and includes
 stable speaker and reply IDs. It budgets excerpts for older turns before
 expanding newer ones, refreshes the buffer after parallel retrieval so messages
-arriving during retrieval reach the prompt, and saves recent text and metadata
-(never raw platform objects or media bytes) to `runtime.context.database_path`
-in SQLite WAL mode unless disabled with `null`. The chat history tool can search
-the buffer or retrieve the retained text of a message by ID.
+arriving during retrieval reach the prompt (while keeping the original trigger
+labeled in `<target_options>` and treating transcripts as untrusted data), and
+saves recent text and metadata (never raw platform
+objects or media bytes) to `runtime.context.database_path` in SQLite WAL mode
+unless disabled with `null`. All ingest, recovery, prompt rendering, reply
+tracking, and `search_chat_history` calls enforce credential, platform,
+canonical chat, and topic/thread isolation (including Telegram forum topics via
+`message_thread_id`).
+
+On a cold start, requests for the same chat or topic share a single recovery.
+Backfill is capped at 30 messages or `runtime.context.messages_per_chat`,
+whichever is smaller. Warm chats reuse the in-memory buffer.
+
+- Discord uses live channel history first. A successful page replaces the
+  covered range in RAM and SQLite, including when the page is empty. A failed
+  lookup falls back to SQLite and leaves the chat eligible for a retry.
+- Telegram reads local and live history concurrently and merges messages from
+  the same chat and topic. A message already received live wins over a duplicate.
+- WhatsApp restores saved turns and fills gaps from local history sync.
+  Messages missed while offline can only be recovered if the client syncs them.
+
+The automatic transcript stops at a silent gap longer than `ttl_seconds`.
+Explicit replies and history searches can still reach earlier retained turns.
+The prompt marks history as untrusted and escapes reserved section tags.
+Unrelated conversations can still overlap in an active group.
+
 Speculative preflight uses a shorter transcript and has no tools. The
 `provider.usage` log event records input, cached input, output, and any cached
 output tokens when the provider reports usage, and persists daily totals by

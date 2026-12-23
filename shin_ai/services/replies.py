@@ -19,7 +19,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.media import extract_prompt
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id
+from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id, normalize_thread_id
 from shin_ai.utils.context_manager import (
     buffered_chat_messages,
     compact_user_id,
@@ -48,8 +48,10 @@ def set_next_message_watch(
     platform: str,
     chat_id: int | str,
     coordination_scope: str | None = None,
+    *,
+    thread_id: int | str | None = None,
 ) -> None:
-    key = _reply_key(platform, chat_id, coordination_scope)
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
     if key not in _next_message_watch:
         while len(_next_message_watch) >= get_settings().runtime.context_max_chats:
             _next_message_watch.popitem(last=False)
@@ -64,16 +66,17 @@ async def check_and_clear_next_message_watch(
     chat_id: int | str,
     *,
     coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
     store: "CoordinationStore | None" = None,
 ) -> bool:
-    key = _reply_key(platform, chat_id, coordination_scope)
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
     local_watch = _next_message_watch.pop(key, False)
     if not coordination_scope:
         return local_watch
 
     try:
         shared_watch = await (store or get_coordination_store()).delete(
-            _shared_state_key("next", coordination_scope, chat_id)
+            _shared_state_key("next", coordination_scope, chat_id, thread_id=thread_id)
         )
         return shared_watch or local_watch
     except Exception:
@@ -85,8 +88,10 @@ def _reply_key(
     platform: str,
     chat_id: int | str,
     coordination_scope: str | None = None,
+    *,
+    thread_id: int | str | None = None,
 ) -> str:
-    return chat_scope_key(coordination_scope or platform, platform, chat_id)
+    return chat_scope_key(coordination_scope or platform, platform, chat_id, thread_id=thread_id)
 
 
 def _shared_state_key(
@@ -94,8 +99,13 @@ def _shared_state_key(
     coordination_scope: str,
     chat_id: int | str,
     message_id: int | str | None = None,
+    *,
+    thread_id: int | str | None = None,
 ) -> str:
     identity = f"{coordination_scope}|{chat_id}"
+    norm_thread = normalize_thread_id(thread_id)
+    if norm_thread is not None:
+        identity += f"|thread:{norm_thread}"
     if message_id is not None:
         identity += f"|{message_id}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
@@ -184,6 +194,7 @@ async def save_reply(
     platform: str | None = None,
     *,
     coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
     store: "CoordinationStore | None" = None,
 ) -> None:
     """Save a bot reply for future chain detection.
@@ -195,7 +206,9 @@ async def save_reply(
     _load_cache_from_disk()
     assert _replies_cache is not None
 
-    scoped_chat_id = _reply_key(platform, chat_id, coordination_scope) if platform else str(chat_id)
+    scoped_chat_id = (
+        _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id) if platform else str(chat_id)
+    )
 
     if scoped_chat_id not in _replies_cache:
         while len(_replies_cache) >= get_settings().runtime.context_max_chats:
@@ -205,7 +218,7 @@ async def save_reply(
 
     _replies_cache[scoped_chat_id].append(str(message_id))
     if platform:
-        set_next_message_watch(platform, chat_id, coordination_scope)
+        set_next_message_watch(platform, chat_id, coordination_scope, thread_id=thread_id)
 
     # Keep only last 100 replies per chat
     if len(_replies_cache[scoped_chat_id]) > 100:
@@ -219,12 +232,12 @@ async def save_reply(
         try:
             shared_store = store or get_coordination_store()
             await shared_store.set(
-                _shared_state_key("message", coordination_scope, chat_id, message_id),
+                _shared_state_key("message", coordination_scope, chat_id, message_id, thread_id=thread_id),
                 "1",
                 ttl_seconds=get_settings().coordination.reply_state_ttl_seconds,
             )
             await shared_store.set(
-                _shared_state_key("next", coordination_scope, chat_id),
+                _shared_state_key("next", coordination_scope, chat_id, thread_id=thread_id),
                 "1",
                 ttl_seconds=get_settings().coordination.reply_state_ttl_seconds,
             )
@@ -270,6 +283,7 @@ async def check_reply_chain(
             msg.platform,
             msg.chat.id,
             coordination_scope,
+            thread_id=msg.chat.thread_id,
         )
         candidate_keys = (scoped_chat_id,)
         if not coordination_scope:
@@ -286,6 +300,7 @@ async def check_reply_chain(
                         coordination_scope,
                         msg.chat.id,
                         msg.reply_to_message_id,
+                        thread_id=msg.chat.thread_id,
                     )
                 )
                 return marker is not None
@@ -305,11 +320,15 @@ async def get_reply_chain(
     buffered = {
         str(entry["msg_id"]): entry
         for entry in buffered_chat_messages(
-            msg.platform, msg.chat.id, coordination_scope=platform.coordination_scope if platform else None
+            msg.platform,
+            msg.chat.id,
+            coordination_scope=platform.coordination_scope if platform else None,
+            thread_id=msg.chat.thread_id,
         )
     }
     visited = {str(msg.id)}
     chat_id = normalize_chat_id(msg.platform, msg.chat.id)
+    thread_id = normalize_thread_id(msg.chat.thread_id)
     parent = msg.reply_to_message
     remote_lookups = 0
     chain = []
@@ -319,7 +338,7 @@ async def get_reply_chain(
             break
         parent_key = str(parent_id)
         visited.add(parent_key)
-        entry = buffered.get(parent_key) if parent is None else None
+        entry = buffered.get(parent_key)
         if entry is not None:
             name = "you" if entry.get("is_bot") else entry["user_name"]
             speaker_id = f" [u:{compact_user_id(entry['user_id'])}]"
@@ -327,6 +346,7 @@ async def get_reply_chain(
             if media := entry["media_types"]:
                 content = f"[{', '.join(media)}] {content}".rstrip()
             parent_id = entry["reply_to_id"]
+            parent = None
         else:
             if parent is None and platform and remote_lookups < 4:
                 remote_lookups += 1
@@ -353,6 +373,7 @@ async def get_reply_chain(
                 or str(parent.id) != parent_key
                 or parent.platform != msg.platform
                 or normalize_chat_id(msg.platform, parent.chat.id) != chat_id
+                or normalize_thread_id(parent.chat.thread_id) != thread_id
             ):
                 break
             sender = parent.from_user
@@ -364,8 +385,6 @@ async def get_reply_chain(
             speaker_id = f" [u:{compact_user_id(sender.id)}]" if sender else ""
             content = extract_prompt(parent).strip()
             parent_id = reply_parent_id(parent)
-            if parent_id is None and parent_key in buffered:
-                parent_id = buffered[parent_key]["reply_to_id"]
             parent = parent.reply_to_message
 
         if depth == 0 or parent_key not in included_ids:

@@ -288,7 +288,12 @@ async def _dispatch_tool_inner(
         message_id = args.get("message_id")
         media_type = args.get("media_type")
         buffered_count = len(
-            buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=platform.coordination_scope)
+            buffered_chat_messages(
+                msg.platform,
+                msg.chat.id,
+                coordination_scope=platform.coordination_scope,
+                thread_id=msg.chat.thread_id,
+            )
         )
         if message_id is not None:
             if query is not None:

@@ -95,6 +95,7 @@ async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monke
         chat=UnifiedChat(555, "general", "GROUP"),
         from_user=UnifiedUser(42, "alex", "Alex", False),
         text="Read all 3 images",
+        date=datetime(2026, 12, 3, 20, 0, 43, tzinfo=UTC).timestamp(),
     )
     context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
 

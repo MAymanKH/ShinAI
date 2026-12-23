@@ -4,7 +4,12 @@ import httpx
 from pyrogram import Client, enums
 from pyrogram.types import ChatPermissions, Message
 
-from shin_ai.platforms.base import HistoryLookupError, PlatformAdapter, collect_media_bytes
+from shin_ai.platforms.base import (
+    HistoryLookupError,
+    HistoryRecoveryMode,
+    PlatformAdapter,
+    collect_media_bytes,
+)
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -13,6 +18,7 @@ from shin_ai.platforms.models import (
     UnifiedUser,
 )
 from shin_ai.settings import get_settings
+from shin_ai.utils.chat_identity import normalize_thread_id
 from shin_ai.utils.logger_config import logger
 
 _IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
@@ -40,6 +46,10 @@ class TelegramPlatform(PlatformAdapter):
         return (
             f"telegram:{self.credential_fingerprint(get_settings().platform.telegram_bot_token or 'default')}"
         )
+
+    @property
+    def history_recovery_mode(self) -> HistoryRecoveryMode:
+        return "merge_live_and_persisted"
 
     async def get_bot_user(self) -> UnifiedUser:
         if self._bot_user:
@@ -120,6 +130,17 @@ class TelegramPlatform(PlatformAdapter):
             msg = await self.client.send_message(int(chat_id), text)
         return msg.id
 
+    async def send_thread_message(
+        self, chat_id: int | str, thread_id: int | str, text: str, reply_to_message_id: int | str | None
+    ) -> int | str:
+        sent = await self.client.send_message(
+            int(chat_id),
+            text,
+            message_thread_id=int(thread_id),
+            reply_to_message_id=int(reply_to_message_id) if reply_to_message_id else None,
+        )
+        return sent.id
+
     async def send_sticker(
         self, chat_id: int | str, sticker_id: str, reply_to_message_id: int | str | None = None
     ) -> int | str:
@@ -169,7 +190,7 @@ class TelegramPlatform(PlatformAdapter):
     async def get_recent_messages_before(
         self, message: UnifiedMessage, *, limit: int = 30
     ) -> list[UnifiedMessage]:
-        if str(message.chat.type).upper() not in {"SUPERGROUP", "GROUP", "PRIVATE"}:
+        if str(message.chat.type).upper() not in {"SUPERGROUP", "GROUP", "PRIVATE", "FORUM"}:
             return []
         try:
             chat_id = int(message.chat.id)
@@ -189,15 +210,21 @@ class TelegramPlatform(PlatformAdapter):
             return []
         messages = raw_messages if isinstance(raw_messages, (list, tuple)) else [raw_messages]
         id_set = set(ids)
-        unified = [
-            self.to_unified_message(native)
-            for native in messages
-            if native
-            and not getattr(native, "empty", False)
-            and getattr(native, "chat", None)
-            and native.chat.id == chat_id
-            and native.id in id_set
-        ]
+        target_thread = normalize_thread_id(message.chat.thread_id)
+        unified = []
+        for native in messages:
+            if (
+                not native
+                or getattr(native, "empty", False)
+                or not getattr(native, "chat", None)
+                or native.chat.id != chat_id
+                or native.id not in id_set
+            ):
+                continue
+            item = self.to_unified_message(native)
+            if normalize_thread_id(item.chat.thread_id) != target_thread:
+                continue
+            unified.append(item)
         unified.sort(key=lambda target: int(target.id))
         logger.info(
             "Telegram recent history lookup — checked=%d found=%d",
@@ -300,9 +327,24 @@ class TelegramPlatform(PlatformAdapter):
         return link.invite_link
 
     def to_unified_message(self, msg: Message) -> UnifiedMessage:
-        chat_type = str(msg.chat.type).replace("ChatType.", "")
+        raw_chat_type = str(msg.chat.type).replace("ChatType.", "").upper()
+        is_forum_chat = raw_chat_type == "FORUM" or bool(getattr(msg.chat, "is_forum", False))
+        chat_type = "SUPERGROUP" if raw_chat_type == "FORUM" else raw_chat_type
 
-        chat = UnifiedChat(id=msg.chat.id, title=msg.chat.title, type=chat_type)
+        raw_thread_id = getattr(msg, "message_thread_id", None)
+        if raw_thread_id is None:
+            topic = getattr(msg, "topic", None)
+            raw_thread_id = getattr(topic, "id", None) if topic is not None else None
+        thread_id: int | None = None
+        if raw_thread_id is not None and not isinstance(raw_thread_id, bool):
+            try:
+                thread_id = int(raw_thread_id)
+            except (TypeError, ValueError):
+                thread_id = None
+        elif is_forum_chat:
+            thread_id = 1
+
+        chat = UnifiedChat(id=msg.chat.id, title=msg.chat.title, type=chat_type, thread_id=thread_id)
 
         from_user = None
         if msg.from_user:

@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -136,6 +137,13 @@ def _storage_key(platform: str, chat_key: str) -> str:
     return f"{platform}|{chat_key}"
 
 
+@dataclass(slots=True)
+class _PendingChat:
+    platform: str
+    items: OrderedDict[str, tuple[dict[str, Any], bool, float]] = field(default_factory=OrderedDict)
+    replace_range: tuple[int | None, int] | None = None
+
+
 class ChatContextStore:
     """Single-writer SQLite WAL store for bounded, credential-scoped recent chat messages."""
 
@@ -155,10 +163,7 @@ class ChatContextStore:
         )
         self._connection: sqlite3.Connection | None = None
         self._closed = False
-        # Bounded coalescing queue: storage_key -> (platform, OrderedDict[msg_id, (payload, overwrite, recorded_at)])
-        self._pending: OrderedDict[str, tuple[str, OrderedDict[str, tuple[dict[str, Any], bool, float]]]] = (
-            OrderedDict()
-        )
+        self._pending: OrderedDict[str, _PendingChat] = OrderedDict()
         self._pending_limits: tuple[int, int, float] = (2_000, 50, 604_800.0)
         self._flush_scheduled = False
         self._last_global_prune = 0.0
@@ -193,16 +198,17 @@ class ChatContextStore:
         messages_per_chat: int,
         max_text_chars: int,
         retention_seconds: float,
+        replace_range: tuple[int | None, int] | None = None,
     ) -> None:
         """Queue safe metadata entries for background SQLite persistence without blocking."""
-        if not entries or self._closed:
+        if self._closed or (not entries and replace_range is None):
             return
         sanitized: list[dict[str, Any]] = []
         for raw in entries:
             clean = _sanitize_entry(raw, max_text_chars=max_text_chars)
             if clean is not None:
                 sanitized.append(clean)
-        if not sanitized:
+        if not sanitized and replace_range is None:
             return
 
         key = _storage_key(platform, chat_key)
@@ -212,13 +218,17 @@ class ChatContextStore:
             if self._closed:
                 return
             self._pending_limits = (max_chats, messages_per_chat, retention_seconds)
-            existing = self._pending.get(key)
-            if existing is None:
-                items: OrderedDict[str, tuple[dict[str, Any], bool, float]] = OrderedDict()
-                self._pending[key] = (platform, items)
-            else:
-                _, items = existing
-                self._pending.move_to_end(key)
+            pending = self._pending.setdefault(key, _PendingChat(platform))
+            self._pending.move_to_end(key)
+            items = pending.items
+            if replace_range is not None:
+                # A complete platform page supersedes only the interval it covers.
+                lower, upper = replace_range
+                pending.replace_range = replace_range
+                for mid in list(items):
+                    number = _numeric_message_id(platform, mid)
+                    if number is not None and number < upper and (lower is None or number >= lower):
+                        del items[mid]
 
             for payload in sanitized:
                 msg_id = str(payload["msg_id"])
@@ -252,15 +262,11 @@ class ChatContextStore:
                 with self._lock:
                     self._flush_scheduled = False
 
-    def _take_pending_batch(
-        self,
-    ) -> tuple[list[tuple[str, str, list[tuple[dict[str, Any], bool, float]]]], tuple[int, int, float]]:
+    def _take_pending_batch(self) -> tuple[OrderedDict[str, _PendingChat], tuple[int, int, float]]:
         with self._lock:
             pending, self._pending = self._pending, OrderedDict()
             self._flush_scheduled = False
-            limits = self._pending_limits
-        batch = [(key, platform, list(items.values())) for key, (platform, items) in pending.items()]
-        return batch, limits
+            return pending, self._pending_limits
 
     def _flush_pending_sync(self) -> None:
         # Newly arriving messages schedule their own batch behind any queued reads.
@@ -285,7 +291,7 @@ class ChatContextStore:
 
     def _write_batch_sync(
         self,
-        batch: list[tuple[str, str, list[tuple[dict[str, Any], bool, float]]]],
+        batch: OrderedDict[str, _PendingChat],
         *,
         max_chats: int,
         messages_per_chat: int,
@@ -296,7 +302,19 @@ class ChatContextStore:
         cutoff = now - retention_seconds
         connection.execute("BEGIN IMMEDIATE")
         try:
-            for key, platform, items in batch:
+            for key, pending in batch.items():
+                if pending.replace_range is not None:
+                    lower, upper = pending.replace_range
+                    connection.execute(
+                        """DELETE FROM chat_context_messages
+                           WHERE storage_key = ? AND numeric_id < ?
+                           AND (? IS NULL OR numeric_id >= ?)""",
+                        (key, upper, lower, lower),
+                    )
+                if not pending.items:
+                    continue
+                platform = pending.platform
+                items = pending.items.values()
                 latest_recorded = max(recorded_at for _, _, recorded_at in items)
                 connection.execute(
                     """
@@ -529,11 +547,12 @@ def persist_chat_entries(
     chat_key: str,
     entries: Sequence[dict[str, Any]],
     overwrite: bool,
+    replace_range: tuple[int | None, int] | None = None,
 ) -> None:
     """Persist context entries asynchronously off the event loop when enabled."""
     runtime = get_settings().runtime
     database_path = runtime.context_database_path
-    if database_path is None or not entries:
+    if database_path is None or (not entries and replace_range is None):
         return
     try:
         store = _get_store(database_path)
@@ -542,6 +561,7 @@ def persist_chat_entries(
             chat_key=chat_key,
             entries=entries,
             overwrite=overwrite,
+            replace_range=replace_range,
             max_chats=runtime.context_max_chats,
             messages_per_chat=runtime.context_messages_per_chat,
             max_text_chars=runtime.context_message_chars,

@@ -9,6 +9,8 @@ across two buckets.
 
 from __future__ import annotations
 
+_THREAD_MARKER = "#thread:"
+
 
 def normalize_chat_id(platform: str, chat_id: int | str) -> str:
     """Return a stable chat identity, stripping WhatsApp device suffixes."""
@@ -24,6 +26,24 @@ def normalize_chat_id(platform: str, chat_id: int | str) -> str:
     return lowered.split(":", 1)[0]
 
 
-def chat_scope_key(scope: str, platform: str, chat_id: int | str) -> str:
-    """Build a namespaced key for per-chat state within a coordination scope."""
-    return f"{scope}_{normalize_chat_id(platform, chat_id)}"
+def normalize_thread_id(thread_id: int | str | None) -> str | None:
+    """Return a canonical topic/thread identifier or None when unthreaded."""
+    if thread_id is None or isinstance(thread_id, bool):
+        return None
+    raw = str(thread_id).strip()
+    return raw or None
+
+
+def chat_scope_key(
+    scope: str,
+    platform: str,
+    chat_id: int | str,
+    *,
+    thread_id: int | str | None = None,
+) -> str:
+    """Build a namespaced key for per-chat (and optional topic/thread) state."""
+    base = f"{scope}_{normalize_chat_id(platform, chat_id)}"
+    norm_thread = normalize_thread_id(thread_id)
+    if norm_thread is not None:
+        return f"{base}{_THREAD_MARKER}{norm_thread}"
+    return base
