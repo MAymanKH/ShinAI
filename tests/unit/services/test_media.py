@@ -85,7 +85,7 @@ def test_image_loader_uses_attachment_from_inline_quote_without_platform_fetch()
 def test_telegram_finds_photo_when_only_trigger_is_buffered(monkeypatch) -> None:
     from shin_ai.platforms.telegram import TelegramPlatform
 
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     trigger = _message(100, text="Read the photo")
     trigger.chat.type = "SUPERGROUP"
     photo = _message(97, photo=UnifiedMedia("PHOTO", "photo"))
@@ -110,7 +110,7 @@ def test_telegram_finds_photo_when_only_trigger_is_buffered(monkeypatch) -> None
 def test_trigger_message_id_still_falls_back_to_recent_album_and_image_documents(monkeypatch) -> None:
     from shin_ai.platforms.telegram import TelegramPlatform
 
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     trigger = _message(105, text="Read the photos")
     trigger.chat.type = "GROUP"
     older = _message(90, photo=UnifiedMedia("PHOTO", "old"), media_group_id="album-old")
@@ -148,7 +148,7 @@ def test_cold_context_hydrates_once_and_preserves_anonymous_sender_and_image_doc
     from shin_ai.core import handler
     from shin_ai.platforms.telegram import TelegramPlatform
 
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     raw_anon_photo = SimpleNamespace(
         id=98,
         chat=SimpleNamespace(id=1, title="Giga Chat", type="ChatType.SUPERGROUP"),
@@ -190,7 +190,7 @@ def test_cold_context_hydrates_once_and_preserves_anonymous_sender_and_image_doc
 
 
 def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> None:
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     platform = _Platform()
     photo = _message(1, photo=UnifiedMedia("PHOTO", "photo"))
     voice = _message(2, voice=UnifiedMedia("VOICE", "voice"))

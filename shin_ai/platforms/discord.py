@@ -5,7 +5,6 @@ import httpx
 
 from shin_ai.platforms.base import (
     HistoryLookupError,
-    HistoryRecoveryMode,
     PlatformAdapter,
     collect_media_bytes,
 )
@@ -60,10 +59,6 @@ class DiscordPlatform(PlatformAdapter):
     @property
     def coordination_scope(self) -> str:
         return f"discord:{self.credential_fingerprint(self.token)}"
-
-    @property
-    def history_recovery_mode(self) -> HistoryRecoveryMode:
-        return "authoritative_live"
 
     async def get_bot_user(self) -> UnifiedUser:
         if self._bot_user:

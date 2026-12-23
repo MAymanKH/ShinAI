@@ -113,7 +113,7 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
         ),
         (
             "chat context store",
-            _lazy_closer("shin_ai.services.context_store", "close_chat_context_store"),
+            _lazy_closer("shin_ai.utils.context_manager", "close_chat_context_store"),
         ),
     )
 

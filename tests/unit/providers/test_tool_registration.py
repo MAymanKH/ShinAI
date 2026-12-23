@@ -144,7 +144,7 @@ def test_chat_history_search_is_credential_and_chat_scoped(monkeypatch):
     from shin_ai.providers import gemini, tool_loop
     from shin_ai.utils import context_manager
 
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     platform = SimpleNamespace(coordination_scope="telegram:primary")
     user = UnifiedUser(10, "nora", "Nora", False)
 

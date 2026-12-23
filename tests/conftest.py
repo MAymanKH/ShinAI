@@ -21,7 +21,7 @@ def override_settings(monkeypatch):
     """
 
     def _override(module, section: str | None = None, **values):
-        base = settings_module.get_settings()
+        base = module.get_settings() if hasattr(module, "get_settings") else settings_module.get_settings()
         if section is not None:
             replaced = dataclasses.replace(getattr(base, section), **values)
             base = dataclasses.replace(base, **{section: replaced})
@@ -77,7 +77,6 @@ def request_tracker_database(monkeypatch, tmp_path):
 @pytest.fixture(autouse=True)
 def context_store_database(monkeypatch, tmp_path):
     from shin_ai.core import handler
-    from shin_ai.services import context_store
     from shin_ai.utils import context_manager
 
     path = tmp_path / "data" / "chat_context.sqlite3"
@@ -86,11 +85,9 @@ def context_store_database(monkeypatch, tmp_path):
         base,
         runtime=dataclasses.replace(base.runtime, context_database_path=path),
     )
-    monkeypatch.setattr(context_store, "get_settings", lambda: isolated)
-    context_store.close_chat_context_store_sync()
+    monkeypatch.setattr(context_manager, "get_settings", lambda: isolated)
     context_manager.reset_context_buffer()
     handler.clear_member_status_cache()
     yield path
-    context_store.close_chat_context_store_sync()
     context_manager.reset_context_buffer()
     handler.clear_member_status_cache()

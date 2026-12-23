@@ -1,40 +1,56 @@
-"""Bounded, process-local short-term conversation context."""
+"""Bounded, credential-scoped SQLite WAL store for recent conversation context."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import threading
 import time
-from collections import OrderedDict, deque
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
-from shin_ai.services.context_store import load_persisted_chat_entries, persist_chat_entries
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import (
     chat_scope_key,
     normalize_chat_id,
     normalize_thread_id,
 )
+from shin_ai.utils.logger_config import logger
 
-ORIGIN_SYNC = 1
-ORIGIN_PERSISTED = 2
-ORIGIN_LIVE = 3
+RECENT_CONTEXT_MAX_CHARS = 12_000
+_HISTORY_MESSAGE_MAX_CHARS = 800
+_SQLITE_TIMEOUT_SECONDS = 5.0
+_SQLITE_BUSY_TIMEOUT_MS = 5_000
+_GLOBAL_PRUNE_INTERVAL_SECONDS = 60.0
 
+_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 
-@dataclass(slots=True)
-class _ChatContext:
-    messages: deque[tuple[int, dict]]
-    last_access: float
-    next_seq: int = 0
-    render_anchor: int = 0
-    hydrated: bool = False
-    store_loaded: bool = False
-    mutation_seq: int = 0
-    # msg_id -> (origin_rank, mutated_seq)
-    entry_meta: dict[str, tuple[int, int]] = field(default_factory=dict)
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chat_history_chats (
+    chat_key TEXT PRIMARY KEY,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_history_chats_updated
+    ON chat_history_chats(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_history_messages (
+    chat_key TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    numeric_id INTEGER,
+    timestamp REAL NOT NULL,
+    recorded_at REAL NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (chat_key, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_history_messages_order
+    ON chat_history_messages(chat_key, numeric_id DESC, timestamp DESC);
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,15 +60,11 @@ class RecentContextStats:
     included_messages: int
     buffered_messages: int
     excerpted_messages: int
-    render_anchor: int
     chars: int
 
 
-def _numeric_msg_id(entry: dict) -> int | None:
-    if entry.get("platform") == "whatsapp":
-        return None
-    msg_id = entry.get("msg_id")
-    if isinstance(msg_id, bool) or msg_id is None:
+def _numeric_msg_id(platform: str, msg_id: Any) -> int | None:
+    if platform == "whatsapp" or isinstance(msg_id, bool) or msg_id is None:
         return None
     if isinstance(msg_id, int):
         return msg_id
@@ -61,7 +73,7 @@ def _numeric_msg_id(entry: dict) -> int | None:
     return None
 
 
-def _entry_timestamp(entry: dict) -> float:
+def _entry_timestamp(entry: dict[str, Any]) -> float:
     raw = entry.get("timestamp")
     try:
         return float(raw) if raw is not None else 0.0
@@ -85,521 +97,398 @@ def _is_expired_relative(
     return (reference_timestamp - entry_timestamp) > max_age_seconds
 
 
-class ContextBuffer:
-    """Thread-safe LRU/TTL bounded message history keyed by platform, chat, and optional topic."""
+def _sanitize_entry(
+    entry: dict[str, Any], *, max_text_chars: int, fallback_ts: float
+) -> dict[str, Any] | None:
+    """Keep only JSON-safe metadata fields, never raw platform objects or media bytes."""
+    msg_id = entry.get("msg_id")
+    if msg_id is None or isinstance(msg_id, bool):
+        return None
+    safe_msg_id: int | str = msg_id if isinstance(msg_id, (int, str)) else str(msg_id)
+
+    text = entry.get("text")
+    if not isinstance(text, str):
+        text = ""
+    elif len(text) > max_text_chars:
+        text = text[:max_text_chars]
+
+    platform = str(entry.get("platform") or "")
+    user_id = entry.get("user_id")
+    safe_user_id: int | str = (
+        user_id
+        if isinstance(user_id, (int, str)) and not isinstance(user_id, bool)
+        else str(user_id or "")
+    )
+    reply_to_id = entry.get("reply_to_id")
+    safe_reply_to_id: int | str | None = (
+        reply_to_id
+        if isinstance(reply_to_id, (int, str)) and not isinstance(reply_to_id, bool)
+        else (str(reply_to_id) if reply_to_id is not None else None)
+    )
+    reply_to_user_id = entry.get("reply_to_user_id")
+    safe_reply_to_user_id: int | str | None = (
+        reply_to_user_id
+        if isinstance(reply_to_user_id, (int, str)) and not isinstance(reply_to_user_id, bool)
+        else (str(reply_to_user_id) if reply_to_user_id is not None else None)
+    )
+
+    media_types = [
+        str(label) for label in (entry.get("media_types") or ()) if isinstance(label, str) and label
+    ]
+    mentioned = [
+        str(item)
+        for item in (entry.get("mentioned_users") or ())
+        if isinstance(item, (str, int)) and not isinstance(item, bool) and str(item)
+    ]
+
+    ts = _entry_timestamp(entry)
+    if ts <= 0:
+        ts = fallback_ts
+
+    payload: dict[str, Any] = {
+        "platform": platform,
+        "msg_id": safe_msg_id,
+        "user_id": safe_user_id,
+        "user_name": str(entry.get("user_name") or ""),
+        "text": text,
+        "media_types": media_types,
+        "reply_to_id": safe_reply_to_id,
+        "reply_to_user_id": safe_reply_to_user_id,
+        "mentioned_users": mentioned,
+        "timestamp": ts,
+    }
+    if entry.get("is_bot"):
+        payload["is_bot"] = True
+    return payload
+
+
+def _deserialize_entry(payload_json: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("msg_id") is None:
+        return None
+    data["media_types"] = tuple(
+        str(item) for item in (data.get("media_types") or ()) if isinstance(item, str)
+    )
+    data["mentioned_users"] = [
+        str(item) for item in (data.get("mentioned_users") or ()) if isinstance(item, (str, int))
+    ]
+    return data
+
+
+class ChatHistoryStore:
+    """Single SQLite WAL (or :memory:) store for bounded recent chat messages."""
 
     def __init__(
         self,
+        database_path: Path | str | None,
         *,
         max_chats: int,
         messages_per_chat: int,
-        ttl_seconds: float,
         max_text_chars: int = 4_000,
-        clock: Callable[[], float] = time.monotonic,
+        retention_seconds: float = 604_800.0,
+        clock: Callable[[], float] = time.time,
     ) -> None:
+        self.database_path = Path(database_path) if database_path is not None else None
         self.max_chats = max_chats
         self.messages_per_chat = messages_per_chat
-        self.ttl_seconds = ttl_seconds
         self.max_text_chars = max_text_chars
+        self.retention_seconds = retention_seconds
         self._clock = clock
         self._lock = threading.RLock()
-        self._chats: OrderedDict[str, _ChatContext] = OrderedDict()
+        self._connection: sqlite3.Connection | None = None
+        self._closed = False
+        self._last_global_prune = 0.0
+        self._writes_since_prune = 0
+        self._hydrated_chats: OrderedDict[str, bool] = OrderedDict()
+        self._render_start_ids: OrderedDict[str, str] = OrderedDict()
 
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._chats)
+    def _connect_locked(self) -> sqlite3.Connection:
+        if self._connection is not None:
+            return self._connection
+        if self.database_path is not None:
+            self.database_path.parent.mkdir(parents=True, exist_ok=True)
+            target = str(self.database_path)
+        else:
+            target = ":memory:"
+        conn = sqlite3.connect(
+            target,
+            timeout=_SQLITE_TIMEOUT_SECONDS,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
+            if self.database_path is not None:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+            conn.executescript(_SCHEMA)
+        except BaseException:
+            conn.close()
+            raise
+        self._connection = conn
+        return conn
 
-    def _prune_locked(self, now: float) -> None:
-        while self._chats:
-            first_key = next(iter(self._chats))
-            if now - self._chats[first_key].last_access <= self.ttl_seconds:
-                break
-            self._chats.popitem(last=False)
-        while len(self._chats) > self.max_chats:
-            self._chats.popitem(last=False)
-
-    def _trim_entry_meta_locked(self, context: _ChatContext) -> None:
-        active_ids = {
-            str(entry["msg_id"]) for _, entry in context.messages if entry.get("msg_id") is not None
-        }
-        stale_keys = [mid for mid in context.entry_meta if mid not in active_ids]
-        for mid in stale_keys:
-            context.entry_meta.pop(mid, None)
-
-    @staticmethod
-    def _remap_render_anchor(
-        existing_sequenced: list[tuple[int, dict]],
-        old_anchor: int,
-        combined: list[dict],
+    def upsert(
+        self,
+        chat_key: str,
+        entries: Sequence[dict[str, Any]],
+        *,
+        overwrite: bool = True,
     ) -> int:
-        if old_anchor <= 0 or not existing_sequenced or not combined:
+        """Insert or update sanitized entries for one scoped chat, enforcing bounds."""
+        if not entries:
             return 0
-        for seq, anchor_entry in existing_sequenced:
-            if seq < old_anchor:
-                continue
-            anchor_id = anchor_entry.get("msg_id")
-            anchor_id_key = str(anchor_id) if anchor_id is not None else None
-            for idx, entry in enumerate(combined):
-                if entry is anchor_entry or (
-                    anchor_id_key is not None
-                    and entry.get("msg_id") is not None
-                    and str(entry.get("msg_id")) == anchor_id_key
-                ):
-                    return idx
-        return 0
+        now = self._clock()
+        sanitized: list[dict[str, Any]] = []
+        for raw in entries:
+            clean = _sanitize_entry(raw, max_text_chars=self.max_text_chars, fallback_ts=now)
+            if clean is not None:
+                sanitized.append(clean)
+        if not sanitized:
+            return 0
 
-    def _truncate_copy(self, entry: dict) -> dict:
-        stored = dict(entry)
-        text = stored.get("text")
-        if isinstance(text, str) and len(text) > self.max_text_chars:
-            stored["text"] = text[: self.max_text_chars]
-        return stored
-
-    def mutation_seq(self, chat_key: str) -> int:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
+            if self._closed:
                 return 0
-            return context.mutation_seq
+            conn = self._connect_locked()
+            rows = [
+                (
+                    chat_key,
+                    str(item["msg_id"]),
+                    _numeric_msg_id(item["platform"], item["msg_id"]),
+                    float(item["timestamp"]),
+                    now,
+                    json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+                )
+                for item in sanitized
+            ]
+            sql = (
+                """
+                INSERT INTO chat_history_messages (chat_key, msg_id, numeric_id, timestamp, recorded_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_key, msg_id) DO UPDATE SET
+                    numeric_id = excluded.numeric_id,
+                    timestamp = excluded.timestamp,
+                    recorded_at = excluded.recorded_at,
+                    payload_json = excluded.payload_json
+                """
+                if overwrite
+                else """
+                INSERT INTO chat_history_messages (chat_key, msg_id, numeric_id, timestamp, recorded_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_key, msg_id) DO NOTHING
+                """
+            )
+            cutoff = now - self.retention_seconds if self.retention_seconds > 0 else 0.0
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                before_changes = conn.total_changes
+                conn.executemany(sql, rows)
+                changed = conn.total_changes - before_changes
+                conn.execute(
+                    """
+                    INSERT INTO chat_history_chats (chat_key, updated_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(chat_key) DO UPDATE SET
+                        updated_at = MAX(chat_history_chats.updated_at, excluded.updated_at)
+                    """,
+                    (chat_key, now),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM chat_history_messages
+                    WHERE chat_key = ?
+                      AND (
+                          (? > 0 AND recorded_at < ?)
+                          OR msg_id IN (
+                              SELECT msg_id FROM chat_history_messages
+                              WHERE chat_key = ?
+                              ORDER BY
+                                  CASE WHEN numeric_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                  numeric_id DESC,
+                                  timestamp DESC,
+                                  rowid DESC
+                              LIMIT -1 OFFSET ?
+                          )
+                      )
+                    """,
+                    (chat_key, cutoff, cutoff, chat_key, self.messages_per_chat),
+                )
+                self._writes_since_prune += 1
+                if (
+                    (now - self._last_global_prune) >= _GLOBAL_PRUNE_INTERVAL_SECONDS
+                    or self._writes_since_prune >= 32
+                    or conn.execute("SELECT COUNT(*) FROM chat_history_chats").fetchone()[0] > self.max_chats
+                ):
+                    self._prune_global_locked(conn, cutoff=cutoff)
+                    self._last_global_prune = now
+                    self._writes_since_prune = 0
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            return changed
 
-    def append(self, chat_key: str, entry: dict, *, origin: int = ORIGIN_LIVE) -> None:
-        with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                context = _ChatContext(deque(maxlen=self.messages_per_chat), now)
-                self._chats[chat_key] = context
-            stored_entry = self._truncate_copy(entry)
-            msg_id = stored_entry.get("msg_id")
-            target_id = str(msg_id) if msg_id is not None else None
+    def _prune_global_locked(self, conn: sqlite3.Connection, *, cutoff: float) -> None:
+        if cutoff > 0:
+            conn.execute("DELETE FROM chat_history_messages WHERE recorded_at < ?", (cutoff,))
+            conn.execute("DELETE FROM chat_history_chats WHERE updated_at < ?", (cutoff,))
+        conn.execute(
+            """
+            DELETE FROM chat_history_chats
+            WHERE chat_key IN (
+                SELECT chat_key FROM chat_history_chats
+                ORDER BY updated_at DESC
+                LIMIT -1 OFFSET ?
+            )
+            """,
+            (self.max_chats,),
+        )
+        conn.execute(
+            """
+            DELETE FROM chat_history_messages
+            WHERE chat_key NOT IN (SELECT chat_key FROM chat_history_chats)
+            """
+        )
 
-            if origin == ORIGIN_LIVE:
-                context.mutation_seq += 1
-            mseq = context.mutation_seq if origin == ORIGIN_LIVE else 0
-
-            if target_id is not None:
-                for idx, (existing_seq, existing_entry) in enumerate(context.messages):
-                    existing_id = existing_entry.get("msg_id")
-                    if existing_id is not None and str(existing_id) == target_id:
-                        existing_rank, _ = context.entry_meta.get(target_id, (ORIGIN_LIVE, 0))
-                        if origin < existing_rank:
-                            context.last_access = now
-                            self._chats.move_to_end(chat_key)
-                            self._prune_locked(now)
-                            return
-                        context.messages[idx] = (existing_seq, stored_entry)
-                        context.entry_meta[target_id] = (origin, mseq)
-                        context.last_access = now
-                        self._chats.move_to_end(chat_key)
-                        self._prune_locked(now)
-                        return
-
-            seq = context.next_seq
-            context.next_seq += 1
-            context.messages.append((seq, stored_entry))
-            if target_id is not None:
-                context.entry_meta[target_id] = (origin, mseq)
-                self._trim_entry_meta_locked(context)
-            context.last_access = now
-            self._chats.move_to_end(chat_key)
-            self._prune_locked(now)
-
-    def prune_older_than(
+    def load_messages(
         self,
         chat_key: str,
         *,
-        reference_timestamp: float,
-        max_age_seconds: float,
-    ) -> int:
-        if reference_timestamp <= 0 or max_age_seconds <= 0:
-            return 0
+        limit: int | None = None,
+        reference_timestamp: float | None = None,
+        max_age_seconds: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return retained messages for one scoped chat in chronological order."""
+        row_limit = self.messages_per_chat if limit is None else max(0, limit)
+        if row_limit == 0:
+            return []
+        effective_age = self.retention_seconds if max_age_seconds is None else max_age_seconds
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None or not context.messages:
-                return 0
-            existing_sequenced = list(context.messages)
-            kept = [
-                entry
-                for _, entry in existing_sequenced
-                if not _is_expired_relative(_entry_timestamp(entry), reference_timestamp, max_age_seconds)
-            ]
-            removed = len(existing_sequenced) - len(kept)
-            if removed:
-                new_anchor = self._remap_render_anchor(existing_sequenced, context.render_anchor, kept)
-                context.messages = deque(
-                    ((idx, item) for idx, item in enumerate(kept)),
-                    maxlen=self.messages_per_chat,
-                )
-                context.next_seq = len(kept)
-                context.render_anchor = new_anchor
-                self._trim_entry_meta_locked(context)
-                context.last_access = now
-                self._chats.move_to_end(chat_key)
-                self._prune_locked(now)
-            return removed
-
-    def snapshot(self, chat_key: str) -> list[dict]:
-        with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
+            if self._closed:
                 return []
-            context.last_access = now
-            self._chats.move_to_end(chat_key)
-            return [entry for _, entry in context.messages]
+            conn = self._connect_locked()
+            rows = conn.execute(
+                """
+                SELECT payload_json
+                FROM chat_history_messages
+                WHERE chat_key = ?
+                ORDER BY
+                    CASE WHEN numeric_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+                    numeric_id DESC,
+                    timestamp DESC,
+                    rowid DESC
+                LIMIT ?
+                """,
+                (chat_key, row_limit),
+            ).fetchall()
+        entries: list[dict[str, Any]] = []
+        for (payload_json,) in reversed(rows):
+            entry = _deserialize_entry(payload_json)
+            if entry is None:
+                continue
+            if _is_expired_relative(_entry_timestamp(entry), reference_timestamp, effective_age):
+                continue
+            entries.append(entry)
+        return entries
 
-    def snapshot_for_render(self, chat_key: str) -> tuple[list[tuple[int, dict]], int]:
+    def chat_count(self) -> int:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                return [], 0
-            context.last_access = now
-            self._chats.move_to_end(chat_key)
-            return list(context.messages), context.render_anchor
-
-    def set_render_anchor(self, chat_key: str, anchor: int) -> None:
-        with self._lock:
-            context = self._chats.get(chat_key)
-            if context is not None:
-                context.render_anchor = anchor
+            if self._closed:
+                return 0
+            conn = self._connect_locked()
+            return int(conn.execute("SELECT COUNT(*) FROM chat_history_chats").fetchone()[0])
 
     def is_hydrated(self, chat_key: str) -> bool:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            return bool(context and context.hydrated)
+            return chat_key in self._hydrated_chats
 
     def mark_hydrated(self, chat_key: str) -> None:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                context = _ChatContext(deque(maxlen=self.messages_per_chat), now, hydrated=True)
-                self._chats[chat_key] = context
-            else:
-                context.hydrated = True
-                context.last_access = now
-            self._chats.move_to_end(chat_key)
-            self._prune_locked(now)
+            self._hydrated_chats[chat_key] = True
+            self._hydrated_chats.move_to_end(chat_key)
+            while len(self._hydrated_chats) > self.max_chats:
+                self._hydrated_chats.popitem(last=False)
 
-    def is_store_loaded(self, chat_key: str) -> bool:
+    def get_render_start_id(self, chat_key: str) -> str | None:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            return bool(context and context.store_loaded)
+            return self._render_start_ids.get(chat_key)
 
-    def mark_store_loaded(self, chat_key: str) -> None:
+    def set_render_start_id(self, chat_key: str, msg_id: str | None) -> None:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                context = _ChatContext(deque(maxlen=self.messages_per_chat), now, store_loaded=True)
-                self._chats[chat_key] = context
-            else:
-                context.store_loaded = True
-                context.last_access = now
-            self._chats.move_to_end(chat_key)
-            self._prune_locked(now)
+            if msg_id is None:
+                self._render_start_ids.pop(chat_key, None)
+                return
+            self._render_start_ids[chat_key] = msg_id
+            self._render_start_ids.move_to_end(chat_key)
+            while len(self._render_start_ids) > self.max_chats:
+                self._render_start_ids.popitem(last=False)
 
-    @staticmethod
-    def _sort_candidates(
-        candidates: list[tuple[dict, bool, int, int, int, int]],
-    ) -> list[tuple[dict, bool, int, int, int, int]]:
-        numeric_ids = [_numeric_msg_id(item[0]) for item in candidates]
-        if all(num is not None for num in numeric_ids):
-            return [
-                candidate
-                for _, candidate in sorted(
-                    zip(numeric_ids, candidates, strict=True),
-                    key=lambda pair: (pair[0], pair[1][2], pair[1][3]),
-                )
-            ]
-        return sorted(
-            candidates,
-            key=lambda item: (_entry_timestamp(item[0]), item[2], item[3]),
-        )
-
-    def merge_history_with_details(
-        self,
-        chat_key: str,
-        entries: list[dict],
-        *,
-        origin: int = ORIGIN_SYNC,
-        overwrite_persisted: bool = False,
-        min_mutation_seq: int | None = None,
-    ) -> tuple[int, list[dict]]:
-        """Merge chronological entries respecting source priority and concurrent arrivals."""
-        if not entries:
-            return 0, []
+    def close(self) -> None:
         with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                context = _ChatContext(deque(maxlen=self.messages_per_chat), now)
-                self._chats[chat_key] = context
-
-            existing_sequenced = list(context.messages)
-            existing_items = [entry for _, entry in existing_sequenced]
-
-            existing_by_id: dict[str, tuple[int, dict]] = {}
-            for idx, entry in enumerate(existing_items):
-                msg_id = entry.get("msg_id")
-                if msg_id is not None and str(msg_id) not in existing_by_id:
-                    existing_by_id[str(msg_id)] = (idx, entry)
-
-            incoming_dedup: list[tuple[int, dict]] = []
-            incoming_pos_by_id: dict[str, int] = {}
-            replacements_by_id: dict[str, tuple[int, dict]] = {}
-            accepted_entries: list[dict] = []
-            seen_incoming_ids: set[str] = set()
-
-            for inc_idx, entry in enumerate(entries):
-                msg_id = entry.get("msg_id")
-                id_key = str(msg_id) if msg_id is not None else None
-                if id_key is not None:
-                    if id_key in seen_incoming_ids:
-                        continue
-                    seen_incoming_ids.add(id_key)
-                    incoming_pos_by_id[id_key] = inc_idx
-                    if id_key in existing_by_id:
-                        _, existing_entry = existing_by_id[id_key]
-                        existing_rank, existing_mseq = context.entry_meta.get(id_key, (ORIGIN_LIVE, 0))
-                        should_replace = False
-                        if min_mutation_seq is not None and existing_mseq > min_mutation_seq:
-                            should_replace = False
-                        elif origin > existing_rank:
-                            should_replace = True
-                        elif overwrite_persisted and existing_rank <= ORIGIN_PERSISTED:
-                            should_replace = True
-                        if not should_replace:
-                            continue
-                        stored = self._truncate_copy(entry)
-                        existing_ts = _entry_timestamp(existing_entry)
-                        if existing_ts > 0 and _entry_timestamp(stored) <= 0:
-                            stored["timestamp"] = existing_ts
-                        replacements_by_id[id_key] = (inc_idx, stored)
-                        accepted_entries.append(stored)
-                        continue
-                stored = self._truncate_copy(entry)
-                incoming_dedup.append((inc_idx, stored))
-                accepted_entries.append(stored)
-
-            if not incoming_dedup and not replacements_by_id:
-                context.last_access = now
-                self._chats.move_to_end(chat_key)
-                self._prune_locked(now)
-                return 0, []
-
-            # Build tagged candidate pool: (entry, is_changed, rank_group, rank_index, new_origin, new_mseq)
-            candidates: list[tuple[dict, bool, int, int, int, int]] = []
-            for inc_idx, stored in incoming_dedup:
-                candidates.append((stored, True, 0, inc_idx, origin, 0))
-            for exist_idx, entry in enumerate(existing_items):
-                msg_id = entry.get("msg_id")
-                id_key = str(msg_id) if msg_id is not None else None
-                if id_key is not None and id_key in replacements_by_id:
-                    inc_idx, replacement = replacements_by_id[id_key]
-                    old_rank, old_mseq = context.entry_meta.get(id_key, (ORIGIN_LIVE, 0))
-                    new_rank = max(old_rank, origin)
-                    candidates.append((replacement, True, 0, inc_idx, new_rank, old_mseq))
-                elif id_key is not None and id_key in incoming_pos_by_id:
-                    old_rank, old_mseq = context.entry_meta.get(id_key, (ORIGIN_LIVE, 0))
-                    candidates.append((entry, False, 0, incoming_pos_by_id[id_key], old_rank, old_mseq))
-                else:
-                    old_rank, old_mseq = (
-                        context.entry_meta.get(id_key, (ORIGIN_LIVE, 0))
-                        if id_key is not None
-                        else (ORIGIN_LIVE, 0)
-                    )
-                    candidates.append((entry, False, 1, exist_idx, old_rank, old_mseq))
-
-            ordered = self._sort_candidates(candidates)
-            retained = ordered[-self.messages_per_chat :]
-            changed_count = sum(1 for _, is_changed, _, _, _, _ in retained if is_changed)
-            combined = [entry for entry, _, _, _, _, _ in retained]
-
-            if changed_count == 0 and combined == existing_items:
-                context.last_access = now
-                self._chats.move_to_end(chat_key)
-                self._prune_locked(now)
-                return 0, []
-
-            new_anchor = self._remap_render_anchor(existing_sequenced, context.render_anchor, combined)
-            context.messages = deque(
-                ((idx, item) for idx, item in enumerate(combined)),
-                maxlen=self.messages_per_chat,
-            )
-            context.entry_meta = {
-                str(entry["msg_id"]): (item_origin, item_mseq)
-                for entry, _, _, _, item_origin, item_mseq in retained
-                if entry.get("msg_id") is not None
-            }
-            context.next_seq = len(combined)
-            context.render_anchor = new_anchor
-            context.last_access = now
-            self._chats.move_to_end(chat_key)
-            self._prune_locked(now)
-
-            retained_ids = {str(entry["msg_id"]) for entry in combined if entry.get("msg_id") is not None}
-            accepted_retained = [
-                entry
-                for entry in accepted_entries
-                if entry.get("msg_id") is None or str(entry["msg_id"]) in retained_ids
-            ]
-            return changed_count, accepted_retained
-
-    def merge_history(
-        self,
-        chat_key: str,
-        entries: list[dict],
-        *,
-        origin: int = ORIGIN_SYNC,
-        overwrite_persisted: bool = False,
-        min_mutation_seq: int | None = None,
-    ) -> int:
-        """Merge chronological backfilled/restored entries with live items without losing live content."""
-        changed, _ = self.merge_history_with_details(
-            chat_key,
-            entries,
-            origin=origin,
-            overwrite_persisted=overwrite_persisted,
-            min_mutation_seq=min_mutation_seq,
-        )
-        return changed
-
-    def replace_range(
-        self,
-        chat_key: str,
-        entries: list[dict],
-        *,
-        before_id: int,
-        min_id: int | None,
-        min_mutation_seq: int | None = None,
-        origin: int = ORIGIN_LIVE,
-    ) -> tuple[int, list[dict]]:
-        """Authoritatively replace entries in [min_id, before_id) while preserving trigger and concurrent arrivals."""
-        with self._lock:
-            now = self._clock()
-            self._prune_locked(now)
-            context = self._chats.get(chat_key)
-            if context is None:
-                context = _ChatContext(deque(maxlen=self.messages_per_chat), now)
-                self._chats[chat_key] = context
-
-            existing_sequenced = list(context.messages)
-            existing_items = [entry for _, entry in existing_sequenced]
-
-            def _in_covered_range(entry: dict) -> bool:
-                num_id = _numeric_msg_id(entry)
-                if num_id is None or num_id >= before_id:
-                    return False
-                if min_id is not None and num_id < min_id:
-                    return False
-                return True
-
-            preserved_live_ids: set[str] = set()
-
-            kept_existing: list[tuple[int, dict, int, int]] = []
-            for exist_idx, entry in enumerate(existing_items):
-                msg_id = entry.get("msg_id")
-                id_key = str(msg_id) if msg_id is not None else None
-                rank, mseq = (
-                    context.entry_meta.get(id_key, (ORIGIN_LIVE, 0))
-                    if id_key is not None
-                    else (ORIGIN_LIVE, 0)
-                )
-                if not _in_covered_range(entry):
-                    kept_existing.append((exist_idx, entry, rank, mseq))
-                    continue
-                if min_mutation_seq is not None and mseq > min_mutation_seq and id_key is not None:
-                    preserved_live_ids.add(id_key)
-                    kept_existing.append((exist_idx, entry, rank, mseq))
-
-            incoming_dedup: list[tuple[int, dict]] = []
-            seen_ids: set[str] = set()
-            for inc_idx, entry in enumerate(entries):
-                msg_id = entry.get("msg_id")
-                id_key = str(msg_id) if msg_id is not None else None
-                if id_key is not None:
-                    if id_key in seen_ids or id_key in preserved_live_ids:
-                        continue
-                    seen_ids.add(id_key)
-                stored = self._truncate_copy(entry)
-                incoming_dedup.append((inc_idx, stored))
-
-            candidates: list[tuple[dict, bool, int, int, int, int]] = []
-            for inc_idx, stored in incoming_dedup:
-                candidates.append((stored, True, 0, inc_idx, origin, 0))
-            for exist_idx, entry, rank, mseq in kept_existing:
-                candidates.append((entry, False, 1, exist_idx, rank, mseq))
-
-            ordered = self._sort_candidates(candidates)
-            retained = ordered[-self.messages_per_chat :]
-            combined = [entry for entry, _, _, _, _, _ in retained]
-            new_anchor = self._remap_render_anchor(existing_sequenced, context.render_anchor, combined)
-
-            context.messages = deque(
-                ((idx, item) for idx, item in enumerate(combined)),
-                maxlen=self.messages_per_chat,
-            )
-            context.entry_meta = {
-                str(entry["msg_id"]): (item_origin, item_mseq)
-                for entry, _, _, _, item_origin, item_mseq in retained
-                if entry.get("msg_id") is not None
-            }
-            context.next_seq = len(combined)
-            context.render_anchor = new_anchor
-            context.last_access = now
-            self._chats.move_to_end(chat_key)
-            self._prune_locked(now)
-
-            accepted_incoming = [stored for _, stored in incoming_dedup]
-            accepted_incoming.extend(
-                entry for entry in combined if str(entry.get("msg_id")) in preserved_live_ids
-            )
-            return len(accepted_incoming), accepted_incoming
-
-    def prepend_missing(self, chat_key: str, entries: list[dict]) -> int:
-        return self.merge_history(chat_key, entries)
+            self._closed = True
+            if self._connection is not None:
+                self._connection.close()
+                self._connection = None
+            self._hydrated_chats.clear()
+            self._render_start_ids.clear()
 
 
-_context_buffer: ContextBuffer | None = None
-RECENT_CONTEXT_MAX_CHARS = 12_000
-_OLDER_EXCERPT_CHARS = 140
-_RECENT_EXPAND_COUNT = 6
+_store: ChatHistoryStore | None = None
+_store_path: Path | None = None
+_store_lock = threading.Lock()
 
 
-def _get_buffer() -> ContextBuffer:
-    """Build the buffer on first use so importing this module reads no config."""
-    global _context_buffer
-    if _context_buffer is None:
-        runtime = get_settings().runtime
-        _context_buffer = ContextBuffer(
+def _get_store() -> ChatHistoryStore:
+    """Build or reopen the chat history store lazily so importing reads no config."""
+    global _store, _store_path
+    runtime = get_settings().runtime
+    desired_path = runtime.context_database_path.resolve() if runtime.context_database_path else None
+    stale: ChatHistoryStore | None = None
+    with _store_lock:
+        if (
+            _store is not None
+            and not _store._closed
+            and _store_path == desired_path
+            and _store.max_chats == runtime.context_max_chats
+            and _store.messages_per_chat == runtime.context_messages_per_chat
+            and _store.max_text_chars == runtime.context_message_chars
+            and _store.retention_seconds == runtime.context_retention_seconds
+        ):
+            return _store
+        stale = _store
+        _store = ChatHistoryStore(
+            desired_path,
             max_chats=runtime.context_max_chats,
             messages_per_chat=runtime.context_messages_per_chat,
-            ttl_seconds=runtime.context_ttl_seconds,
             max_text_chars=runtime.context_message_chars,
+            retention_seconds=runtime.context_retention_seconds,
         )
-    return _context_buffer
+        _store_path = desired_path
+        active = _store
+    if stale is not None:
+        stale.close()
+    return active
 
 
 def reset_context_buffer() -> None:
-    """Drop the buffer; used by tests and by settings reloads."""
-    global _context_buffer
-    _context_buffer = None
+    """Close and reset the store; used by tests and shutdown."""
+    global _store, _store_path
+    with _store_lock:
+        stale = _store
+        _store = None
+        _store_path = None
+    if stale is not None:
+        stale.close()
+
+
+async def close_chat_context_store() -> None:
+    """Close the active chat history store cleanly on shutdown."""
+    await asyncio.to_thread(reset_context_buffer)
 
 
 def _get_chat_key(
@@ -644,7 +533,7 @@ def mentioned_users(msg: UnifiedMessage) -> list[str]:
 
 
 def mentioned_user_labels(msg: UnifiedMessage) -> list[str]:
-    """Return human-readable mention labels (with speaker names and [u:id]) for <target_options>."""
+    """Return human-readable mention labels with speaker names and [u:id]."""
     labels: list[str] = []
     for entities, source in ((msg.entities, msg.text or ""), (msg.caption_entities, msg.caption or "")):
         for entity in entities:
@@ -673,10 +562,7 @@ def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
     return msg.reply_to_message.id if msg.reply_to_message else None
 
 
-_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
-
-
-def _build_message_entry(msg: UnifiedMessage) -> dict | None:
+def _build_message_entry(msg: UnifiedMessage) -> dict[str, Any] | None:
     if not msg.chat or not msg.from_user:
         return None
 
@@ -685,7 +571,9 @@ def _build_message_entry(msg: UnifiedMessage) -> dict | None:
     if msg.from_user.username and msg.from_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{msg.from_user.username})"
 
-    is_image_doc = bool(msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
+    is_image_doc = bool(
+        msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES
+    )
     sticker = f"sticker {msg.sticker.emoji or ''}".strip() if msg.sticker else None
     media_types = tuple(
         label
@@ -704,7 +592,7 @@ def _build_message_entry(msg: UnifiedMessage) -> dict | None:
     parent_id = reply_parent_id(msg)
     parent_author = parent.from_user if parent else None
 
-    entry = {
+    entry: dict[str, Any] = {
         "platform": msg.platform,
         "msg_id": msg.id,
         "user_id": msg.from_user.id,
@@ -740,216 +628,14 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
     if entry is None:
         return
     chat_key = _get_chat_key(msg.platform, msg.chat.id, coordination_scope, thread_id=msg.chat.thread_id)
-    _get_buffer().append(chat_key, entry, origin=ORIGIN_LIVE)
-    persist_chat_entries(
-        platform=msg.platform,
-        chat_key=chat_key,
-        entries=(entry,),
-        overwrite=True,
-    )
-
-
-def context_mutation_seq(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> int:
-    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    return _get_buffer().mutation_seq(chat_key)
-
-
-def is_chat_history_hydrated(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> bool:
-    return _get_buffer().is_hydrated(
-        _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    )
-
-
-def mark_chat_history_hydrated(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> None:
-    _get_buffer().mark_hydrated(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
-
-
-def is_chat_store_loaded(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> bool:
-    return _get_buffer().is_store_loaded(
-        _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    )
-
-
-def mark_chat_store_loaded(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> None:
-    _get_buffer().mark_store_loaded(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
-
-
-async def restore_chat_history(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-    reference_timestamp: float | None = None,
-) -> int:
-    """Restore persisted SQLite entries into RAM once per cold/evicted chat."""
-    buffer = _get_buffer()
-    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    if buffer.is_store_loaded(chat_key):
-        return 0
-    start_seq = buffer.mutation_seq(chat_key)
-    persisted = await load_persisted_chat_entries(platform, chat_key)
-    buffer.mark_store_loaded(chat_key)
-    retention_seconds = get_settings().runtime.context_retention_seconds
-    if reference_timestamp is not None and reference_timestamp > 0:
-        persisted = [
-            entry
-            for entry in persisted
-            if not _is_expired_relative(_entry_timestamp(entry), reference_timestamp, retention_seconds)
-        ]
-        buffer.prune_older_than(
-            chat_key,
-            reference_timestamp=reference_timestamp,
-            max_age_seconds=retention_seconds,
+    try:
+        _get_store().upsert(chat_key, (entry,), overwrite=True)
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not persist incoming chat context",
+            exc_info=True,
+            extra={"event_name": "context_store.write_failed"},
         )
-    if not persisted:
-        return 0
-    return buffer.merge_history(
-        chat_key,
-        persisted,
-        origin=ORIGIN_PERSISTED,
-        overwrite_persisted=False,
-        min_mutation_seq=start_seq,
-    )
-
-
-def seed_chat_history(
-    platform: str,
-    chat_id: int | str,
-    messages: list[UnifiedMessage],
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-    origin: int = ORIGIN_SYNC,
-    overwrite_persisted: bool = False,
-    min_mutation_seq: int | None = None,
-    reference_timestamp: float | None = None,
-) -> int:
-    """Merge chronological backfilled/synced messages into RAM and persistent store."""
-    retention_seconds = get_settings().runtime.context_retention_seconds
-    entries: list[dict] = []
-    for item in messages:
-        if not _matches_chat_scope(item, platform=platform, chat_id=chat_id, thread_id=thread_id):
-            continue
-        entry = _build_message_entry(item)
-        if entry is None:
-            continue
-        if _is_expired_relative(_entry_timestamp(entry), reference_timestamp, retention_seconds):
-            continue
-        entries.append(entry)
-    if not entries:
-        return 0
-    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    changed, accepted = _get_buffer().merge_history_with_details(
-        chat_key,
-        entries,
-        origin=origin,
-        overwrite_persisted=overwrite_persisted,
-        min_mutation_seq=min_mutation_seq,
-    )
-    if accepted:
-        persist_chat_entries(
-            platform=platform,
-            chat_key=chat_key,
-            entries=accepted,
-            overwrite=overwrite_persisted,
-        )
-    return changed
-
-
-def reconcile_authoritative_history(
-    platform: str,
-    chat_id: int | str,
-    messages: list[UnifiedMessage],
-    *,
-    before_id: int,
-    requested_limit: int,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-    min_mutation_seq: int | None = None,
-    reference_timestamp: float | None = None,
-) -> int:
-    """Replace stale RAM and SQLite entries in Discord's covered range while preserving trigger & live turns."""
-    retention_seconds = get_settings().runtime.context_retention_seconds
-    scoped_before: list[tuple[int, dict]] = []
-    for item in messages:
-        if not _matches_chat_scope(item, platform=platform, chat_id=chat_id, thread_id=thread_id):
-            continue
-        entry = _build_message_entry(item)
-        if entry is None:
-            continue
-        num_id = _numeric_msg_id(entry)
-        if num_id is None or num_id >= before_id:
-            continue
-        scoped_before.append((num_id, entry))
-
-    # Covered range comes from the raw authoritative page before age filtering:
-    # fewer than requested_limit results (including empty) proves no other messages exist < before_id.
-    if len(scoped_before) < requested_limit:
-        min_id: int | None = None
-    else:
-        min_id = min(num_id for num_id, _ in scoped_before)
-
-    fresh_entries = [
-        entry
-        for _, entry in scoped_before
-        if not _is_expired_relative(_entry_timestamp(entry), reference_timestamp, retention_seconds)
-    ]
-
-    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    buffer = _get_buffer()
-    changed, accepted_incoming = buffer.replace_range(
-        chat_key,
-        fresh_entries,
-        before_id=before_id,
-        min_id=min_id,
-        min_mutation_seq=min_mutation_seq,
-        origin=ORIGIN_LIVE,
-    )
-    if reference_timestamp is not None and reference_timestamp > 0:
-        buffer.prune_older_than(
-            chat_key,
-            reference_timestamp=reference_timestamp,
-            max_age_seconds=retention_seconds,
-        )
-    persist_chat_entries(
-        platform=platform,
-        chat_key=chat_key,
-        entries=accepted_incoming,
-        overwrite=True,
-        replace_range=(min_id, before_id),
-    )
-    return changed
 
 
 def add_bot_message_to_context(
@@ -974,7 +660,7 @@ def add_bot_message_to_context(
     if bot_user.username and bot_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{bot_user.username})"
     chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    entry = {
+    entry: dict[str, Any] = {
         "platform": platform,
         "msg_id": msg_id,
         "user_id": bot_user.id,
@@ -986,13 +672,71 @@ def add_bot_message_to_context(
         "reply_to_user_id": reply_to_user_id,
         "timestamp": timestamp or time.time(),
     }
-    _get_buffer().append(chat_key, entry, origin=ORIGIN_LIVE)
-    persist_chat_entries(
-        platform=platform,
-        chat_key=chat_key,
-        entries=(entry,),
-        overwrite=True,
+    try:
+        _get_store().upsert(chat_key, (entry,), overwrite=True)
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not persist outgoing bot context",
+            exc_info=True,
+            extra={"event_name": "context_store.write_failed"},
+        )
+
+
+def seed_chat_history(
+    platform: str,
+    chat_id: int | str,
+    messages: list[UnifiedMessage],
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+    reference_timestamp: float | None = None,
+) -> int:
+    """Insert missing backfilled or synced messages without overwriting live entries."""
+    retention_seconds = get_settings().runtime.context_retention_seconds
+    entries: list[dict[str, Any]] = []
+    for item in messages:
+        if not _matches_chat_scope(item, platform=platform, chat_id=chat_id, thread_id=thread_id):
+            continue
+        entry = _build_message_entry(item)
+        if entry is None:
+            continue
+        if _is_expired_relative(_entry_timestamp(entry), reference_timestamp, retention_seconds):
+            continue
+        entries.append(entry)
+    if not entries:
+        return 0
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    try:
+        return _get_store().upsert(chat_key, entries, overwrite=False)
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not persist seeded chat history",
+            exc_info=True,
+            extra={"event_name": "context_store.write_failed"},
+        )
+        return 0
+
+
+def is_chat_history_hydrated(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> bool:
+    return _get_store().is_hydrated(
+        _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
     )
+
+
+def mark_chat_history_hydrated(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> None:
+    _get_store().mark_hydrated(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
 
 
 def buffered_chat_messages(
@@ -1001,8 +745,9 @@ def buffered_chat_messages(
     *,
     coordination_scope: str | None = None,
     thread_id: int | str | None = None,
-) -> list[dict]:
-    return _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
+) -> list[dict[str, Any]]:
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    return _get_store().load_messages(chat_key)
 
 
 def text_excerpt(text: str, limit: int) -> str:
@@ -1016,7 +761,7 @@ def text_excerpt(text: str, limit: int) -> str:
     return f"{text[:head]}…{text[-tail:]}"
 
 
-def _history_header(message: dict, speaker_names: dict[str, str] | None = None) -> str:
+def _history_header(message: dict[str, Any], speaker_names: dict[str, str] | None = None) -> str:
     try:
         time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
     except (OSError, OverflowError, TypeError, ValueError):
@@ -1057,58 +802,34 @@ def get_recent_context_with_stats(
     max_gap_seconds: float | None = None,
     max_age_seconds: float | None = None,
 ) -> RecentContextStats:
-    """Render chronological history with cache-stable windowing, gap cutoff, and return render stats."""
-    buffer = _get_buffer()
+    """Render chronological history with a flat per-message cap and chunked rollover."""
+    store = _get_store()
+    runtime = get_settings().runtime
     chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    sequenced, anchor = buffer.snapshot_for_render(chat_key)
-    buffered_count = len(sequenced)
+    messages = store.load_messages(chat_key)
+    buffered_count = len(messages)
 
-    effective_max_gap = buffer.ttl_seconds if max_gap_seconds is None else max_gap_seconds
-    effective_max_age = (
-        get_settings().runtime.context_retention_seconds if max_age_seconds is None else max_age_seconds
-    )
+    effective_max_gap = runtime.context_ttl_seconds if max_gap_seconds is None else max_gap_seconds
+    effective_max_age = runtime.context_retention_seconds if max_age_seconds is None else max_age_seconds
 
     effective_ref_ts: float | None = None
     if reference_timestamp is not None and reference_timestamp > 0:
         effective_ref_ts = float(reference_timestamp)
     elif current_msg_id is not None:
         current_id_str = str(current_msg_id)
-        for _, entry in reversed(sequenced):
+        for entry in reversed(messages):
             if str(entry.get("msg_id")) == current_id_str:
                 ts = _entry_timestamp(entry)
                 if ts > 0:
                     effective_ref_ts = ts
                 break
 
-    if max_messages is None and sequenced:
-        oldest_seq = sequenced[0][0]
-        if oldest_seq > anchor:
-            # Advance the rendered window in fixed strides so consecutive turns share
-            # a stable prefix instead of shifting line 1 on every rollover message.
-            stride = max(1, min(16, buffer.messages_per_chat // 3))
-            anchor = ((oldest_seq + stride - 1) // stride) * stride
-            max_anchor = sequenced[-1][0]
-            if anchor > max_anchor:
-                anchor = oldest_seq
-            buffer.set_render_anchor(chat_key, anchor)
-        messages = [entry for seq, entry in sequenced if seq >= anchor]
-    else:
-        messages = [entry for _, entry in sequenced]
-
-    speaker_names = {
-        compact_user_id(entry["user_id"]): (
-            "you" if entry.get("is_bot") else " ".join(entry["user_name"].split())[:80]
-        )
-        for entry in messages
-        if entry.get("user_id") is not None
-    }
-
-    rows = []
+    # Walk backwards from newest to apply trigger exclusion, age limit, and silent-gap cutoff.
+    eligible_reversed: list[dict[str, Any]] = []
     seen = {str(current_msg_id)} if current_msg_id is not None else set()
-    remaining = max_chars
     gap_anchor_ts: float | None = effective_ref_ts
     for message in reversed(messages):
-        if max_messages is not None and len(rows) == max_messages:
+        if max_messages is not None and len(eligible_reversed) >= max_messages:
             break
         message_id = str(message["msg_id"])
         if message_id in seen:
@@ -1120,7 +841,6 @@ def get_recent_context_with_stats(
             break
         if msg_ts > 0 and effective_max_gap > 0:
             if effective_ref_ts is not None and msg_ts > effective_ref_ts:
-                # Message arrived after the trigger (e.g. during retrieval); keep it without advancing anchor.
                 pass
             elif gap_anchor_ts is not None:
                 if (gap_anchor_ts - msg_ts) > effective_max_gap:
@@ -1129,60 +849,83 @@ def get_recent_context_with_stats(
             else:
                 gap_anchor_ts = msg_ts
 
+        eligible_reversed.append(message)
+
+    eligible = list(reversed(eligible_reversed))
+    if not eligible:
+        return RecentContextStats(
+            rendered="",
+            complete_ids=set(),
+            included_messages=0,
+            buffered_messages=buffered_count,
+            excerpted_messages=0,
+            chars=0,
+        )
+
+    speaker_names = {
+        compact_user_id(entry["user_id"]): (
+            "you" if entry.get("is_bot") else " ".join(entry["user_name"].split())[:80]
+        )
+        for entry in messages
+        if entry.get("user_id") is not None
+    }
+
+    # Format every eligible message with one stable cap so lines never mutate as they age.
+    line_budget = (
+        max(1, (max_chars - max_messages) // max(1, max_messages))
+        if max_messages is not None
+        else None
+    )
+    formatted: list[tuple[str, str, bool]] = []
+    for message in eligible:
+        msg_id = str(message["msg_id"])
         header = _history_header(message, speaker_names)
         text = message["text"]
-        base_limit = 120 if len(rows) < _RECENT_EXPAND_COUNT else _OLDER_EXCERPT_CHARS
-        limit = min(len(text), base_limit)
+        limit = _HISTORY_MESSAGE_MAX_CHARS
         line = _history_line(header, text, limit)
-        if len(line) + 1 > remaining:
+        if line_budget is not None and len(line) > line_budget:
+            avail = max(1, line_budget - len(header) - 3)
+            limit = min(len(text), avail)
+            line = _history_line(header, text, limit)
+            while len(line) > line_budget and limit > 1:
+                limit = max(1, limit * avail // max(1, len(line) - len(header) - 3) - 1)
+                line = _history_line(header, text, limit)
+        formatted.append((msg_id, line, len(text) <= limit))
+
+    # Keep the newest suffix that fits within max_chars.
+    chosen_reversed: list[tuple[str, str, bool]] = []
+    remaining = max_chars
+    for item in reversed(formatted):
+        cost = len(item[1]) + (1 if chosen_reversed else 0)
+        if cost > remaining:
             break
-        rows.append((message_id, header, text, limit, line))
-        remaining -= len(line) + 1
+        chosen_reversed.append(item)
+        remaining -= cost
+    chosen = list(reversed(chosen_reversed))
 
-    if sum(len(text) - limit for _, _, text, limit, _ in rows) <= remaining:
-        full_lines = [_history_line(header, text, len(text)) for _, header, text, _, _ in reversed(rows)]
-        full_history = "\n".join(full_lines)
-        if len(full_history) <= max_chars:
-            return RecentContextStats(
-                rendered=full_history,
-                complete_ids={message_id for message_id, *_ in rows},
-                included_messages=len(rows),
-                buffered_messages=buffered_count,
-                excerpted_messages=0,
-                render_anchor=anchor,
-                chars=len(full_history),
-            )
+    # Chunked rollover: keep line 1 byte-identical across turns until it rolls off
+    # the retained window or out of the char budget, then advance once by a stride.
+    if max_messages is None and chosen:
+        start_id = store.get_render_start_id(chat_key)
+        start_idx = next((idx for idx, (mid, _, _) in enumerate(chosen) if mid == start_id), None)
+        if start_idx is not None:
+            chosen = chosen[start_idx:]
+        else:
+            rolled = len(chosen) < len(formatted) or buffered_count >= store.messages_per_chat
+            if rolled and len(chosen) > 1:
+                stride = max(1, min(15, store.messages_per_chat // 3))
+                if start_id is not None and stride < len(chosen):
+                    chosen = chosen[stride:]
+            store.set_render_start_id(chat_key, chosen[0][0])
 
-    lines = []
-    complete_ids = set()
-    recent_count = min(_RECENT_EXPAND_COUNT, len(rows))
-    for index, (message_id, header, text, limit, line) in enumerate(rows):
-        # Keep older turns at a fixed deterministic excerpt so their bytes stay
-        # identical across turns; spend remaining budget on the newest turns only.
-        if index < recent_count:
-            allowance = remaining // max(1, recent_count - index)
-            target = min(len(text), 1_200, limit + allowance)
-            if target > limit:
-                expanded = _history_line(header, text, target)
-                growth = len(expanded) - len(line)
-                if growth > allowance:
-                    target = limit + (target - limit) * allowance // growth
-                    expanded = _history_line(header, text, target)
-                if len(expanded) - len(line) <= allowance:
-                    remaining -= len(expanded) - len(line)
-                    limit, line = target, expanded
-        if limit == len(text):
-            complete_ids.add(message_id)
-        lines.append(line)
-
-    rendered = "\n".join(reversed(lines))
+    rendered = "\n".join(line for _, line, _ in chosen)
+    complete_ids = {mid for mid, _, is_complete in chosen if is_complete}
     return RecentContextStats(
         rendered=rendered,
         complete_ids=complete_ids,
-        included_messages=len(rows),
+        included_messages=len(chosen),
         buffered_messages=buffered_count,
-        excerpted_messages=len(rows) - len(complete_ids),
-        render_anchor=anchor,
+        excerpted_messages=len(chosen) - len(complete_ids),
         chars=len(rendered),
     )
 
@@ -1224,10 +967,10 @@ def _recent_media(
     max_count: int,
     coordination_scope: str | None,
     thread_id: int | str | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     result = []
     for message in reversed(
-        _get_buffer().snapshot(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
+        buffered_chat_messages(platform, chat_id, coordination_scope=coordination_scope, thread_id=thread_id)
     ):
         media_type = next((label for label in message["media_types"] if allowed(label)), None)
         if media_type:
@@ -1251,7 +994,7 @@ def get_recent_media_messages(
     *,
     coordination_scope: str | None = None,
     thread_id: int | str | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     return _recent_media(
         platform,
         chat_id,
@@ -1271,7 +1014,7 @@ def get_recent_audio_messages(
     *,
     coordination_scope: str | None = None,
     thread_id: int | str | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     return _recent_media(
         platform,
         chat_id,
@@ -1282,7 +1025,7 @@ def get_recent_audio_messages(
     )
 
 
-def _history_match(entry: dict, text: str) -> dict:
+def _history_match(entry: dict[str, Any], text: str) -> dict[str, Any]:
     return {
         "message_id": str(entry["msg_id"]),
         "sender": entry["user_name"],
@@ -1300,7 +1043,7 @@ def search_chat_history(
     sender: str | None = None,
     media_type: str | None = None,
     limit: int = 5,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Find recent literal matches within the triggering chat (and topic/thread) context."""
     messages = buffered_chat_messages(
         msg.platform,
@@ -1338,7 +1081,9 @@ def search_chat_history(
     return results
 
 
-def get_chat_history_message(msg: UnifiedMessage, message_id: str, *, coordination_scope: str) -> list[dict]:
+def get_chat_history_message(
+    msg: UnifiedMessage, message_id: str, *, coordination_scope: str
+) -> list[dict[str, Any]]:
     """Return the retained text for one message from this chat (and topic/thread) without a platform fetch."""
     messages = buffered_chat_messages(
         msg.platform,

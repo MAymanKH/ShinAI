@@ -27,8 +27,10 @@ is why the application is built inside `asyncio.run`, not at module scope.
    or rejected the attempt.
 5. The handler filters out trivial messages before downloads, transcription,
    or retrieval. A sticker addressed directly to the bot can reach the model.
-6. The core handler builds the prompt from text, attachment labels, context,
-   memory, style examples, social details, and the reply chain.
+6. The core handler builds the prompt from recent chat history, compact message
+   metadata (including known member preferred names and cached member status),
+   optional reply ancestors, and the triggering message. Long-term memory is
+   queried on demand via `memory_lookup_tool`.
 7. `provider_router` checks the total time budget before retry and fallback attempts.
    Gemini delegates key and model selection to `GeminiScheduler`. Both providers
    use `core/chat_tools.py` to declare and dispatch tools. Only the image and
@@ -58,7 +60,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
-| Short context | `utils/context_manager.py`, `services/context_store.py` | Credential-, chat-, and topic-scoped RAM buffer + SQLite WAL persistence with platform recovery modes and age/gap bounds |
+| Short context | `utils/context_manager.py` | Single credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store with age/gap bounds and chunked prefix-stable rendering |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
@@ -72,34 +74,27 @@ Process-local state includes interaction queues, HTTP clients, platform object
 caches, short chat context, the embedding model, and the optional Whisper child.
 It is deliberately bounded and released during shutdown.
 
-The prompt sends up to 12,000 characters of recent chat activity and includes
-stable speaker and reply IDs. It budgets excerpts for older turns before
-expanding newer ones, refreshes the buffer after parallel retrieval so messages
-arriving during retrieval reach the prompt (while keeping the original trigger
-labeled in `<target_options>` and treating transcripts as untrusted data), and
-saves recent text and metadata (never raw platform
-objects or media bytes) to `runtime.context.database_path` in SQLite WAL mode
-unless disabled with `null`. All ingest, recovery, prompt rendering, reply
-tracking, and `search_chat_history` calls enforce credential, platform,
-canonical chat, and topic/thread isolation (including Telegram forum topics via
-`message_thread_id`).
+The prompt sends up to 12,000 characters of recent chat activity with stable
+speaker and reply IDs, using a flat per-message cap so older lines never mutate
+as they age, and advancing line 1 in chunks on rollover to preserve prompt
+prefix caching. Recent text and metadata (never raw platform objects or media
+bytes) live in a single SQLite WAL store at `runtime.context.database_path`
+(or an in-memory SQLite store when set to `null`). All ingest, backfill, prompt
+rendering, reply tracking, and `search_chat_history` calls enforce credential,
+platform, canonical chat, and topic/thread isolation (including Telegram forum
+topics via `message_thread_id`).
 
-On a cold start, requests for the same chat or topic share a single recovery.
-Backfill is capped at 30 messages or `runtime.context.messages_per_chat`,
-whichever is smaller. Warm chats reuse the in-memory buffer.
-
-- Discord uses live channel history first. A successful page replaces the
-  covered range in RAM and SQLite, including when the page is empty. A failed
-  lookup falls back to SQLite and leaves the chat eligible for a retry.
-- Telegram reads local and live history concurrently and merges messages from
-  the same chat and topic. A message already received live wins over a duplicate.
-- WhatsApp restores saved turns and fills gaps from local history sync.
-  Messages missed while offline can only be recovered if the client syncs them.
+On a cold start, concurrent requests for the same chat or topic share a single
+backfill capped at 30 messages or `runtime.context.messages_per_chat`,
+whichever is smaller. Fetched messages are inserted with `INSERT OR IGNORE` so
+live turns already recorded always win; failed lookups leave the chat eligible
+for retry on the next message. Warm chats skip backfill.
 
 The automatic transcript stops at a silent gap longer than `ttl_seconds`.
 Explicit replies and history searches can still reach earlier retained turns.
-The prompt marks history as untrusted and escapes reserved section tags.
-Unrelated conversations can still overlap in an active group.
+The prompt marks history as untrusted, escapes reserved section tags, and omits
+empty optional blocks (`<chat_history>`, `<reply_chain>`). Unrelated
+conversations can still overlap in an active group.
 
 Speculative preflight uses a shorter transcript and has no tools. The
 `provider.usage` log event records input, cached input, output, and any cached

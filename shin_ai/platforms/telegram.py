@@ -6,7 +6,6 @@ from pyrogram.types import ChatPermissions, Message
 
 from shin_ai.platforms.base import (
     HistoryLookupError,
-    HistoryRecoveryMode,
     PlatformAdapter,
     collect_media_bytes,
 )
@@ -46,10 +45,6 @@ class TelegramPlatform(PlatformAdapter):
         return (
             f"telegram:{self.credential_fingerprint(get_settings().platform.telegram_bot_token or 'default')}"
         )
-
-    @property
-    def history_recovery_mode(self) -> HistoryRecoveryMode:
-        return "merge_live_and_persisted"
 
     async def get_bot_user(self) -> UnifiedUser:
         if self._bot_user:

@@ -48,7 +48,7 @@ def _discord_native_message(
 
 @pytest.mark.asyncio
 async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monkeypatch) -> None:
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
 
     att1 = SimpleNamespace(id=1, content_type="image/jpeg", filename="a.jpg", size=100, url="https://x/1")
     att2 = SimpleNamespace(id=2, content_type=None, filename="b.png", size=120, url="https://x/2")
@@ -127,7 +127,7 @@ async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monke
 
 @pytest.mark.asyncio
 async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_documents(monkeypatch) -> None:
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
 
     platform = WhatsAppPlatform.__new__(WhatsAppPlatform)
     platform._session_name = "test"
@@ -225,7 +225,7 @@ async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_docume
     )
 
     # Even if ContextBuffer is reset, WhatsAppPlatform recovers synced messages & image docs from its cache.
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     trigger = UnifiedMessage(
         platform="whatsapp",
         id="WA-LIVE",

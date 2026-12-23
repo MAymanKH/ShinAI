@@ -9,7 +9,7 @@ from threading import RLock
 from typing import Any
 
 from shin_ai.data.loader import DATA_DIR
-from shin_ai.platforms.base import HistoryRecoveryMode, PlatformAdapter
+from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -270,10 +270,6 @@ class WhatsAppPlatform(PlatformAdapter):
             local = extract_local_user_id(norm)
             return UnifiedUser(id=norm, username=local or None, first_name=local or norm, is_self=True)
         return None
-
-    @property
-    def history_recovery_mode(self) -> HistoryRecoveryMode:
-        return "persisted_with_local_sync"
 
     @property
     def platform_name(self) -> str:

@@ -1,16 +1,9 @@
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterable, Awaitable, Sequence
-from typing import Any, Literal
+from typing import Any
 
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
-
-HistoryRecoveryMode = Literal[
-    "authoritative_live",
-    "merge_live_and_persisted",
-    "persisted_with_local_sync",
-    "persisted_only",
-]
 
 
 class HistoryLookupError(RuntimeError):
@@ -91,11 +84,6 @@ class PlatformAdapter(ABC):
         it just ingested, rather than by looking the id up in a cache.
         """
         return False
-
-    @property
-    def history_recovery_mode(self) -> HistoryRecoveryMode:
-        """How cold-start recovery reconciles live platform history and persisted SQLite context."""
-        return "merge_live_and_persisted"
 
     @property
     def coordination_scope(self) -> str:

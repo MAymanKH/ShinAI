@@ -634,22 +634,6 @@ async def test_failed_background_write_does_not_report_success(monkeypatch, capl
 
 
 @pytest.mark.asyncio
-async def test_unavailable_context_store_retries_after_platform_success(monkeypatch):
-    load = AsyncMock(side_effect=[OSError(), []])
-    monkeypatch.setattr(context_manager, "load_persisted_chat_entries", load)
-    platform = SimpleNamespace(
-        coordination_scope="telegram:retry", get_recent_messages_before=AsyncMock(return_value=[])
-    )
-    msg = UnifiedMessage(
-        "telegram", 12, UnifiedChat(1, "Group", "GROUP"), UnifiedUser(2, None, "Alex", False)
-    )
-    for _ in range(3):
-        await handler._hydrate_cold_context(platform, msg)
-    assert load.await_count == 2
-    assert platform.get_recent_messages_before.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_member_status_cache_avoids_repeat_rpc_and_preserves_identity(monkeypatch):
     monkeypatch.setattr(
         social,

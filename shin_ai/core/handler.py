@@ -48,20 +48,13 @@ from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.context_manager import (
-    ORIGIN_LIVE,
-    ORIGIN_SYNC,
     RecentContextStats,
     buffered_chat_messages,
-    context_mutation_seq,
     get_recent_context_with_stats,
     is_chat_history_hydrated,
-    is_chat_store_loaded,
     mark_chat_history_hydrated,
-    mark_chat_store_loaded,
     mentioned_user_labels,
-    reconcile_authoritative_history,
     reply_parent_id,
-    restore_chat_history,
     seed_chat_history,
 )
 from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
@@ -628,134 +621,40 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
 
 
-async def _restore_persisted_once(
-    platform_name: str,
-    chat_id: int | str,
-    *,
-    scope: str | None,
-    thread_id: int | str | None,
-    timeout_seconds: float,
-    reference_timestamp: float | None,
-) -> None:
-    try:
-        async with asyncio.timeout(timeout_seconds):
-            restored = await restore_chat_history(
-                platform_name,
-                chat_id,
-                coordination_scope=scope,
-                thread_id=thread_id,
-                reference_timestamp=reference_timestamp,
-            )
-        if restored:
-            logger.info(
-                "Persisted context restored — restored=%d",
-                restored,
-                extra={
-                    "event_name": "context.restored",
-                    "event_fields": {"restored": restored},
-                },
-            )
-    except TimeoutError:
-        logger.warning(
-            "Persisted context restore timed out after %.1fs",
-            timeout_seconds,
-            extra={
-                "event_name": "context.restore_timeout",
-                "event_fields": {"timeout_seconds": timeout_seconds},
-            },
-        )
-    except Exception as error:
-        logger.warning("Persisted context restore skipped (%s)", type(error).__name__)
-
-
 async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
-    """Restore persisted context and backfill recent platform messages according to adapter policy."""
+    """Backfill recent platform messages once per cold chat without overwriting live turns."""
     scope = getattr(platform, "coordination_scope", None)
     thread_id = msg.chat.thread_id
+    identity = {"coordination_scope": scope, "thread_id": thread_id}
+    if is_chat_history_hydrated(msg.platform, msg.chat.id, **identity):
+        return
+
     timeout = get_settings().runtime.context_lookup_timeout_seconds
     fetch_limit = _cold_backfill_limit()
     ref_ts = msg.date if msg.date > 0 else None
     lock_key = chat_scope_key(scope or msg.platform, msg.platform, msg.chat.id, thread_id=thread_id)
     fetcher = getattr(platform, "get_recent_messages_before", None)
-    mode = getattr(platform, "history_recovery_mode", None)
-    if mode is None:
-        mode = "merge_live_and_persisted" if callable(fetcher) else "persisted_only"
-
-    authoritative = mode == "authoritative_live"
-    identity = {"coordination_scope": scope, "thread_id": thread_id}
-
-    async def restore() -> None:
-        await _restore_persisted_once(
-            msg.platform,
-            msg.chat.id,
-            scope=scope,
-            thread_id=thread_id,
-            timeout_seconds=timeout,
-            reference_timestamp=ref_ts,
-        )
 
     async with _chat_hydration_lock(lock_key):
-        hydrated = is_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
-        store_loaded = is_chat_store_loaded(msg.platform, msg.chat.id, **identity)
-        if hydrated:
-            if not store_loaded:
-                await restore()
+        if is_chat_history_hydrated(msg.platform, msg.chat.id, **identity):
             return
 
-        # Count live turns before restoring SQLite. A failed lookup must still
-        # be retried even if the fallback later fills the entire buffer.
-        live = buffered_chat_messages(msg.platform, msg.chat.id, **identity)
-        enough_live = (
-            not store_loaded and sum(str(entry.get("msg_id")) != str(msg.id) for entry in live) >= fetch_limit
-        )
-        if enough_live or mode == "persisted_only" or not callable(fetcher):
-            if authoritative and enough_live:
-                mark_chat_store_loaded(msg.platform, msg.chat.id, **identity)
-            elif not store_loaded:
-                await restore()
+        existing = buffered_chat_messages(msg.platform, msg.chat.id, **identity)
+        prior_count = sum(str(entry.get("msg_id")) != str(msg.id) for entry in existing)
+        if prior_count >= fetch_limit or not callable(fetcher):
             mark_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
             return
 
-        async def fetch_page() -> list[UnifiedMessage]:
-            async with asyncio.timeout(timeout):
-                return await fetcher(msg, limit=fetch_limit)
-
         try:
-            fetch_start_seq = context_mutation_seq(msg.platform, msg.chat.id, **identity)
-            if mode == "merge_live_and_persisted" and not store_loaded:
-                # Both reads have independent timeouts. Complete the local restore
-                # even if the platform fails, then apply the live page last.
-                _, fetched = await asyncio.gather(restore(), fetch_page(), return_exceptions=True)
-                if isinstance(fetched, BaseException):
-                    raise fetched
-            else:
-                if not authoritative and not store_loaded:
-                    await restore()
-                fetched = await fetch_page()
-            before_id = int(msg.id) if authoritative and str(msg.id).isdecimal() else None
-            if before_id is not None:
-                seeded = reconcile_authoritative_history(
-                    msg.platform,
-                    msg.chat.id,
-                    fetched,
-                    before_id=before_id,
-                    requested_limit=fetch_limit,
-                    min_mutation_seq=fetch_start_seq,
-                    reference_timestamp=ref_ts,
-                    **identity,
-                )
-            else:
-                is_local_sync = mode == "persisted_with_local_sync"
-                seeded = seed_chat_history(
-                    msg.platform,
-                    msg.chat.id,
-                    [item for item in fetched if str(item.id) != str(msg.id)],
-                    origin=ORIGIN_SYNC if is_local_sync else ORIGIN_LIVE,
-                    overwrite_persisted=not is_local_sync,
-                    min_mutation_seq=fetch_start_seq,
-                    reference_timestamp=ref_ts,
-                    **identity,
-                )
+            async with asyncio.timeout(timeout):
+                fetched = await fetcher(msg, limit=fetch_limit)
+            seeded = seed_chat_history(
+                msg.platform,
+                msg.chat.id,
+                [item for item in fetched if str(item.id) != str(msg.id)],
+                reference_timestamp=ref_ts,
+                **identity,
+            )
         except TimeoutError:
             logger.warning(
                 "Cold context hydration timed out after %.1fs; will retry",
@@ -765,6 +664,7 @@ async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) 
                     "event_fields": {"timeout_seconds": timeout},
                 },
             )
+            return
         except Exception as error:
             logger.warning(
                 "Cold context hydration skipped (%s); will retry",
@@ -774,20 +674,15 @@ async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) 
                     "event_fields": {"error_type": type(error).__name__},
                 },
             )
-        else:
-            if authoritative:
-                mark_chat_store_loaded(msg.platform, msg.chat.id, **identity)
-            mark_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
-            if seeded:
-                logger.info(
-                    "Cold context hydrated — seeded=%d",
-                    seeded,
-                    extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
-                )
             return
 
-        if authoritative and not store_loaded:
-            await restore()
+        mark_chat_history_hydrated(msg.platform, msg.chat.id, **identity)
+        if seeded:
+            logger.info(
+                "Cold context hydrated — seeded=%d",
+                seeded,
+                extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
+            )
 
 
 def _safe_recent_context(
@@ -818,7 +713,6 @@ def _safe_recent_context(
             included_messages=0,
             buffered_messages=0,
             excerpted_messages=0,
-            render_anchor=0,
             chars=0,
         )
 
@@ -1077,14 +971,12 @@ async def _execute_frozen_message(
     )
     history_buffered = context_stats.buffered_messages if context_stats is not None else history_messages
     history_excerpted = context_stats.excerpted_messages if context_stats is not None else 0
-    history_anchor = context_stats.render_anchor if context_stats is not None else 0
     logger.info(
-        "Context built — history_msgs=%d/%d excerpted=%d anchor=%d history_chars=%d reply_chars=%d "
+        "Context built — history_msgs=%d/%d excerpted=%d history_chars=%d reply_chars=%d "
         "user_prompt_chars=%d system_prompt_chars=%d",
         history_messages,
         history_buffered,
         history_excerpted,
-        history_anchor,
         len(recent_context_section),
         len(reply_text),
         len(enriched_prompt),
@@ -1096,7 +988,6 @@ async def _execute_frozen_message(
                 "history_buffered": history_buffered,
                 "history_complete": max(0, history_messages - history_excerpted),
                 "history_excerpted": history_excerpted,
-                "history_anchor": history_anchor,
                 "history_chars": len(recent_context_section),
                 "reply_chain_chars": len(reply_text),
                 "user_prompt_chars": len(enriched_prompt),

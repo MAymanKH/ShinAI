@@ -42,7 +42,7 @@ def test_shutdown_flushes_and_releases_process_caches(monkeypatch) -> None:
 
 
 def test_reply_chain_follows_ten_buffered_links_with_no_platform_fetch(monkeypatch):
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     chat = UnifiedChat(20, "Test", "GROUP")
     sender = UnifiedUser(2, "alex", "Alex", False)
     platform = SimpleNamespace(coordination_scope="test", get_message=AsyncMock(return_value=None))
@@ -79,7 +79,7 @@ def test_reply_chain_follows_ten_buffered_links_with_no_platform_fetch(monkeypat
 
 
 def test_reply_chain_caps_uncached_fetches(monkeypatch):
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     chat = UnifiedChat(20, "Test", "GROUP")
     sender = UnifiedUser(2, "alex", "Alex", False)
 

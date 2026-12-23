@@ -238,7 +238,6 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
         included_messages=1,
         buffered_messages=12,
         excerpted_messages=0,
-        render_anchor=0,
         chars=48,
     )
 
@@ -271,7 +270,7 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
 
 @pytest.mark.asyncio
 async def test_tool_dispatch_logs_completion_history_search_and_failures(monkeypatch, caplog) -> None:
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     platform = SimpleNamespace(coordination_scope="tg:1")
     chat = UnifiedChat(1, "Group", "GROUP")
     user = UnifiedUser(2, "nora", "Nora", False)
@@ -326,7 +325,7 @@ async def test_tool_dispatch_logs_completion_history_search_and_failures(monkeyp
 
 
 def test_reply_chain_handles_cycles_cross_chat_spoofs_and_logs_metrics(monkeypatch, caplog) -> None:
-    monkeypatch.setattr(context_manager, "_context_buffer", None)
+    context_manager.reset_context_buffer()
     chat = UnifiedChat(20, "Group", "GROUP")
     other_chat = UnifiedChat(99, "Other", "GROUP")
     user = UnifiedUser(5, "omar", "Omar", False)
