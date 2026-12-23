@@ -238,7 +238,7 @@ def test_whatsapp_headers_compact_jids_and_keep_phone_searchable(monkeypatch):
     rendered, _ = context_manager.get_recent_context("whatsapp", chat.id, "WA4", coordination_scope="wa")
     assert "@s.whatsapp.net" not in rendered
     assert "(@12025550111)" not in rendered
-    assert "(id:WA2) Omar [u:12025550122] reply:WA1 to:u:12025550111 mentions:12025550111" in rendered
+    assert "(id:WA2) Omar [u:12025550122] reply:WA1 to Nora [u:12025550111] mentions:12025550111" in rendered
     assert "Sam [u:999888@lid]" in rendered
 
     trigger = UnifiedMessage("whatsapp", "WA4", chat, nora, text="check")

@@ -310,7 +310,12 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     ask_msg = await platform.ingest_event_message(ask_event)
     assert ask_msg.text == "@201000000000 who is @201234567890?"
 
-    recalled = await handler._get_memory_section(ask_msg.text or "", ask_msg)
+    from shin_ai.utils.memory_lookup import memory_lookup_tool
+
+    recalled = await memory_lookup_tool(
+        usernames=["201234567890"],
+        chat_scope=("whatsapp", chat.id),
+    )
     assert "photography club" in recalled
 
     # Member identity lookup also resolves a WhatsApp-mentioned member without ChromaDB.

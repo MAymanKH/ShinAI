@@ -136,7 +136,6 @@ web_search:
 # roughly 70% of genuine matches while rejecting ~93% of unrelated ones.
 # Raise these to recall more (and admit more noise); lower them to be stricter.
 retrieval:
-  memory_max_distance: 0.16
   # Gate for the explicit memory_lookup_tool.
   lookup_max_distance: 0.16
 

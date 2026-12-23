@@ -22,7 +22,7 @@ from shin_ai.platforms.whatsapp import WhatsAppPlatform
 from shin_ai.platforms.whatsapp_mentions import WhatsAppParticipantDirectory
 from shin_ai.services import embeddings, replies, social
 from shin_ai.services.embeddings import EmbeddingService
-from shin_ai.utils import context_manager, memory
+from shin_ai.utils import context_manager, memory, memory_lookup
 
 
 def _tg_native(msg_id: int, text: str, chat_id: int = -1001, user_id: int = 10, name: str = "Alex"):
@@ -202,24 +202,23 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
     context_manager.add_message_to_context(trigger, coordination_scope=scope)
     context_manager.mark_chat_history_hydrated("telegram", chat.id, coordination_scope=scope)
 
-    async def slow_memory(_prompt: str, _msg) -> str:
-        # Simulate another chat message arriving while retrieval is in flight.
+    async def slow_member_statuses(_chat_id, _ids):
+        # Simulate another chat message arriving while async lookups are in flight.
         mid_flight = UnifiedMessage(
             "telegram", 3, chat, nora, text="Actually wait, check this too!", date=1_700_000_003.0
         )
         context_manager.add_message_to_context(mid_flight, coordination_scope=scope)
         await asyncio.sleep(0)
-        return ""
+        return {"10": "MEMBER", "11": "MEMBER"}
 
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope=scope,
-        get_chat_member_statuses=AsyncMock(return_value={"10": "MEMBER", "11": "MEMBER"}),
+        get_chat_member_statuses=AsyncMock(side_effect=slow_member_statuses),
     )
     provider = AsyncMock(return_value=("[SKIP]", []))
     for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
         monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
-    monkeypatch.setattr(handler, "_get_memory_section", slow_memory)
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
     monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
@@ -238,7 +237,6 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
 
     retrieved = [r for r in caplog.records if getattr(r, "event_name", None) == "context.retrieved"]
     assert len(retrieved) == 1
-    assert retrieved[0].event_fields["refreshed"] is True
     assert "secret-trigger-body" not in retrieved[0].getMessage()
 
 
@@ -264,7 +262,7 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
         model_factory=lambda _name: model,
         configure_threads=lambda _n: None,
     )
-    monkeypatch.setattr(memory, "get_embedding_service", lambda: embed_service)
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed_service)
 
     class EmptyCollection:
         def count(self) -> int:
@@ -273,15 +271,11 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
         def query(self, **_kwargs):
             raise AssertionError("Empty collection must not be queried")
 
-    monkeypatch.setattr(memory, "_get_memory_collection", lambda: EmptyCollection())
-
-    chat = UnifiedChat(1, "Group", "GROUP")
-    user = UnifiedUser(10, "alex", "Alex", False)
-    msg = UnifiedMessage("telegram", 1, chat, user, text="remember who built this bot")
+    monkeypatch.setattr(memory_lookup, "_get_memory_collection", lambda: EmptyCollection())
 
     with embeddings.interaction_embedding_scope():
-        mem_res = await memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1)
-    assert mem_res == []
+        empty_res = await memory_lookup._lookup_with_keywords("remember who built this bot", None, 4)
+    assert empty_res == []
     assert model.calls == []
 
     # Now make the collection non-empty: concurrent queries in one scope encode ONLY ONCE.
@@ -294,18 +288,19 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
                 "documents": [["past memory"]],
                 "distances": [[0.05]],
                 "embeddings": [[[1.0, 0.0]]],
+                "metadatas": [[{"timestamp": 100}]],
             }
 
-    monkeypatch.setattr(memory, "_get_memory_collection", lambda: PopulatedCollection())
+    monkeypatch.setattr(memory_lookup, "_get_memory_collection", lambda: PopulatedCollection())
 
     with embeddings.interaction_embedding_scope():
         first, second = await asyncio.gather(
-            memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1),
-            memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1),
+            memory_lookup._lookup_with_keywords("remember who built this bot", None, 4),
+            memory_lookup._lookup_with_keywords("remember who built this bot", None, 4),
         )
 
-    assert first == ["past memory"]
-    assert second == ["past memory"]
+    assert first[0]["text"] == "past memory"
+    assert second[0]["text"] == "past memory"
     assert model.calls == ["query: remember who built this bot"]
     await embed_service.close()
 
@@ -470,9 +465,7 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
                 prompt=msg1.text or "",
                 reply_text="",
                 recent_context_section="",
-                memory_section="",
-                runtime_context="",
-                target_instructions="",
+                message_meta="",
             ),
             timeout=0.5,
         )
@@ -487,9 +480,7 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
             prompt=msg2.text or "",
             reply_text="",
             recent_context_section="",
-            memory_section="",
-            runtime_context="",
-            target_instructions="",
+            message_meta="",
         )
         await handler._execute_frozen_message(
             platform=platform,
@@ -497,9 +488,7 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
             prompt=msg3.text or "",
             reply_text="",
             recent_context_section="",
-            memory_section="",
-            runtime_context="",
-            target_instructions="",
+            message_meta="",
         )
 
         # Graceful drain waits for in-flight + queued saves to finish.
@@ -661,12 +650,7 @@ async def test_unavailable_context_store_retries_after_platform_success(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_slow_vector_search_preserves_transcript_and_exact_identity(monkeypatch, override_settings):
-    override_settings(handler, "runtime", context_lookup_timeout_seconds=0.05)
-
-    async def stalled(*args, **kwargs):
-        await asyncio.Event().wait()
-
+async def test_member_status_cache_avoids_repeat_rpc_and_preserves_identity(monkeypatch):
     monkeypatch.setattr(
         social,
         "MEMBERS",
@@ -674,22 +658,31 @@ async def test_slow_vector_search_preserves_transcript_and_exact_identity(monkey
             "ada": {"names": ["Ada"], "preferred_name": "Ada Preferred", "role": "Designer"},
         },
     )
-    monkeypatch.setattr(handler, "_get_memory_section", stalled)
     monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "check_group_rate_limit_shared", AsyncMock(return_value=True))
     for name in ("start_typing", "stop_typing"):
         monkeypatch.setattr(handler, name, AsyncMock(return_value=None))
     provider = AsyncMock(return_value=("[SKIP]", []))
     monkeypatch.setattr(handler, "call_ai_provider", provider)
-    platform = SimpleNamespace(platform_name="telegram", coordination_scope="telegram:slow")
-    chat = UnifiedChat(1, "Private", "PRIVATE")
+    status_lookup = AsyncMock(return_value="ADMINISTRATOR")
+    platform = SimpleNamespace(
+        platform_name="telegram",
+        coordination_scope="telegram:cached",
+        get_chat_member_status=status_lookup,
+    )
+    chat = UnifiedChat(1, "Design Group", "GROUP")
     user = UnifiedUser(2, "ada", "Ada", False)
     context_manager.add_message_to_context(
         UnifiedMessage("telegram", 1, chat, user, text="the previous turn"),
         coordination_scope=platform.coordination_scope,
     )
-    trigger = UnifiedMessage("telegram", 2, chat, user, text="do you remember where we stopped?")
-    async with asyncio.timeout(1):
-        await handler._run_interaction(platform, trigger)
+    trigger1 = UnifiedMessage("telegram", 2, chat, user, text="first question", mentioned=True)
+    trigger2 = UnifiedMessage("telegram", 3, chat, user, text="second question", mentioned=True)
+    await handler._run_interaction(platform, trigger1)
+    await handler._run_interaction(platform, trigger2)
+
+    assert status_lookup.await_count == 1
     prompt = provider.await_args.kwargs["prompt"]
     assert "the previous turn" in prompt
     assert "Ada Preferred" in prompt
+    assert "[status:ADMINISTRATOR]" in prompt

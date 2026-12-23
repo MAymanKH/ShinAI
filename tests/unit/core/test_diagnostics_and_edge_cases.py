@@ -253,9 +253,7 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
             prompt="@shin hi",
             reply_text="",
             recent_context_section=stats.rendered,
-            memory_section="- prior",
-            runtime_context="PLATFORM: TELEGRAM",
-            target_instructions="Trigger (id:10)",
+            message_meta="Platform: TELEGRAM\nTrigger (id:10)",
             context_stats=stats,
         )
 
@@ -267,7 +265,6 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
     assert fields["history_buffered"] == 12
     assert fields["history_complete"] == 1
     assert fields["history_excerpted"] == 0
-    assert fields["memory_chars"] == len("- prior")
     assert fields["user_prompt_chars"] > fields["history_chars"]
     assert fields["system_prompt_chars"] > 0
 

@@ -309,13 +309,13 @@ async def check_reply_chain(
     return False
 
 
-async def get_reply_chain(
-    msg: UnifiedMessage, platform: PlatformAdapter | None = None, *, included_ids: set[str]
-) -> list[str]:
+async def fetch_reply_chain(
+    msg: UnifiedMessage, platform: PlatformAdapter | None = None
+) -> tuple[list[tuple[str, str, str]], int]:
     """Resolve up to ten ancestors, with at most four lookups outside the local buffer."""
     parent_id = reply_parent_id(msg)
     if parent_id is None:
-        return []
+        return [], 0
 
     buffered = {
         str(entry["msg_id"]): entry
@@ -331,9 +331,9 @@ async def get_reply_chain(
     thread_id = normalize_thread_id(msg.chat.thread_id)
     parent = msg.reply_to_message
     remote_lookups = 0
-    chain = []
+    resolved: list[tuple[str, str, str]] = []
 
-    for depth in range(10):
+    for _depth in range(10):
         if parent_id is None or str(parent_id) in visited:
             break
         parent_key = str(parent_id)
@@ -387,11 +387,22 @@ async def get_reply_chain(
             parent_id = reply_parent_id(parent)
             parent = parent.reply_to_message
 
-        if depth == 0 or parent_key not in included_ids:
-            name = " ".join(name.split())[:80]
-            header = f"(id:{parent_key}) {name}{speaker_id}: "
-            chain.append((header, content or "[Media]"))
+        name = " ".join(name.split())[:80]
+        header = f"(id:{parent_key}) {name}{speaker_id}: "
+        resolved.append((parent_key, header, content or "[Media]"))
 
+    return resolved, remote_lookups
+
+
+def format_reply_chain(
+    resolved: list[tuple[str, str, str]], *, included_ids: set[str], remote_lookups: int = 0
+) -> list[str]:
+    """Format the direct parent quote plus any older ancestors absent from <chat_history>."""
+    chain = [
+        (header, content)
+        for depth, (parent_key, header, content) in enumerate(resolved)
+        if depth == 0 or parent_key not in included_ids
+    ]
     if not chain:
         return []
 
@@ -423,3 +434,11 @@ async def get_reply_chain(
         },
     )
     return rendered
+
+
+async def get_reply_chain(
+    msg: UnifiedMessage, platform: PlatformAdapter | None = None, *, included_ids: set[str]
+) -> list[str]:
+    """Resolve and format up to ten ancestors, skipping older ones already in <chat_history>."""
+    resolved, remote_lookups = await fetch_reply_chain(msg, platform)
+    return format_reply_chain(resolved, included_ids=included_ids, remote_lookups=remote_lookups)

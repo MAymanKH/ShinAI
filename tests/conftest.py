@@ -76,6 +76,7 @@ def request_tracker_database(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def context_store_database(monkeypatch, tmp_path):
+    from shin_ai.core import handler
     from shin_ai.services import context_store
     from shin_ai.utils import context_manager
 
@@ -88,6 +89,8 @@ def context_store_database(monkeypatch, tmp_path):
     monkeypatch.setattr(context_store, "get_settings", lambda: isolated)
     context_store.close_chat_context_store_sync()
     context_manager.reset_context_buffer()
+    handler.clear_member_status_cache()
     yield path
     context_store.close_chat_context_store_sync()
     context_manager.reset_context_buffer()
+    handler.clear_member_status_cache()

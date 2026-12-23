@@ -1016,7 +1016,7 @@ def text_excerpt(text: str, limit: int) -> str:
     return f"{text[:head]}…{text[-tail:]}"
 
 
-def _history_header(message: dict) -> str:
+def _history_header(message: dict, speaker_names: dict[str, str] | None = None) -> str:
     try:
         time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
     except (OSError, OverflowError, TypeError, ValueError):
@@ -1027,7 +1027,12 @@ def _history_header(message: dict) -> str:
     if message["reply_to_id"] is not None:
         fields.append(f"reply:{message['reply_to_id']}")
     if message.get("reply_to_user_id") is not None:
-        fields.append(f"to:u:{compact_user_id(message['reply_to_user_id'])}")
+        reply_uid = compact_user_id(message["reply_to_user_id"])
+        reply_name = speaker_names.get(reply_uid) if speaker_names else None
+        if reply_name:
+            fields.append(f"to {reply_name} [u:{reply_uid}]")
+        else:
+            fields.append(f"to:u:{reply_uid}")
     if mentions := message.get("mentioned_users"):
         fields.append(f"mentions:{','.join(compact_user_id(item) for item in mentions[:8])}")
     if media := message["media_types"]:
@@ -1090,6 +1095,14 @@ def get_recent_context_with_stats(
     else:
         messages = [entry for _, entry in sequenced]
 
+    speaker_names = {
+        compact_user_id(entry["user_id"]): (
+            "you" if entry.get("is_bot") else " ".join(entry["user_name"].split())[:80]
+        )
+        for entry in messages
+        if entry.get("user_id") is not None
+    }
+
     rows = []
     seen = {str(current_msg_id)} if current_msg_id is not None else set()
     remaining = max_chars
@@ -1116,7 +1129,7 @@ def get_recent_context_with_stats(
             else:
                 gap_anchor_ts = msg_ts
 
-        header = _history_header(message)
+        header = _history_header(message, speaker_names)
         text = message["text"]
         base_limit = 120 if len(rows) < _RECENT_EXPAND_COUNT else _OLDER_EXCERPT_CHARS
         limit = min(len(text), base_limit)

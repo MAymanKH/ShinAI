@@ -146,7 +146,6 @@ class RetrievalSettings:
     by re-indexing the collections into cosine space.
     """
 
-    memory_max_distance: float
     lookup_max_distance: float
 
 
@@ -859,11 +858,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
 
     retrieval_raw = raw.get("retrieval") or {}
     retrieval = RetrievalSettings(
-        memory_max_distance=_cosine_distance(
-            retrieval_raw.get("memory_max_distance"),
-            name="retrieval.memory_max_distance",
-            default=0.16,
-        ),
         lookup_max_distance=_cosine_distance(
             retrieval_raw.get("lookup_max_distance"),
             name="retrieval.lookup_max_distance",

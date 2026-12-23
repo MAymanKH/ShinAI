@@ -8,9 +8,8 @@ import asyncio
 import hashlib
 import os
 import random
-import re as _re
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from contextvars import Context
@@ -25,7 +24,7 @@ from shin_ai.core.action_executor import (
 )
 from shin_ai.core.interaction_scheduler import InteractionScheduler, SubmissionResult
 from shin_ai.core.prompt_builder import (
-    build_runtime_context,
+    build_message_meta,
     build_target_instructions,
     build_user_prompt,
     escape_prompt_tags,
@@ -42,7 +41,7 @@ from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.usage import capture_provider_execution
 from shin_ai.services.embeddings import interaction_embedding_scope
 from shin_ai.services.media import extract_prompt
-from shin_ai.services.replies import get_reply_chain
+from shin_ai.services.replies import fetch_reply_chain, format_reply_chain
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
 from shin_ai.services.social import resolve_member_preferred_name
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
@@ -53,7 +52,6 @@ from shin_ai.utils.context_manager import (
     ORIGIN_SYNC,
     RecentContextStats,
     buffered_chat_messages,
-    compact_user_id,
     context_mutation_seq,
     get_recent_context_with_stats,
     is_chat_history_hydrated,
@@ -61,15 +59,12 @@ from shin_ai.utils.context_manager import (
     mark_chat_history_hydrated,
     mark_chat_store_loaded,
     mentioned_user_labels,
-    mentioned_users,
     reconcile_authoritative_history,
     reply_parent_id,
     restore_chat_history,
     seed_chat_history,
 )
 from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
-from shin_ai.utils.memory import retrieve_familiarity, retrieve_memories, retrieve_named_group_familiarity
-from shin_ai.utils.memory_lookup_filters import normalize_memory_name
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
 
@@ -545,25 +540,6 @@ async def _timed(awaitable: Awaitable[Any]) -> tuple[Any, int]:
     return result, max(0, round((time.monotonic() - started) * 1_000))
 
 
-async def _optional_retrieval(stage: str, lookup: Awaitable[str]) -> tuple[str, int]:
-    timeout = get_settings().runtime.context_lookup_timeout_seconds
-    started = time.monotonic()
-    try:
-        async with asyncio.timeout(timeout):
-            return await _timed(lookup)
-    except TimeoutError:
-        logger.warning(
-            "Skipping slow %s retrieval after %.1fs",
-            stage,
-            timeout,
-            extra={
-                "event_name": "context.lookup_timeout",
-                "event_fields": {"stage": stage, "timeout_seconds": timeout},
-            },
-        )
-        return "", round((time.monotonic() - started) * 1000)
-
-
 async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> RequestOutcome:
     if msg.from_user and not await check_rate_limit_shared(
         platform.platform_name,
@@ -604,47 +580,40 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
                 return "skipped", "speculative_preflight"
 
         retrieval_started = time.monotonic()
-        initial_context_stats = _safe_recent_context(platform, msg)
         (
-            (reply_text, reply_chain_ms),
-            (memory, memory_ms),
-            (runtime_context, runtime_ms),
+            ((resolved_reply_chain, reply_remote_lookups), reply_chain_ms),
+            ((user_status, reply_target_status), member_status_ms),
         ) = await asyncio.gather(
-            _timed(_get_reply_chain_text(platform, msg, initial_context_stats.complete_ids)),
-            _optional_retrieval("memory", _get_memory_section(prompt, msg)),
-            _timed(_build_runtime_context(platform, msg)),
+            _timed(_fetch_reply_chain_safe(platform, msg)),
+            _timed(_get_member_statuses(platform, msg)),
         )
-        context_stats = _safe_recent_context(platform, msg, fallback=initial_context_stats)
-        context_refreshed = context_stats.rendered != initial_context_stats.rendered
-        if (
-            context_refreshed
-            and reply_parent_id(msg) is not None
-            and not (initial_context_stats.complete_ids <= context_stats.complete_ids)
-        ):
-            reply_text, extra_reply_ms = await _timed(
-                _get_reply_chain_text(platform, msg, context_stats.complete_ids)
-            )
-            reply_chain_ms += extra_reply_ms
+        # Snapshot recent history once after async lookups so any messages
+        # arriving in flight are included without rendering twice.
+        context_stats = _safe_recent_context(platform, msg)
+        reply_text = _format_reply_chain_text(
+            resolved_reply_chain, context_stats.complete_ids, remote_lookups=reply_remote_lookups
+        )
+        message_meta = _build_message_meta(
+            platform,
+            msg,
+            user_status=user_status,
+            reply_target_status=reply_target_status,
+        )
 
         total_retrieval_ms = max(0, round((time.monotonic() - retrieval_started) * 1_000))
         logger.info(
-            "Context retrieved — total_ms=%d hydrate_ms=%d reply_chain_ms=%d "
-            "memory_ms=%d runtime_ms=%d refreshed=%s",
+            "Context retrieved — total_ms=%d hydrate_ms=%d reply_chain_ms=%d member_status_ms=%d",
             total_retrieval_ms,
             hydrate_ms,
             reply_chain_ms,
-            memory_ms,
-            runtime_ms,
-            context_refreshed,
+            member_status_ms,
             extra={
                 "event_name": "context.retrieved",
                 "event_fields": {
                     "total_ms": total_retrieval_ms,
                     "hydrate_ms": hydrate_ms,
                     "reply_chain_ms": reply_chain_ms,
-                    "memory_ms": memory_ms,
-                    "runtime_ms": runtime_ms,
-                    "refreshed": context_refreshed,
+                    "member_status_ms": member_status_ms,
                 },
             },
         )
@@ -654,9 +623,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             prompt=prompt,
             reply_text=reply_text,
             recent_context_section=context_stats.rendered,
-            memory_section=memory,
-            runtime_context=runtime_context,
-            target_instructions=_build_target_instructions(msg),
+            message_meta=message_meta,
             context_stats=context_stats,
         )
 
@@ -1020,30 +987,41 @@ async def _passes_speculative_preflight(
         return False
 
 
-async def _build_runtime_context(platform: PlatformAdapter, msg: UnifiedMessage) -> str:
-    user_status, reply_target_status = await _get_member_statuses(platform, msg)
-    runtime_context = build_runtime_context(
-        username=msg.from_user.username if msg.from_user else None,
-        full_name=msg.from_user.full_name if msg.from_user else "Unknown",
-        user_id=msg.from_user.id if msg.from_user else 0,
-        user_status=user_status,
-        reply_target_status=reply_target_status,
+def _build_message_meta(
+    platform: PlatformAdapter,
+    msg: UnifiedMessage,
+    *,
+    user_status: str = "Unknown",
+    reply_target_status: str = "N/A",
+) -> str:
+    sender_name = (msg.from_user.full_name or msg.from_user.first_name) if msg.from_user else "User"
+    reply_author = msg.reply_to_message.from_user if msg.reply_to_message else None
+    meta = build_message_meta(
+        platform_name=platform.platform_name,
         chat_type=msg.chat.type,
         chat_title=msg.chat.title,
         chat_id=msg.chat.id,
+        msg_id=msg.id,
+        sender_name=sender_name,
+        sender_username=msg.from_user.username if msg.from_user else None,
+        sender_id=msg.from_user.id if msg.from_user else None,
+        user_status=user_status,
+        reply_target_status=reply_target_status,
         interaction_type=_get_interaction_type(msg),
+        reply_msg=msg.reply_to_message,
+        reply_id=reply_parent_id(msg),
+        mentions=mentioned_user_labels(msg),
+        sender_preferred_name=resolve_member_preferred_name(msg.from_user, msg.platform),
+        reply_target_preferred_name=resolve_member_preferred_name(reply_author, msg.platform),
     )
-
-    runtime_context += f"\nPLATFORM: You are currently operating on {platform.platform_name.upper()}."
-
     logger.debug(
-        "[%s] Runtime context built — chat=%s user=%s type=%s",
+        "[%s] Message metadata built — chat=%s user=%s type=%s",
         platform.platform_name,
         msg.chat.id,
         msg.from_user.id if msg.from_user else "?",
         msg.chat.type,
     )
-    return runtime_context
+    return meta
 
 
 def _get_interaction_type(msg: UnifiedMessage) -> str:
@@ -1077,9 +1055,7 @@ async def _execute_frozen_message(
     prompt: str,
     reply_text: str,
     recent_context_section: str,
-    memory_section: str,
-    runtime_context: str,
-    target_instructions: str,
+    message_meta: str,
     *,
     context_stats: RecentContextStats | None = None,
 ) -> RequestOutcome:
@@ -1087,14 +1063,11 @@ async def _execute_frozen_message(
 
     system_prompt = get_static_system_prompt()
 
-    # Dynamic context packed into user message
     enriched_prompt = build_user_prompt(
         user_message=prompt,
-        memory_section=memory_section,
         recent_context_section=recent_context_section,
-        runtime_context=runtime_context,
+        message_meta=message_meta,
         reply_text=reply_text,
-        target_instructions=target_instructions,
     )
 
     history_messages = (
@@ -1107,14 +1080,13 @@ async def _execute_frozen_message(
     history_anchor = context_stats.render_anchor if context_stats is not None else 0
     logger.info(
         "Context built — history_msgs=%d/%d excerpted=%d anchor=%d history_chars=%d reply_chars=%d "
-        "memory_chars=%d user_prompt_chars=%d system_prompt_chars=%d",
+        "user_prompt_chars=%d system_prompt_chars=%d",
         history_messages,
         history_buffered,
         history_excerpted,
         history_anchor,
         len(recent_context_section),
         len(reply_text),
-        len(memory_section),
         len(enriched_prompt),
         len(system_prompt),
         extra={
@@ -1127,7 +1099,6 @@ async def _execute_frozen_message(
                 "history_anchor": history_anchor,
                 "history_chars": len(recent_context_section),
                 "reply_chain_chars": len(reply_text),
-                "memory_chars": len(memory_section),
                 "user_prompt_chars": len(enriched_prompt),
                 "system_prompt_chars": len(system_prompt),
                 "interaction_type": _get_interaction_type(msg).split("(")[0].strip(),
@@ -1266,19 +1237,37 @@ async def _execute_frozen_message(
 # Helper Functions
 # ===========================================
 
+_MEMBER_STATUS_CACHE_TTL_SECONDS = 300.0
+_MEMBER_STATUS_CACHE_MAX_ENTRIES = 2_048
+_member_status_cache: OrderedDict[tuple[str, str, str], tuple[str, float]] = OrderedDict()
 
-async def _get_reply_chain_text(
-    platform: PlatformAdapter, msg: UnifiedMessage, included_ids: set[str]
-) -> str:
+
+def clear_member_status_cache() -> None:
+    """Drop cached member statuses used for prompt metadata (used by tests)."""
+    _member_status_cache.clear()
+
+
+async def _fetch_reply_chain_safe(
+    platform: PlatformAdapter, msg: UnifiedMessage
+) -> tuple[list[tuple[str, str, str]], int]:
     try:
-        reply_chain = await get_reply_chain(msg, platform, included_ids=included_ids)
-        if reply_chain:
-            return "Earlier reply ancestors (closest first):\n" + "\n".join(
-                f"- {part}" for part in reply_chain
-            )
+        return await fetch_reply_chain(msg, platform)
     except Exception as e:
         logger.error("Error building reply chain: %s", e, exc_info=True)
-    return ""
+        return [], 0
+
+
+def _format_reply_chain_text(
+    resolved: list[tuple[str, str, str]], included_ids: set[str], *, remote_lookups: int = 0
+) -> str:
+    reply_chain = format_reply_chain(
+        resolved, included_ids=included_ids, remote_lookups=remote_lookups
+    )
+    if not reply_chain:
+        return ""
+    return "Earlier reply ancestors (closest first):\n" + "\n".join(
+        f"- {part}" for part in reply_chain
+    )
 
 
 def _is_direct_interaction(msg: UnifiedMessage) -> bool:
@@ -1304,36 +1293,82 @@ def _should_use_speculative_reply(msg: UnifiedMessage) -> bool:
     return bool(getattr(msg, "is_speculative_reply", False) and not _is_direct_interaction(msg))
 
 
+def _cached_member_status(cache_key: tuple[str, str, str], now: float) -> str | None:
+    entry = _member_status_cache.get(cache_key)
+    if entry is None:
+        return None
+    status, expires_at = entry
+    if now >= expires_at:
+        _member_status_cache.pop(cache_key, None)
+        return None
+    _member_status_cache.move_to_end(cache_key)
+    return status
+
+
+def _store_member_status(cache_key: tuple[str, str, str], status: str, now: float) -> None:
+    if not status or status == "Unknown":
+        return
+    _member_status_cache[cache_key] = (status, now + _MEMBER_STATUS_CACHE_TTL_SECONDS)
+    _member_status_cache.move_to_end(cache_key)
+    while len(_member_status_cache) > _MEMBER_STATUS_CACHE_MAX_ENTRIES:
+        _member_status_cache.popitem(last=False)
+
+
 async def _get_member_statuses(platform: PlatformAdapter, msg: UnifiedMessage) -> tuple[str, str]:
     user_status = "Unknown"
     reply_target_user = msg.reply_to_message.from_user if msg.reply_to_message else None
     reply_target_status = "N/A"
 
     if msg.chat.type in ["GROUP", "SUPERGROUP"] and msg.from_user:
-        target_ids: list[int | str] = [msg.from_user.id]
+        scope = getattr(platform, "coordination_scope", platform.platform_name)
+        chat_key = str(msg.chat.id)
+        now = time.monotonic()
+
+        sender_key = (scope, chat_key, str(msg.from_user.id))
+        cached_sender = _cached_member_status(sender_key, now)
+        if cached_sender is not None:
+            user_status = cached_sender
+
+        missing_ids: list[int | str] = []
+        if cached_sender is None:
+            missing_ids.append(msg.from_user.id)
+
+        target_key: tuple[str, str, str] | None = None
         if reply_target_user is not None:
             reply_target_status = "Unknown"
-            if str(reply_target_user.id) != str(msg.from_user.id):
-                target_ids.append(reply_target_user.id)
+            if str(reply_target_user.id) == str(msg.from_user.id):
+                reply_target_status = user_status
+            else:
+                target_key = (scope, chat_key, str(reply_target_user.id))
+                cached_target = _cached_member_status(target_key, now)
+                if cached_target is not None:
+                    reply_target_status = cached_target
+                else:
+                    missing_ids.append(reply_target_user.id)
+
+        if not missing_ids:
+            return user_status, reply_target_status
 
         timeout = get_settings().runtime.context_lookup_timeout_seconds
         try:
             batch_getter = getattr(platform, "get_chat_member_statuses", None)
             async with asyncio.timeout(timeout):
                 if callable(batch_getter):
-                    statuses = await batch_getter(msg.chat.id, target_ids)
-                    user_status = statuses.get(str(msg.from_user.id), "Unknown")
-                    if reply_target_user is not None:
-                        reply_target_status = statuses.get(str(reply_target_user.id), "Unknown")
+                    statuses = await batch_getter(msg.chat.id, missing_ids)
                 else:
-                    user_status = await platform.get_chat_member_status(msg.chat.id, msg.from_user.id)
-                    if reply_target_user is not None:
-                        if str(reply_target_user.id) == str(msg.from_user.id):
-                            reply_target_status = user_status
-                        else:
-                            reply_target_status = await platform.get_chat_member_status(
-                                msg.chat.id, reply_target_user.id
-                            )
+                    statuses = {}
+                    for uid in missing_ids:
+                        statuses[str(uid)] = await platform.get_chat_member_status(msg.chat.id, uid)
+            fetched_now = time.monotonic()
+            if cached_sender is None:
+                user_status = statuses.get(str(msg.from_user.id), "Unknown")
+                _store_member_status(sender_key, user_status, fetched_now)
+            if reply_target_user is not None:
+                if str(reply_target_user.id) == str(msg.from_user.id):
+                    reply_target_status = user_status
+                elif target_key is not None and str(reply_target_user.id) in statuses:
+                    reply_target_status = statuses.get(str(reply_target_user.id), "Unknown")
+                    _store_member_status(target_key, reply_target_status, fetched_now)
         except TimeoutError:
             logger.warning(
                 "Timed out fetching chat member statuses after %.1fs",
@@ -1354,198 +1389,3 @@ async def _get_member_statuses(platform: PlatformAdapter, msg: UnifiedMessage) -
             )
 
     return user_status, reply_target_status
-
-
-_MEMORY_RECALL_PATTERN = _re.compile(
-    r"\b("
-    r"remember|recall|memory|memories|forgot|forget|"
-    r"previous|previously|earlier|before|last|yesterday|ago|"
-    r"history|past|old|what did|when did|where did|who said|"
-    r"did i|did we|have i|have we|my name|who am i|know me"
-    r")\b",
-    _re.IGNORECASE,
-)
-
-_LEADING_BOT_ADDRESS = _re.compile(
-    r"^(?:(?:<@!?\d+>|@\S+|يالبوت)[,:،]?\s+)+",
-    _re.IGNORECASE,
-)
-_PERSON_QUESTION = _re.compile(
-    r"(?:^|\s)(?:who\s+is|who['’]s|(?:do\s+(?:you|u)\s+)?know|مين|تعرف)\s+(.+?)\s*[?؟!.]*$",
-    _re.IGNORECASE,
-)
-_GROUP_OPINION = _re.compile(
-    r"(?:^|\s)(?:how\s+do\s+(?:you|u)\s+like|what\s+do\s+(?:you|u)\s+think\s+(?:of|about)|"
-    r"رأيك\s+(?:إيه|ايه)\s+في|(?:إيه|ايه)\s+رأيك\s+في)\s+(.+?)\s*[?؟!.]*$",
-    _re.IGNORECASE,
-)
-_GROUP_PREFIX = _re.compile(r"^(?:the\s+)?(?:chat\s+group|group|chat|جروب|الجروب)\s+", _re.IGNORECASE)
-_TRAILING_RECALL_FILLER = _re.compile(
-    r"(?:\s+(?:in\s+(?:this|the)\s+(?:group|chat)|from\s+(?:here|this\s+(?:group|chat))|"
-    r"here|btw|please|pls|again|though|tho|في\s+الجروب\s*(?:ده|دا)?|هنا|ده|دا|دي|دول|"
-    r"يعني|اصلا|أصلا|يا\s*بوت|يالبوت|لو\s+سمحت))+$",
-    _re.IGNORECASE,
-)
-
-
-def _resolve_mentioned_person_id(subject: str, msg: UnifiedMessage) -> str | None:
-    """Resolve a Discord <@id> or WhatsApp/platform @id mention to the entity's stored user ID."""
-    mention_id = _re.fullmatch(r"<@!?(\d+)>", subject)
-    if mention_id:
-        target = mention_id[1]
-        if target in mentioned_users(msg):
-            return target
-        return None
-    if not subject.startswith("@"):
-        return None
-    raw_token = subject[1:].strip()
-    compact_token = compact_user_id(raw_token).casefold()
-    for entity in msg.entities + msg.caption_entities:
-        if entity.type not in {"MENTION", "TEXT_MENTION"} or entity.user is None:
-            continue
-        uid_str = str(entity.user.id)
-        candidates = {
-            uid_str.casefold(),
-            compact_user_id(uid_str).casefold(),
-            (entity.user.username or "").lstrip("@").casefold(),
-        }
-        if compact_token in candidates or raw_token.casefold() in candidates:
-            return uid_str
-    return None
-
-
-def _clean_recall_subject(raw: str) -> str:
-    cleaned = raw.strip(" \"'«»؟?!.,،")
-    cleaned = _TRAILING_RECALL_FILLER.sub("", cleaned).strip(" \"'«»؟?!.,،")
-    return cleaned
-
-
-_ARABIC_MEMORY_RECALL_TERMS = (
-    "فاكر",
-    "فكرك",
-    "تفتكر",
-    "افتكر",
-    "نسيت",
-    "ذاكرة",
-    "اتقال",
-    "قلت",
-    "قولت",
-    "قال",
-    "قالت",
-    "قولنا",
-    "اتكلمنا",
-    "كلمنا",
-    "قبل",
-    "زمان",
-    "امبارح",
-    "مبارح",
-    "النهارده",
-    "انهارده",
-    "امتى",
-    "فين",
-    "مين انا",
-    "اسمي",
-    "تعرفني",
-)
-
-
-def _should_retrieve_memory(prompt: str, msg: UnifiedMessage) -> bool:
-    """Cheaply decide whether automatic long-term memory is likely useful."""
-    text = (prompt or "").strip()
-    if not text:
-        return False
-
-    lowered = text.lower()
-    if _MEMORY_RECALL_PATTERN.search(lowered):
-        return True
-
-    if any(term in text for term in _ARABIC_MEMORY_RECALL_TERMS):
-        return True
-
-    if msg.reply_to_message and any(marker in lowered for marker in ("this", "that", "ده", "دا", "دي")):
-        return True
-
-    return False
-
-
-async def _get_memory_section(prompt: str, msg: UnifiedMessage) -> str:
-    started = time.monotonic()
-    strategy = "none"
-    target_label = ""
-    try:
-        raw_text = (msg.text or msg.caption or prompt).strip()
-        text = _LEADING_BOT_ADDRESS.sub("", raw_text).strip() or raw_text
-        retrieved_mems: list[str] = []
-        if msg.from_user and _re.search(r"\b(who am i|do (?:you|u) know me)\b|مين انا|تعرفني", text.lower()):
-            strategy = "self"
-            retrieved_mems = await retrieve_familiarity(msg.platform, msg.chat.id, user_id=msg.from_user.id)
-        elif match := _PERSON_QUESTION.search(text):
-            person = _clean_recall_subject(match[1])
-            if 0 < len(person) <= 96:
-                strategy = "person"
-                target_label = normalize_memory_name(person)
-                user_id = _resolve_mentioned_person_id(person, msg)
-                retrieved_mems = await retrieve_familiarity(
-                    msg.platform, msg.chat.id, person=person, user_id=user_id
-                )
-        elif match := _GROUP_OPINION.search(text):
-            subject = _clean_recall_subject(match[1])
-            name = normalize_memory_name(subject)
-            title = normalize_memory_name(msg.chat.title or "")
-            stripped_group = _GROUP_PREFIX.sub("", subject).strip()
-            has_group_prefix = stripped_group != subject
-            if msg.chat.type != "PRIVATE" and (
-                name in {"this chat", "this group", "our group", "our chat", "الجروب ده", "الجروب دا"}
-                or (title and title in {name, _GROUP_PREFIX.sub("", name)})
-            ):
-                strategy = "current_group"
-                target_label = title or name
-                retrieved_mems = await retrieve_familiarity(msg.platform, msg.chat.id)
-            elif 0 < len(stripped_group) <= 96:
-                strategy = "named_group"
-                target_label = normalize_memory_name(stripped_group)
-                retrieved_mems = await retrieve_named_group_familiarity(
-                    msg.platform,
-                    stripped_group,
-                    msg.from_user.id if msg.from_user else None,
-                )
-                if not retrieved_mems and not has_group_prefix and 0 < len(subject) <= 96:
-                    strategy = "opinion_person"
-                    target_label = name
-                    user_id = _resolve_mentioned_person_id(subject, msg)
-                    retrieved_mems = await retrieve_familiarity(
-                        msg.platform, msg.chat.id, person=subject, user_id=user_id
-                    )
-
-        if not retrieved_mems and _should_retrieve_memory(prompt, msg):
-            strategy = "semantic"
-            retrieved_mems = await retrieve_memories(prompt, platform=msg.platform, chat_id=msg.chat.id)
-
-        duration_ms = round((time.monotonic() - started) * 1_000)
-        ambiguous = any(entry.startswith("More than one ") for entry in retrieved_mems)
-        if strategy != "none" or retrieved_mems:
-            logger.info(
-                "Memory recall — strategy=%s target=%s hits=%d ambiguous=%s duration_ms=%d",
-                strategy,
-                target_label or "-",
-                len(retrieved_mems),
-                ambiguous,
-                duration_ms,
-                extra={
-                    "event_name": "memory.recall",
-                    "event_fields": {
-                        "strategy": strategy,
-                        "target": target_label or None,
-                        "hit_count": len(retrieved_mems),
-                        "ambiguous": ambiguous,
-                        "duration_ms": duration_ms,
-                    },
-                },
-            )
-        if retrieved_mems:
-            return "\n".join(f"- {memory}" for memory in retrieved_mems)
-    except Exception as error:
-        # Memory is an enhancement, not a prerequisite for replying -- but a
-        # persistent vector-store outage should still be visible in the log.
-        logger.warning("Memory retrieval failed; replying without it: %s", error)
-    return ""

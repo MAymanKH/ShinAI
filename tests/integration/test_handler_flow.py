@@ -64,9 +64,7 @@ def test_exhausted_attempts_send_bilingual_notice(monkeypatch, trigger, should_n
             prompt="hello",
             reply_text="",
             recent_context_section="",
-            memory_section="",
-            runtime_context="",
-            target_instructions="",
+            message_meta="",
         )
     )
 
@@ -144,9 +142,7 @@ def test_visible_response_stops_typing_before_memory_persistence(monkeypatch) ->
             prompt="hello",
             reply_text="",
             recent_context_section="",
-            memory_section="",
-            runtime_context="",
-            target_instructions="",
+            message_meta="",
         )
 
         assert events == [
@@ -188,9 +184,7 @@ def test_provider_failure_still_stops_typing(monkeypatch) -> None:
                 prompt="hello",
                 reply_text="",
                 recent_context_section="",
-                memory_section="",
-                runtime_context="",
-                target_instructions="",
+                message_meta="",
             )
 
         assert events == ["typing:start", "typing:stop"]
@@ -216,12 +210,8 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
     provider = AsyncMock(return_value=("[SKIP]", []))
     for fn in ("check_rate_limit_shared", "check_group_rate_limit_shared", "_passes_speculative_preflight"):
         monkeypatch.setattr(handler, fn, AsyncMock(return_value=True))
-    for fn in (
-        "_get_reply_chain_text",
-        "_get_memory_section",
-        "_build_runtime_context",
-    ):
-        monkeypatch.setattr(handler, fn, AsyncMock(return_value=""))
+    monkeypatch.setattr(handler, "_fetch_reply_chain_safe", AsyncMock(return_value=([], 0)))
+    monkeypatch.setattr(handler, "_get_member_statuses", AsyncMock(return_value=("MEMBER", "N/A")))
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     monkeypatch.setattr(handler, "start_typing", AsyncMock())
     monkeypatch.setattr(handler, "stop_typing", AsyncMock())
@@ -262,9 +252,7 @@ def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypa
             prompt=text,
             reply_text="",
             recent_context_section="",
-            memory_section="",
-            runtime_context="",
-            target_instructions=handler._build_target_instructions(msg),
+            message_meta=handler._build_message_meta(_Platform(), msg),
         )
     )
     provider.assert_awaited_once()

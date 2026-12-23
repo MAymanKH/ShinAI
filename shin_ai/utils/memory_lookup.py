@@ -379,11 +379,10 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
     "function": {
         "name": "memory_lookup_tool",
         "description": (
-            "Search the bot's long-term conversation memory with flexible filters. "
-            "The bot already receives relevant long-term memory in the <long_term_memory> "
-            "context section. Use this tool ONLY when the injected memories are insufficient "
-            "and you need additional results, specific filters (username, chat title, platform, "
-            "time range), or surrounding context that the injected section does not provide."
+            "Search the bot's long-term conversation memory with flexible filters "
+            "(keywords, usernames, chat titles, platform, time range, or surrounding context). "
+            "Use this when past conversations, people, or named groups matter and are not "
+            "already visible in <chat_history>."
         ),
         "parameters": {
             "type": "object",
