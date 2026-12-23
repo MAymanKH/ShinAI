@@ -313,7 +313,7 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     recalled = await handler._get_memory_section(ask_msg.text or "", ask_msg)
     assert "photography club" in recalled
 
-    # Social context also resolves a WhatsApp-mentioned member into active_keys.
+    # Member identity lookup also resolves a WhatsApp-mentioned member without ChromaDB.
     monkeypatch.setattr(
         social,
         "MEMBERS",
@@ -329,14 +329,11 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
         },
     )
 
-    class EmptySocialCollection:
-        @staticmethod
-        def query(**_kwargs):
-            return {"ids": [[]], "distances": [[]]}
-
-    monkeypatch.setattr(social, "_get_social_collection", lambda: EmptySocialCollection())
-    monkeypatch.setattr(social, "get_embedding_service", Embedder)
-
-    social_ctx = await social.get_social_context(ask_msg)
-    assert "عمور" in social_ctx
+    mentioned_omar = [
+        entity.user
+        for entity in ask_msg.entities
+        if entity.user is not None and not entity.user.is_self
+    ]
+    assert mentioned_omar
+    assert social.resolve_member_preferred_name(mentioned_omar[0], "whatsapp") == "عمور"
     assert context_manager.mentioned_users(ask_msg) == ["201000000000", "201234567890"]

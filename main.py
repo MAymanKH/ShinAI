@@ -7,15 +7,8 @@ async def run() -> None:
     # when its Client is constructed, so the application must be built after
     # asyncio.run() has created the loop that will also shut it down.
     from shin_ai.app import Application
-    from shin_ai.services.social import index_social_context
-    from shin_ai.utils.logger_config import logger
 
     application = Application.build()
-
-    try:
-        await index_social_context()
-    except Exception as error:
-        logger.error("Failed to index social context: %s", error)
 
     await application.start()
 

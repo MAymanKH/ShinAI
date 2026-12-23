@@ -44,10 +44,9 @@ from shin_ai.services.embeddings import interaction_embedding_scope
 from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import get_reply_chain
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
-from shin_ai.services.social import get_social_context
+from shin_ai.services.social import resolve_member_preferred_name
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
-from shin_ai.stylers.style_retriever import get_style_examples
 from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.context_manager import (
     ORIGIN_LIVE,
@@ -606,17 +605,12 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
 
         retrieval_started = time.monotonic()
         initial_context_stats = _safe_recent_context(platform, msg)
-        reply_text, reply_chain_ms = await _timed(
-            _get_reply_chain_text(platform, msg, initial_context_stats.complete_ids)
-        )
         (
-            (style_examples, style_ms),
-            (social_context, social_ms),
+            (reply_text, reply_chain_ms),
             (memory, memory_ms),
             (runtime_context, runtime_ms),
         ) = await asyncio.gather(
-            _optional_retrieval("style", _get_style_examples(prompt)),
-            _timed(get_social_context(msg, reply_text)),
+            _timed(_get_reply_chain_text(platform, msg, initial_context_stats.complete_ids)),
             _optional_retrieval("memory", _get_memory_section(prompt, msg)),
             _timed(_build_runtime_context(platform, msg)),
         )
@@ -635,12 +629,10 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         total_retrieval_ms = max(0, round((time.monotonic() - retrieval_started) * 1_000))
         logger.info(
             "Context retrieved — total_ms=%d hydrate_ms=%d reply_chain_ms=%d "
-            "style_ms=%d social_ms=%d memory_ms=%d runtime_ms=%d refreshed=%s",
+            "memory_ms=%d runtime_ms=%d refreshed=%s",
             total_retrieval_ms,
             hydrate_ms,
             reply_chain_ms,
-            style_ms,
-            social_ms,
             memory_ms,
             runtime_ms,
             context_refreshed,
@@ -650,8 +642,6 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
                     "total_ms": total_retrieval_ms,
                     "hydrate_ms": hydrate_ms,
                     "reply_chain_ms": reply_chain_ms,
-                    "style_ms": style_ms,
-                    "social_ms": social_ms,
                     "memory_ms": memory_ms,
                     "runtime_ms": runtime_ms,
                     "refreshed": context_refreshed,
@@ -664,8 +654,6 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             prompt=prompt,
             reply_text=reply_text,
             recent_context_section=context_stats.rendered,
-            style_examples=style_examples,
-            social_context_section=social_context,
             memory_section=memory,
             runtime_context=runtime_context,
             target_instructions=_build_target_instructions(msg),
@@ -1070,6 +1058,7 @@ def _get_interaction_type(msg: UnifiedMessage) -> str:
 
 def _build_target_instructions(msg: UnifiedMessage) -> str:
     sender_name = (msg.from_user.full_name or msg.from_user.first_name) if msg.from_user else "User"
+    reply_author = msg.reply_to_message.from_user if msg.reply_to_message else None
     return build_target_instructions(
         msg_id=msg.id,
         sender_name=sender_name,
@@ -1077,6 +1066,8 @@ def _build_target_instructions(msg: UnifiedMessage) -> str:
         reply_msg=msg.reply_to_message,
         reply_id=reply_parent_id(msg),
         mentions=mentioned_user_labels(msg),
+        sender_preferred_name=resolve_member_preferred_name(msg.from_user, msg.platform),
+        reply_target_preferred_name=resolve_member_preferred_name(reply_author, msg.platform),
     )
 
 
@@ -1086,8 +1077,6 @@ async def _execute_frozen_message(
     prompt: str,
     reply_text: str,
     recent_context_section: str,
-    style_examples: str,
-    social_context_section: str,
     memory_section: str,
     runtime_context: str,
     target_instructions: str,
@@ -1101,8 +1090,6 @@ async def _execute_frozen_message(
     # Dynamic context packed into user message
     enriched_prompt = build_user_prompt(
         user_message=prompt,
-        style_examples=style_examples,
-        social_context_section=social_context_section,
         memory_section=memory_section,
         recent_context_section=recent_context_section,
         runtime_context=runtime_context,
@@ -1120,7 +1107,7 @@ async def _execute_frozen_message(
     history_anchor = context_stats.render_anchor if context_stats is not None else 0
     logger.info(
         "Context built — history_msgs=%d/%d excerpted=%d anchor=%d history_chars=%d reply_chars=%d "
-        "memory_chars=%d style_chars=%d social_chars=%d user_prompt_chars=%d system_prompt_chars=%d",
+        "memory_chars=%d user_prompt_chars=%d system_prompt_chars=%d",
         history_messages,
         history_buffered,
         history_excerpted,
@@ -1128,8 +1115,6 @@ async def _execute_frozen_message(
         len(recent_context_section),
         len(reply_text),
         len(memory_section),
-        len(style_examples),
-        len(social_context_section),
         len(enriched_prompt),
         len(system_prompt),
         extra={
@@ -1143,8 +1128,6 @@ async def _execute_frozen_message(
                 "history_chars": len(recent_context_section),
                 "reply_chain_chars": len(reply_text),
                 "memory_chars": len(memory_section),
-                "style_chars": len(style_examples),
-                "social_chars": len(social_context_section),
                 "user_prompt_chars": len(enriched_prompt),
                 "system_prompt_chars": len(system_prompt),
                 "interaction_type": _get_interaction_type(msg).split("(")[0].strip(),
@@ -1282,14 +1265,6 @@ async def _execute_frozen_message(
 # ===========================================
 # Helper Functions
 # ===========================================
-
-
-async def _get_style_examples(prompt: str) -> str:
-    try:
-        return "\n".join(await get_style_examples(prompt))
-    except Exception as e:
-        logger.debug("No style examples retrieved: %s", e)
-        return ""
 
 
 async def _get_reply_chain_text(

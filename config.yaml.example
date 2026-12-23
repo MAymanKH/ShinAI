@@ -127,11 +127,6 @@ web_search:
   # Total time budget (seconds) for a web search operation per user request
   timeout_seconds: 30.0
 
-# --- Style Learning (optional) ---
-# Telegram group ID to learn communication style from
-# Get it by forwarding a message from the group to @RawDataBot
-# style_group_id: "-1001234567890"
-
 # --- Semantic Retrieval Relevance ---
 # Maximum cosine distance a result may have and still count as relevant.
 # 0.0 = identical, 1.0 = unrelated. These gate what actually reaches the model.
@@ -142,13 +137,11 @@ web_search:
 # Raise these to recall more (and admit more noise); lower them to be stricter.
 retrieval:
   memory_max_distance: 0.16
-  # Member lore is injected into every prompt, so this one is deliberately tight.
-  social_max_distance: 0.12
   # Gate for the explicit memory_lookup_tool.
   lookup_max_distance: 0.16
 
 # --- Embeddings ---
-# One shared, bounded service is used by memory, style, social context and time detection.
+# One shared, bounded service is used by long-term memory.
 embedding:
   model: intfloat/multilingual-e5-large
   max_concurrency: 1

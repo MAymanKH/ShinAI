@@ -16,13 +16,12 @@ from shin_ai.core import handler, lifecycle
 from shin_ai.core.action_executor import ActionExecutionResult
 from shin_ai.core.interaction_scheduler import InteractionScheduler
 from shin_ai.platforms.discord import DiscordPlatform
-from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedMessageEntity, UnifiedUser
+from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
 from shin_ai.platforms.whatsapp_mentions import WhatsAppParticipantDirectory
 from shin_ai.services import embeddings, replies, social
 from shin_ai.services.embeddings import EmbeddingService
-from shin_ai.stylers import style_retriever
 from shin_ai.utils import context_manager, memory
 
 
@@ -203,7 +202,7 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
     context_manager.add_message_to_context(trigger, coordination_scope=scope)
     context_manager.mark_chat_history_hydrated("telegram", chat.id, coordination_scope=scope)
 
-    async def slow_style(_prompt: str) -> str:
+    async def slow_memory(_prompt: str, _msg) -> str:
         # Simulate another chat message arriving while retrieval is in flight.
         mid_flight = UnifiedMessage(
             "telegram", 3, chat, nora, text="Actually wait, check this too!", date=1_700_000_003.0
@@ -220,9 +219,7 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
     provider = AsyncMock(return_value=("[SKIP]", []))
     for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
         monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
-    monkeypatch.setattr(handler, "_get_style_examples", slow_style)
-    monkeypatch.setattr(handler, "get_social_context", AsyncMock(return_value=""))
-    monkeypatch.setattr(handler, "_get_memory_section", AsyncMock(return_value=""))
+    monkeypatch.setattr(handler, "_get_memory_section", slow_memory)
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
     monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
@@ -267,22 +264,7 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
         model_factory=lambda _name: model,
         configure_threads=lambda _n: None,
     )
-    monkeypatch.setattr(style_retriever, "get_embedding_service", lambda: embed_service)
-    monkeypatch.setattr(social, "get_embedding_service", lambda: embed_service)
     monkeypatch.setattr(memory, "get_embedding_service", lambda: embed_service)
-    monkeypatch.setattr(
-        social,
-        "MEMBERS",
-        {
-            "dev": {
-                "preferred_name": "Mayman",
-                "names": ["Mayman"],
-                "role": "Creator",
-                "backstory": "",
-                "location": "",
-            }
-        },
-    )
 
     class EmptyCollection:
         def count(self) -> int:
@@ -291,8 +273,6 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
         def query(self, **_kwargs):
             raise AssertionError("Empty collection must not be queried")
 
-    monkeypatch.setattr(style_retriever, "_get_collection", lambda: EmptyCollection())
-    monkeypatch.setattr(social, "_get_social_collection", lambda: EmptyCollection())
     monkeypatch.setattr(memory, "_get_memory_collection", lambda: EmptyCollection())
 
     chat = UnifiedChat(1, "Group", "GROUP")
@@ -300,74 +280,38 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
     msg = UnifiedMessage("telegram", 1, chat, user, text="remember who built this bot")
 
     with embeddings.interaction_embedding_scope():
-        s_res, soc_res, mem_res = await asyncio.gather(
-            style_retriever.get_style_examples(msg.text or ""),
-            social.get_social_context(msg, ""),
-            memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1),
-        )
-    assert s_res == []
-    assert soc_res == ""
+        mem_res = await memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1)
     assert mem_res == []
     assert model.calls == []
 
-    # Now make all three collections non-empty: concurrent plain-text retrieval must encode ONLY ONCE.
+    # Now make the collection non-empty: concurrent queries in one scope encode ONLY ONCE.
     class PopulatedCollection:
-        def __init__(self, kind: str) -> None:
-            self.kind = kind
-
         def count(self) -> int:
             return 5
 
         def query(self, **_kwargs):
-            if self.kind == "style":
-                return {"documents": [["style sample"]]}
-            if self.kind == "social":
-                return {"ids": [["dev"]], "distances": [[0.05]]}
             return {
                 "documents": [["past memory"]],
                 "distances": [[0.05]],
                 "embeddings": [[[1.0, 0.0]]],
             }
 
-    monkeypatch.setattr(style_retriever, "_get_collection", lambda: PopulatedCollection("style"))
-    monkeypatch.setattr(social, "_get_social_collection", lambda: PopulatedCollection("social"))
-    monkeypatch.setattr(memory, "_get_memory_collection", lambda: PopulatedCollection("memory"))
+    monkeypatch.setattr(memory, "_get_memory_collection", lambda: PopulatedCollection())
 
     with embeddings.interaction_embedding_scope():
-        s_res, soc_res, mem_res = await asyncio.gather(
-            style_retriever.get_style_examples(msg.text or ""),
-            social.get_social_context(msg, ""),
+        first, second = await asyncio.gather(
+            memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1),
             memory.retrieve_memories(msg.text or "", platform="telegram", chat_id=1),
         )
 
-    assert s_res == ["style sample"]
-    assert "Mayman" in soc_res
-    assert mem_res == ["past memory"]
+    assert first == ["past memory"]
+    assert second == ["past memory"]
     assert model.calls == ["query: remember who built this bot"]
     await embed_service.close()
 
 
 @pytest.mark.integration
-@pytest.mark.asyncio
-async def test_social_skips_trivial_and_mention_only_semantic_lookups_while_keeping_exact_matches(
-    monkeypatch,
-) -> None:
-    embed_calls: list[str] = []
-
-    class RecordingEmbedder:
-        async def encode(self, text):
-            embed_calls.append(text)
-            return np.array([1.0, 0.0], dtype=np.float32)
-
-    class NonEmptySocial:
-        def count(self) -> int:
-            return 2
-
-        def query(self, **_kwargs):
-            return {"ids": [[]], "distances": [[]]}
-
-    monkeypatch.setattr(social, "get_embedding_service", lambda: RecordingEmbedder())
-    monkeypatch.setattr(social, "_get_social_collection", lambda: NonEmptySocial())
+def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
     monkeypatch.setattr(
         social,
         "MEMBERS",
@@ -380,33 +324,12 @@ async def test_social_skips_trivial_and_mention_only_semantic_lookups_while_keep
                 "backstory": "",
                 "location": "",
             },
-            "dev": {
-                "preferred_name": "Mayman",
-                "names": ["Mayman"],
-                "telegram_username": "mayman",
-                "role": "Creator",
-                "backstory": "",
-                "location": "",
-            },
         },
     )
-
-    chat = UnifiedChat(1, "Group", "GROUP")
-    sender = UnifiedUser(10, "stranger", "Stranger", False)
     omar = UnifiedUser(20, "omar_tg", "Omar", False)
-
-    for text in ("@shinai", "<@999> <@20>", "@shinai 😂😂😂", "يالبوت ههههه", "@shinai ok"):
-        msg = UnifiedMessage(
-            "telegram",
-            1,
-            chat,
-            sender,
-            text=text,
-            entities=[UnifiedMessageEntity("MENTION", 0, 5, omar)],
-        )
-        ctx = await social.get_social_context(msg, "")
-        assert "عمور" in ctx  # Exact mention entity match preserved!
-        assert embed_calls == []
+    stranger = UnifiedUser(10, "stranger", "Stranger", False)
+    assert social.resolve_member_preferred_name(omar, "telegram") == "عمور"
+    assert social.resolve_member_preferred_name(stranger, "telegram") is None
 
 
 @pytest.mark.integration
@@ -547,8 +470,6 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
                 prompt=msg1.text or "",
                 reply_text="",
                 recent_context_section="",
-                style_examples="",
-                social_context_section="",
                 memory_section="",
                 runtime_context="",
                 target_instructions="",
@@ -566,8 +487,6 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
             prompt=msg2.text or "",
             reply_text="",
             recent_context_section="",
-            style_examples="",
-            social_context_section="",
             memory_section="",
             runtime_context="",
             target_instructions="",
@@ -578,8 +497,6 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
             prompt=msg3.text or "",
             reply_text="",
             recent_context_section="",
-            style_examples="",
-            social_context_section="",
             memory_section="",
             runtime_context="",
             target_instructions="",
@@ -745,8 +662,7 @@ async def test_unavailable_context_store_retries_after_platform_success(monkeypa
 
 @pytest.mark.asyncio
 async def test_slow_vector_search_preserves_transcript_and_exact_identity(monkeypatch, override_settings):
-    for module in (handler, social):
-        override_settings(module, "runtime", context_lookup_timeout_seconds=0.05)
+    override_settings(handler, "runtime", context_lookup_timeout_seconds=0.05)
 
     async def stalled(*args, **kwargs):
         await asyncio.Event().wait()
@@ -755,13 +671,9 @@ async def test_slow_vector_search_preserves_transcript_and_exact_identity(monkey
         social,
         "MEMBERS",
         {
-            "ada": {"names": ["Ada"], "preferred_name": "Ada", "role": "Designer"},
-            "sam": {"names": ["Sam"], "preferred_name": "Sam", "role": "Writer"},
+            "ada": {"names": ["Ada"], "preferred_name": "Ada Preferred", "role": "Designer"},
         },
     )
-    monkeypatch.setattr(social, "_get_social_collection", lambda: object())
-    monkeypatch.setattr(social, "collection_count", stalled)
-    monkeypatch.setattr(handler, "_get_style_examples", stalled)
     monkeypatch.setattr(handler, "_get_memory_section", stalled)
     monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
     for name in ("start_typing", "stop_typing"):
@@ -780,4 +692,4 @@ async def test_slow_vector_search_preserves_transcript_and_exact_identity(monkey
         await handler._run_interaction(platform, trigger)
     prompt = provider.await_args.kwargs["prompt"]
     assert "the previous turn" in prompt
-    assert "Designer" in prompt
+    assert "Ada Preferred" in prompt

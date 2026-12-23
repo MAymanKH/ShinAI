@@ -253,8 +253,6 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
             prompt="@shin hi",
             reply_text="",
             recent_context_section=stats.rendered,
-            style_examples="yo",
-            social_context_section="",
             memory_section="- prior",
             runtime_context="PLATFORM: TELEGRAM",
             target_instructions="Trigger (id:10)",

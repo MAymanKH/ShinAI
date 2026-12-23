@@ -116,17 +116,7 @@ cp shin_ai/data/personality_template.py shin_ai/data/personality.py
 cp shin_ai/data/stickers_template.py shin_ai/data/stickers.py
 ```
 
-### 6. Index Style Examples (Optional)
-
-If you want the bot to learn from a specific group's communication style:
-
-```bash
-# 1. Add style_group_id to your config.yaml (get Telegram's group ID from @RawDataBot)
-# 2. Run the style indexer
-python -m shin_ai.stylers.style_indexer
-```
-
-### 7. Run the Bot
+### 6. Run the Bot
 
 **Option A: Native installation (Python)**
 ```bash

@@ -147,7 +147,6 @@ class RetrievalSettings:
     """
 
     memory_max_distance: float
-    social_max_distance: float
     lookup_max_distance: float
 
 
@@ -260,7 +259,6 @@ class ShinAISettings:
     coordination: CoordinationSettings
     request_tracker: RequestTrackerSettings
     token_usage: TokenUsageSettings
-    style_group_id: str | None
     ai: AISettings
     firecrawl: FirecrawlSettings
 
@@ -866,11 +864,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             name="retrieval.memory_max_distance",
             default=0.16,
         ),
-        social_max_distance=_cosine_distance(
-            retrieval_raw.get("social_max_distance"),
-            name="retrieval.social_max_distance",
-            default=0.12,
-        ),
         lookup_max_distance=_cosine_distance(
             retrieval_raw.get("lookup_max_distance"),
             name="retrieval.lookup_max_distance",
@@ -999,7 +992,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         coordination=coordination,
         request_tracker=request_tracker,
         token_usage=token_usage,
-        style_group_id=_optional_string(raw.get("style_group_id")),
         ai=ai,
         firecrawl=FirecrawlSettings(api_key=_optional_string(firecrawl_raw.get("api_key"))),
     )
