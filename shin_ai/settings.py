@@ -133,6 +133,7 @@ class EmbeddingSettings:
     model: str
     max_concurrency: int
     batch_size: int
+    cpu_threads: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +201,7 @@ class RuntimeSettings:
     context_database_path: Path | None = None
     context_retention_seconds: float = 604_800.0
     context_lookup_timeout_seconds: float = 5.0
+    memory_save_queue_size: int = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,6 +764,11 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             name="runtime.context_lookup_timeout_seconds",
             default=5.0,
         ),
+        memory_save_queue_size=_positive_int(
+            runtime_raw.get("memory_save_queue_size"),
+            name="runtime.memory_save_queue_size",
+            default=256,
+        ),
         platform_message_cache_size=_positive_int(
             runtime_raw.get("platform_message_cache_size"),
             name="runtime.platform_message_cache_size",
@@ -830,6 +837,17 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     )
 
     embedding_raw = raw.get("embedding") or {}
+    cpu_threads_raw = embedding_raw.get("cpu_threads", 2)
+    if cpu_threads_raw is None:
+        embedding_cpu_threads: int | None = None
+    elif isinstance(cpu_threads_raw, bool):
+        raise ValueError("embedding.cpu_threads must be a positive integer or null.")
+    else:
+        embedding_cpu_threads = _positive_int(
+            cpu_threads_raw,
+            name="embedding.cpu_threads",
+            default=2,
+        )
     embedding = EmbeddingSettings(
         model=str(embedding_raw.get("model", raw.get("embedding_model", "intfloat/multilingual-e5-large"))),
         max_concurrency=_positive_int(
@@ -838,6 +856,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             default=1,
         ),
         batch_size=_positive_int(embedding_raw.get("batch_size"), name="embedding.batch_size", default=16),
+        cpu_threads=embedding_cpu_threads,
     )
 
     retrieval_raw = raw.get("retrieval") or {}

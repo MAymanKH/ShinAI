@@ -12,9 +12,11 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.coordination.reply_state_ttl_seconds == 86_400
     assert parsed.runtime.typing_action_timeout_seconds == 2
     assert parsed.runtime.context_lookup_timeout_seconds == 5.0
+    assert parsed.runtime.memory_save_queue_size == 256
     assert parsed.runtime.context_message_chars == 4_000
     assert parsed.runtime.context_database_path == settings.PROJECT_ROOT / "data/chat_context.sqlite3"
     assert parsed.runtime.context_retention_seconds == 604_800.0
+    assert parsed.embedding.cpu_threads == 2
     assert parsed.runtime.media_max_items == 5
     assert parsed.runtime.media_max_total_bytes == 20_000_000
     assert parsed.chroma.path == settings.PROJECT_ROOT / "chroma_db"
@@ -200,21 +202,37 @@ def test_token_usage_database_path_can_be_customized_or_disabled() -> None:
     assert str(custom.token_usage.database_path) == "/tmp/custom.sqlite3"
 
 
-def test_context_store_settings() -> None:
+def test_context_store_and_embedding_cpu_thread_settings() -> None:
     default_parsed = settings.parse_settings(_minimal_raw_config())
     assert default_parsed.runtime.context_database_path == (
         settings.PROJECT_ROOT / "data/chat_context.sqlite3"
     )
     assert default_parsed.runtime.context_retention_seconds == 604_800.0
     assert default_parsed.runtime.context_lookup_timeout_seconds == 5.0
+    assert default_parsed.runtime.memory_save_queue_size == 256
+    assert default_parsed.embedding.cpu_threads == 2
+    assert (
+        settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": None})).embedding.cpu_threads
+        is None
+    )
+
     disabled = settings.parse_settings(
         _minimal_raw_config(
             runtime={
                 "context_lookup_timeout_seconds": 3.5,
+                "memory_save_queue_size": 64,
                 "context": {"database_path": None, "retention_seconds": 3600},
             },
+            embedding={"cpu_threads": 4},
         )
     )
     assert disabled.runtime.context_database_path is None
     assert disabled.runtime.context_retention_seconds == 3600.0
     assert disabled.runtime.context_lookup_timeout_seconds == 3.5
+    assert disabled.runtime.memory_save_queue_size == 64
+    assert disabled.embedding.cpu_threads == 4
+
+    with pytest.raises(ValueError, match=r"embedding\.cpu_threads"):
+        settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": 0}))
+    with pytest.raises(ValueError, match=r"embedding\.cpu_threads"):
+        settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": True}))

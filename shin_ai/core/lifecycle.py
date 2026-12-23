@@ -76,6 +76,10 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
             _lazy_closer("shin_ai.services.replies", "shutdown_replies_service"),
         ),
         (
+            "memory save queue",
+            _lazy_closer("shin_ai.core.handler", "shutdown_memory_save_queue"),
+        ),
+        (
             "audio transcriber",
             _lazy_closer("shin_ai.services.audio_transcriber", "close_audio_transcriber"),
         ),

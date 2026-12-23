@@ -96,12 +96,17 @@ If memory still grows continuously after traffic stops, check these first:
    platform metadata during extreme bursts.
 3. Lower `runtime.context.max_chats`, `messages_per_chat`, or
    `platform_message_cache_size` when the active-chat population is smaller.
-4. Give each process a different `chroma.path`; embedded Chroma is not safe for
+   Recent context persistence (`runtime.context.database_path`, bounded by
+   `retention_seconds`) can be disabled by setting `database_path: null`.
+4. Embedding inference defaults to two PyTorch CPU threads per process.
+   Adjust `embedding.cpu_threads` to fit the available cores or set it to
+   `null` for PyTorch's default. This does not require reindexing Chroma.
+5. Give each process a different `chroma.path`; embedded Chroma is not safe for
    concurrent writers sharing one directory.
-5. Compare each process separately; SQLite coordination does not combine their
+6. Compare each process separately; SQLite coordination does not combine their
    RSS values or model allocations.
 
-## Recent chat history
+## Recent chat history and queued memory saves
 
 The SQLite context database stores message text in plain text, including
 messages that never triggered a reply. Restrict access to the database and
@@ -109,6 +114,15 @@ its WAL files. The bot filters expired records on read and prunes them on
 writes. Retention starts when a message is recorded locally. Disabling
 persistence stops future reads and writes and leaves existing files in place.
 
+Automatic style, social, and memory lookups run concurrently. Each gets
+`runtime.context_lookup_timeout_seconds` (five seconds by default), including
+any wait for the embedding model. A slow lookup logs `context.lookup_timeout`.
+The reply still uses the recent transcript and exact social matches. Raise
+the timeout if you prefer to wait longer for semantic recall.
+
+Long-term memory saves run after delivery. If the queue fills, the bot logs
+`memory.save_dropped` and skips the new save. Shutdown drains the queue for
+up to `runtime.shutdown_grace_seconds`. A forced exit can lose pending saves.
 WhatsApp caches group information for 30 seconds for prompt context. Action
 handlers fetch fresh roles before checking permissions.
 
@@ -170,8 +184,11 @@ Set `logging.file_format: json` for one JSON object per file line. Each record
 includes a UTC timestamp, level, event name, process ID, source, and message.
 Request records add `request_id`, platform, and available chat, message, and
 user IDs. Tool events include `fields.tool`, provider events include
-`fields.provider`, and `interaction.finished` includes status, reason, and
-duration. Filter JSON logs by request ID with this command.
+`fields.provider`, `interaction.started` and `interaction.finished` record
+scheduler `queue_wait_ms`, `context.retrieved` breaks down retrieval stage
+latencies, `embedding.completed` reports `wait_ms` and `infer_ms`, and
+`memory.saved` / `memory.save_completed` report persistence timings without
+logging message text. Filter JSON logs by request ID with this command.
 
 ```bash
 jq -c 'select(.request_id == "7f4ab229d1")' shinai_bot.log

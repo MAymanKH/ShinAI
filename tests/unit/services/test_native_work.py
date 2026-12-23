@@ -35,3 +35,44 @@ def test_cancellation_removes_work_that_has_not_entered_native_code() -> None:
         assert limiter.pending_count == 0
 
     asyncio.run(scenario())
+
+
+def test_priority_waiters_preempt_background_work_and_cancellation_preserves_slots() -> None:
+    async def scenario() -> None:
+        limiter = NativeWorkLimiter(1, task_name="test-priority-native-work")
+        gate = asyncio.Event()
+        order: list[str] = []
+
+        async def first(commit):
+            commit()
+            order.append("first")
+            await gate.wait()
+
+        async def labelled(name: str):
+            async def work(commit):
+                commit()
+                order.append(name)
+
+            return work
+
+        t1 = asyncio.create_task(limiter.run(first, priority=0))
+        await asyncio.sleep(0)
+        bg1 = asyncio.create_task(limiter.run(await labelled("bg-1"), priority=10))
+        bg2 = asyncio.create_task(limiter.run(await labelled("bg-2"), priority=10))
+        inter = asyncio.create_task(limiter.run(await labelled("interactive"), priority=0))
+        cancelled_inter = asyncio.create_task(limiter.run(await labelled("cancelled"), priority=0))
+        await asyncio.sleep(0)
+
+        cancelled_inter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled_inter
+
+        gate.set()
+        await asyncio.gather(t1, bg1, bg2, inter)
+        await limiter.close()
+
+        assert order == ["first", "interactive", "bg-1", "bg-2"]
+        assert limiter.pending_count == 0
+        assert limiter.active_count == 0
+
+    asyncio.run(scenario())

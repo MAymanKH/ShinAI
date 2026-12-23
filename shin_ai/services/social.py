@@ -6,14 +6,83 @@ Manages semantic retrieval of member information for contextual responses.
 
 import asyncio
 import re
+import unicodedata
 
+from shin_ai.core.response_policy import _TRIVIAL_LAUGH_PATTERN
 from shin_ai.data.loader import MEMBERS
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.services.embeddings import get_embedding_service
+from shin_ai.services.embeddings import encode_embedding, get_embedding_service
 from shin_ai.settings import get_settings
-from shin_ai.utils.db import get_chroma_client
+from shin_ai.utils.db import collection_count, get_chroma_client
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.similarity import within_distance
+
+_MENTION_OR_BOT_TOKEN = re.compile(
+    r"<@!?\d+>|<@&\d+>|<#\d+>|@\S+|يالبوتة?|يا\s*بوت",
+    re.IGNORECASE,
+)
+_TRIVIAL_SOCIAL_FILLERS = frozenset(
+    {
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "no",
+        "nope",
+        "nah",
+        "hi",
+        "hey",
+        "hello",
+        "yo",
+        "sup",
+        "thx",
+        "thanks",
+        "ty",
+        "bye",
+        "hmm",
+        "hm",
+        "uh",
+        "um",
+        "اه",
+        "آه",
+        "ايوه",
+        "أيوة",
+        "ايوا",
+        "لا",
+        "لأ",
+        "تمام",
+        "ماشي",
+        "اوك",
+        "اوكي",
+        "شكرا",
+        "شكراً",
+        "يسلمو",
+        "هلا",
+        "الو",
+        "ألو",
+    }
+)
+
+
+def _should_run_social_semantic_lookup(semantic_text: str) -> bool:
+    """Skip semantic member search on empty, mention-only, or trivial filler inputs."""
+    stripped = " ".join(_MENTION_OR_BOT_TOKEN.sub(" ", semantic_text or "").split())
+    if not stripped:
+        return False
+    word_chars = "".join(ch for ch in stripped if unicodedata.category(ch)[0] in ("L", "N"))
+    if len(word_chars) < 3:
+        return False
+    if _TRIVIAL_LAUGH_PATTERN.fullmatch(word_chars):
+        return False
+    normalized_phrase = stripped.strip(".,!?؟،…~-_ ").casefold()
+    if normalized_phrase in _TRIVIAL_SOCIAL_FILLERS:
+        return False
+    return True
+
 
 # --- SEMANTIC SOCIAL CONTEXT SETUP ---
 # Lazy-initialized to avoid import-time side effects
@@ -114,7 +183,9 @@ async def index_social_context() -> None:
     if ids:
         # E5 requires "passage: " prefix for stored documents
         prefixed_documents = [f"passage: {doc}" for doc in documents]
-        keywords_embeddings = (await get_embedding_service().encode(prefixed_documents)).tolist()
+        keywords_embeddings = (
+            await encode_embedding(get_embedding_service(), prefixed_documents, background=True)
+        ).tolist()
         collection = _get_social_collection()
         existing = await asyncio.to_thread(collection.get, include=["metadatas"])
         stale_ids = list(set(existing.get("ids") or []) - set(ids))
@@ -184,43 +255,62 @@ async def get_social_context(msg: UnifiedMessage, reply_chain_text: str = "") ->
             if resolved:
                 active_keys.add(resolved)
 
+    if not MEMBERS:
+        return ""
+
     # 3. Scan text for mentions (Exact Match)
-    combined_text = (msg.text or msg.caption or "") + " " + reply_chain_text
+    base_text = (msg.text or msg.caption or "").strip()
+    reply_clean = (reply_chain_text or "").strip()
+    combined_text = f"{base_text} {reply_clean}".strip() if reply_clean else base_text
 
     # Check all names/aliases for explicit mentions
+    lowered_combined = combined_text.lower()
     for key, data in MEMBERS.items():
         if key in active_keys:
             continue
         for name in data["names"]:
-            if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", combined_text.lower()):
+            if re.search(rf"(?<!\w){re.escape(name.lower())}(?!\w)", lowered_combined):
                 active_keys.add(key)
                 break
 
     # 4. Semantic Search (The Smart Trigger)
-    try:
-        # We query using the message content to find conceptually related members
-        # e.g. "Who is your creator?" -> matches "creator" in MaymanKH's doc
-        # E5 requires "query: " prefix
-        query_emb = await get_embedding_service().encode(f"query: {combined_text}")
+    normalized_query = " ".join(combined_text.split())
+    if len(active_keys) < len(MEMBERS) and _should_run_social_semantic_lookup(normalized_query):
+        try:
+            async with asyncio.timeout(get_settings().runtime.context_lookup_timeout_seconds):
+                collection = await asyncio.to_thread(_get_social_collection)
+                count = await collection_count(collection)
+                if count is None or count > 0:
+                    # We query using the message content to find conceptually related members
+                    # e.g. "Who is your creator?" -> matches "creator" in MaymanKH's doc
+                    # E5 requires "query: " prefix
+                    query_emb = await get_embedding_service().encode(f"query: {normalized_query}")
+                    query_vector = query_emb.tolist() if hasattr(query_emb, "tolist") else query_emb
 
-        # We fetch up to 2 most relevant members
-        results = await asyncio.to_thread(
-            _get_social_collection().query,
-            query_embeddings=[query_emb],
-            n_results=2,
-            include=["distances"],
-        )
+                    # We fetch up to 2 most relevant members
+                    n_results = min(2, count) if count is not None else 2
+                    results = await asyncio.to_thread(
+                        collection.query,
+                        query_embeddings=[query_vector],
+                        n_results=n_results,
+                        include=["distances"],
+                    )
 
-        if results["ids"]:
-            ids = results["ids"][0]
-            dists = results["distances"][0]
+                    if results.get("ids"):
+                        ids = results["ids"][0]
+                        dists = results["distances"][0]
 
-            for i, member_id in enumerate(ids):
-                if within_distance(dists[i], get_settings().retrieval.social_max_distance):
-                    active_keys.add(member_id)
+                        for i, member_id in enumerate(ids):
+                            if within_distance(dists[i], get_settings().retrieval.social_max_distance):
+                                active_keys.add(member_id)
 
-    except Exception as e:
-        logger.error("Semantic context search failed: %s", e)
+        except TimeoutError:
+            logger.warning(
+                "Skipping slow social search, keeping exact matches",
+                extra={"event_name": "context.lookup_timeout", "event_fields": {"stage": "social"}},
+            )
+        except Exception as e:
+            logger.error("Semantic context search failed: %s", e)
 
     if not active_keys:
         return ""

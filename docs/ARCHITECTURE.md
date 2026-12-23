@@ -35,11 +35,14 @@ is why the application is built inside `asyncio.run`, not at module scope.
    transcription tools load attachments. See [media tools](../README.md#on-demand-media).
 8. `response_policy` strips model control syntax and rejects action
    meta-commentary.
-9. `action_executor` applies pending actions and sends text. The bot writes
-   delivered output to memory once per interaction. The request tracker records
-   the outcome separately, including skips and delivery failures.
-10. `lifecycle` drains interactions, stops platform ingress, flushes caches, and
-   closes model workers, HTTP clients, and SQLite handles.
+9. `action_executor` applies pending actions and sends text. Delivered
+   exchanges are queued onto a bounded background memory save worker so
+   embedding and vector writes do not stall subsequent replies, while
+   interactive embedding queries preempt queued saves. The request tracker
+   records the outcome separately, including skips and delivery failures.
+10. `lifecycle` drains interactions, stops platform ingress, drains pending
+    background memory saves before closing embeddings and Chroma, flushes
+    caches, and closes model workers, HTTP clients, and SQLite handles.
 
 ## Module ownership
 
@@ -53,7 +56,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Group permissions and mutations | `core/group_actions.py` | A direct request from an owner or administrator can change the active group |
 | Model response parsing | `core/response_policy.py` | Control tags never leak into user-visible text |
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
-| Embeddings | `services/embeddings.py` | One lazy model per process with bounded inference concurrency |
+| Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
 | Short context | `utils/context_manager.py`, `services/context_store.py` | Credential-scoped RAM buffer with LRU, per-chat size, chronological merge, and bounded SQLite WAL persistence |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
@@ -71,8 +74,11 @@ It is deliberately bounded and released during shutdown.
 
 The prompt sends up to 12,000 characters of recent chat activity and includes
 stable speaker and reply IDs. It budgets excerpts for older turns before
-expanding newer ones. The chat history tool can search the buffer or retrieve
-the retained text of a message by ID.
+expanding newer ones, refreshes the buffer after parallel retrieval so messages
+arriving during retrieval reach the prompt, and saves recent text and metadata
+(never raw platform objects or media bytes) to `runtime.context.database_path`
+in SQLite WAL mode unless disabled with `null`. The chat history tool can search
+the buffer or retrieve the retained text of a message by ID.
 Speculative preflight uses a shorter transcript and has no tools. The
 `provider.usage` log event records input, cached input, output, and any cached
 output tokens when the provider reports usage, and persists daily totals by

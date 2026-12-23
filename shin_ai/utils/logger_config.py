@@ -53,6 +53,11 @@ def content_preview(text: str) -> str:
     return line[:limit] + ("..." if len(line) > limit else "")
 
 
+def current_log_context() -> dict[str, str]:
+    """Return a shallow copy of the bound log correlation context."""
+    return dict(_log_context.get() or {})
+
+
 @contextmanager
 def bind_log_context(**fields):
     """Attach stable identifiers to all logs emitted in the current task."""

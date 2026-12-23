@@ -10,8 +10,11 @@ import os
 import random
 import re as _re
 import time
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import Context
 from dataclasses import dataclass
+from typing import Any
 
 from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.core.action_executor import (
@@ -35,6 +38,7 @@ from shin_ai.core.response_policy import (
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.usage import capture_provider_execution
+from shin_ai.services.embeddings import interaction_embedding_scope
 from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import get_reply_chain
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
@@ -56,23 +60,149 @@ from shin_ai.utils.context_manager import (
     restore_chat_history,
     seed_chat_history,
 )
-from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
+from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
 from shin_ai.utils.memory import retrieve_familiarity, retrieve_memories, retrieve_named_group_familiarity
 from shin_ai.utils.memory_lookup_filters import normalize_memory_name
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _AdmittedInteraction:
     platform: PlatformAdapter
     message: UnifiedMessage
     trace: RequestTrace
+    queue_wait_ms: int = 0
+    delay_ms: int = 0
+
+
+@dataclass(slots=True)
+class _PendingMemorySave:
+    enqueued_at: float
+    log_context: dict[str, str]
+    kwargs: dict[str, Any]
+    saver: Callable[..., Awaitable[None]]
+
+
+class MemorySaveQueue:
+    """Bounded background worker for post-response long-term memory persistence."""
+
+    def __init__(self, *, max_pending: int, loop: asyncio.AbstractEventLoop) -> None:
+        if max_pending <= 0:
+            raise ValueError("max_pending must be greater than zero")
+        self.max_pending = max_pending
+        self._loop = loop
+        self._queue: deque[_PendingMemorySave] = deque()
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._worker: asyncio.Task[None] | None = None
+        self._accepting = True
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    def submit(self, job: _PendingMemorySave) -> bool:
+        if not self._accepting:
+            return False
+        if len(self._queue) >= self.max_pending:
+            with bind_log_context(**job.log_context):
+                logger.warning(
+                    "Background memory save dropped (reason=queue_full pending=%d)",
+                    len(self._queue),
+                    extra={
+                        "event_name": "memory.save_dropped",
+                        "event_fields": {"reason": "queue_full", "pending": len(self._queue)},
+                    },
+                )
+            return False
+        self._queue.append(job)
+        self._idle.clear()
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.create_task(
+                self._run_worker(), name="shinai-memory-save-worker", context=Context()
+            )
+        return True
+
+    async def _run_worker(self) -> None:
+        while self._queue:
+            job = self._queue.popleft()
+            started = time.monotonic()
+            queue_wait_ms = max(0, round((started - job.enqueued_at) * 1_000))
+            with bind_log_context(**job.log_context):
+                try:
+                    await job.saver(**job.kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.error(
+                        "Background memory save failed (%s)",
+                        type(error).__name__,
+                        exc_info=False,
+                        extra={
+                            "event_name": "memory.save_failed",
+                            "event_fields": {
+                                "error_type": type(error).__name__,
+                                "queue_wait_ms": queue_wait_ms,
+                            },
+                        },
+                    )
+                else:
+                    duration_ms = max(0, round((time.monotonic() - started) * 1_000))
+                    logger.info(
+                        "Background memory save completed — queue_wait_ms=%d duration_ms=%d pending=%d",
+                        queue_wait_ms,
+                        duration_ms,
+                        len(self._queue),
+                        extra={
+                            "event_name": "memory.save_completed",
+                            "event_fields": {
+                                "queue_wait_ms": queue_wait_ms,
+                                "duration_ms": duration_ms,
+                                "pending": len(self._queue),
+                            },
+                        },
+                    )
+                finally:
+                    if not self._queue:
+                        self._idle.set()
+
+    async def wait_idle(self) -> None:
+        await self._idle.wait()
+
+    async def close(self, *, grace_seconds: float = 30.0) -> None:
+        self._accepting = False
+        worker = self._worker
+        if worker is None:
+            self._idle.set()
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(worker), timeout=grace_seconds)
+        except (TimeoutError, asyncio.CancelledError) as error:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            dropped = len(self._queue) + int(worker.cancelled())
+            if dropped:
+                logger.warning(
+                    "Dropped %d pending background memory save(s) during shutdown",
+                    dropped,
+                    extra={
+                        "event_name": "memory.save_dropped",
+                        "event_fields": {"reason": "shutdown_timeout", "dropped": dropped},
+                    },
+                )
+            if isinstance(error, asyncio.CancelledError):
+                raise
+        finally:
+            self._queue.clear()
+            self._worker = None
+            self._idle.set()
 
 
 RequestOutcome = tuple[RequestStatus, str | None]
 
 
 _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
+_memory_save_queue: MemorySaveQueue | None = None
 _shutting_down = False
 _COLD_BACKFILL_LIMIT = 30
 
@@ -181,6 +311,13 @@ async def _claim_event(
         return True, None
 
 
+def _on_interaction_start(
+    payload: _AdmittedInteraction, queue_wait_seconds: float, delay_seconds: float
+) -> None:
+    payload.queue_wait_ms = max(0, round(queue_wait_seconds * 1_000))
+    payload.delay_ms = max(0, round(delay_seconds * 1_000))
+
+
 def _get_interaction_scheduler() -> InteractionScheduler[_AdmittedInteraction]:
     global _interaction_scheduler
     if _interaction_scheduler is None:
@@ -192,8 +329,64 @@ def _get_interaction_scheduler() -> InteractionScheduler[_AdmittedInteraction]:
             job_ttl_seconds=get_settings().runtime.interaction_ttl_seconds,
             on_error=_log_interaction_error,
             on_drop=_record_interaction_drops,
+            on_start=_on_interaction_start,
         )
     return _interaction_scheduler
+
+
+def _get_memory_save_queue() -> MemorySaveQueue:
+    global _memory_save_queue
+    loop = asyncio.get_running_loop()
+    if (
+        _memory_save_queue is None
+        or _memory_save_queue._loop is not loop
+        or not _memory_save_queue._accepting
+    ):
+        _memory_save_queue = MemorySaveQueue(
+            max_pending=get_settings().runtime.memory_save_queue_size,
+            loop=loop,
+        )
+    return _memory_save_queue
+
+
+def _enqueue_interaction_memory_save(*, msg: UnifiedMessage, **kwargs: Any) -> bool:
+    if msg.from_user is None:
+        return False
+    # Keep only the identities needed by the saver. Native messages may retain entire media buffers.
+    kwargs["msg"] = UnifiedMessage(msg.platform, msg.id, msg.chat, msg.from_user)
+    queue = _get_memory_save_queue()
+    return queue.submit(
+        _PendingMemorySave(
+            enqueued_at=time.monotonic(),
+            log_context=current_log_context(),
+            kwargs=kwargs,
+            saver=save_interaction_memory,
+        )
+    )
+
+
+async def wait_for_memory_saves() -> None:
+    """Await completion of queued background memory saves (used by tests/drain)."""
+    queue = _memory_save_queue
+    if queue is not None and queue._loop is asyncio.get_running_loop():
+        await queue.wait_idle()
+
+
+async def shutdown_memory_save_queue(*, grace_seconds: float | None = None) -> None:
+    """Drain queued post-response memory saves before closing embeddings and Chroma."""
+    global _memory_save_queue
+    queue = _memory_save_queue
+    _memory_save_queue = None
+    if queue is None:
+        return
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if queue._loop is not running_loop:
+        return
+    grace = get_settings().runtime.shutdown_grace_seconds if grace_seconds is None else grace_seconds
+    await queue.close(grace_seconds=grace)
 
 
 async def shutdown_interaction_scheduler() -> None:
@@ -261,18 +454,36 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
     with bind_log_context(**_message_log_context(platform, msg, payload.trace.request_id)):
         reset_request_context()
         started = time.monotonic()
+        logger.info(
+            "Interaction started — queue_wait_ms=%d delay_ms=%d",
+            payload.queue_wait_ms,
+            payload.delay_ms,
+            extra={
+                "event_name": "interaction.started",
+                "event_fields": {
+                    "queue_wait_ms": payload.queue_wait_ms,
+                    "delay_ms": payload.delay_ms,
+                },
+            },
+        )
         try:
             await track_request(payload.trace, "running")
             status, reason = await _run_interaction(platform, msg)
             duration_ms = round((time.monotonic() - started) * 1_000)
             logger.info(
-                "Interaction finished (status=%s reason=%s duration_ms=%d)",
+                "Interaction finished (status=%s reason=%s queue_wait_ms=%d duration_ms=%d)",
                 status,
                 reason or "-",
+                payload.queue_wait_ms,
                 duration_ms,
                 extra={
                     "event_name": "interaction.finished",
-                    "event_fields": {"status": status, "reason": reason, "duration_ms": duration_ms},
+                    "event_fields": {
+                        "status": status,
+                        "reason": reason,
+                        "queue_wait_ms": payload.queue_wait_ms,
+                        "duration_ms": duration_ms,
+                    },
                 },
             )
             await track_request(payload.trace, status, reason)
@@ -287,6 +498,31 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
             raise
         finally:
             reset_request_context()
+
+
+async def _timed(awaitable: Awaitable[Any]) -> tuple[Any, int]:
+    started = time.monotonic()
+    result = await awaitable
+    return result, max(0, round((time.monotonic() - started) * 1_000))
+
+
+async def _optional_retrieval(stage: str, lookup: Awaitable[str]) -> tuple[str, int]:
+    timeout = get_settings().runtime.context_lookup_timeout_seconds
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(timeout):
+            return await _timed(lookup)
+    except TimeoutError:
+        logger.warning(
+            "Skipping slow %s retrieval after %.1fs",
+            stage,
+            timeout,
+            extra={
+                "event_name": "context.lookup_timeout",
+                "event_fields": {"stage": stage, "timeout_seconds": timeout},
+            },
+        )
+        return "", round((time.monotonic() - started) * 1000)
 
 
 async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> RequestOutcome:
@@ -320,34 +556,81 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
         return "skipped", "trivial_message"
 
-    prompt = extract_prompt(msg)
-    await _hydrate_cold_context(platform, msg)
-    if _should_use_speculative_reply(msg):
-        preflight_stats = _safe_recent_context(platform, msg, max_chars=2_000, max_messages=6)
-        if not await _passes_speculative_preflight(msg, prompt, preflight_stats.rendered):
-            return "skipped", "speculative_preflight"
+    with interaction_embedding_scope():
+        prompt = extract_prompt(msg)
+        _, hydrate_ms = await _timed(_hydrate_cold_context(platform, msg))
+        if _should_use_speculative_reply(msg):
+            preflight_stats = _safe_recent_context(platform, msg, max_chars=2_000, max_messages=6)
+            if not await _passes_speculative_preflight(msg, prompt, preflight_stats.rendered):
+                return "skipped", "speculative_preflight"
 
-    context_stats = _safe_recent_context(platform, msg)
-    reply_text = await _get_reply_chain_text(platform, msg, context_stats.complete_ids)
-    style_examples, social_context, memory, runtime_context = await asyncio.gather(
-        _get_style_examples(prompt),
-        get_social_context(msg, reply_text),
-        _get_memory_section(prompt, msg),
-        _build_runtime_context(platform, msg),
-    )
-    return await _execute_frozen_message(
-        platform=platform,
-        msg=msg,
-        prompt=prompt,
-        reply_text=reply_text,
-        recent_context_section=context_stats.rendered,
-        style_examples=style_examples,
-        social_context_section=social_context,
-        memory_section=memory,
-        runtime_context=runtime_context,
-        target_instructions=_build_target_instructions(msg),
-        context_stats=context_stats,
-    )
+        retrieval_started = time.monotonic()
+        initial_context_stats = _safe_recent_context(platform, msg)
+        reply_text, reply_chain_ms = await _timed(
+            _get_reply_chain_text(platform, msg, initial_context_stats.complete_ids)
+        )
+        (
+            (style_examples, style_ms),
+            (social_context, social_ms),
+            (memory, memory_ms),
+            (runtime_context, runtime_ms),
+        ) = await asyncio.gather(
+            _optional_retrieval("style", _get_style_examples(prompt)),
+            _timed(get_social_context(msg, reply_text)),
+            _optional_retrieval("memory", _get_memory_section(prompt, msg)),
+            _timed(_build_runtime_context(platform, msg)),
+        )
+        context_stats = _safe_recent_context(platform, msg, fallback=initial_context_stats)
+        context_refreshed = context_stats.rendered != initial_context_stats.rendered
+        if (
+            context_refreshed
+            and reply_parent_id(msg) is not None
+            and not (initial_context_stats.complete_ids <= context_stats.complete_ids)
+        ):
+            reply_text, extra_reply_ms = await _timed(
+                _get_reply_chain_text(platform, msg, context_stats.complete_ids)
+            )
+            reply_chain_ms += extra_reply_ms
+
+        total_retrieval_ms = max(0, round((time.monotonic() - retrieval_started) * 1_000))
+        logger.info(
+            "Context retrieved — total_ms=%d hydrate_ms=%d reply_chain_ms=%d "
+            "style_ms=%d social_ms=%d memory_ms=%d runtime_ms=%d refreshed=%s",
+            total_retrieval_ms,
+            hydrate_ms,
+            reply_chain_ms,
+            style_ms,
+            social_ms,
+            memory_ms,
+            runtime_ms,
+            context_refreshed,
+            extra={
+                "event_name": "context.retrieved",
+                "event_fields": {
+                    "total_ms": total_retrieval_ms,
+                    "hydrate_ms": hydrate_ms,
+                    "reply_chain_ms": reply_chain_ms,
+                    "style_ms": style_ms,
+                    "social_ms": social_ms,
+                    "memory_ms": memory_ms,
+                    "runtime_ms": runtime_ms,
+                    "refreshed": context_refreshed,
+                },
+            },
+        )
+        return await _execute_frozen_message(
+            platform=platform,
+            msg=msg,
+            prompt=prompt,
+            reply_text=reply_text,
+            recent_context_section=context_stats.rendered,
+            style_examples=style_examples,
+            social_context_section=social_context,
+            memory_section=memory,
+            runtime_context=runtime_context,
+            target_instructions=_build_target_instructions(msg),
+            context_stats=context_stats,
+        )
 
 
 async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
@@ -441,6 +724,7 @@ def _safe_recent_context(
     *,
     max_chars: int | None = None,
     max_messages: int | None = None,
+    fallback: RecentContextStats | None = None,
 ) -> RecentContextStats:
     kwargs: dict = {
         "coordination_scope": platform.coordination_scope,
@@ -452,6 +736,8 @@ def _safe_recent_context(
         return get_recent_context_with_stats(msg.platform, msg.chat.id, msg.id, **kwargs)
     except Exception as error:
         logger.warning("Short-term context unavailable: %s", error)
+        if fallback is not None:
+            return fallback
         return RecentContextStats(
             rendered="",
             complete_ids=set(),
@@ -851,17 +1137,20 @@ async def _execute_frozen_message(
         await stop_typing(typing_session)
         typing_session = None
 
-        await save_interaction_memory(
-            platform=platform.platform_name,
-            msg=msg,
-            messages=sent_messages,
-            completed_actions=action_result.completed_actions,
-            original_prompt=prompt,
-            reply_text=reply_text,
-            trigger=_direct_trigger(msg)
-            or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
-        )
         if sent_messages or action_result.completed_actions:
+            _enqueue_interaction_memory_save(
+                platform=platform.platform_name,
+                msg=msg,
+                messages=sent_messages,
+                completed_actions=action_result.completed_actions,
+                original_prompt=prompt,
+                reply_text=reply_text,
+                trigger=_direct_trigger(msg)
+                or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
+            )
+            # Yield once so fast/in-memory savers can begin immediately while slow
+            # embedding and vector writes continue asynchronously in the background.
+            await asyncio.sleep(0)
             return "delivered", "partial_delivery" if delivery_failed else None
         if delivery_failed:
             return "failed", "delivery_failed"

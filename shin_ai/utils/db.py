@@ -47,6 +47,14 @@ def get_chroma_client():
     return _client
 
 
+async def collection_count(collection) -> int | None:
+    """Return a Chroma collection's document count off the event loop, or None if unavailable."""
+    count_fn = getattr(collection, "count", None)
+    if not callable(count_fn):
+        return None
+    return int(await asyncio.to_thread(count_fn))
+
+
 async def close_chroma_client() -> None:
     global _client
     with _client_lock:

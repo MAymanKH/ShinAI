@@ -91,3 +91,118 @@ def test_cancelled_inference_keeps_its_slot_until_native_work_finishes() -> None
         await service.close()
 
     asyncio.run(scenario())
+
+
+def test_interaction_scope_shares_normalized_queries_concurrently_and_excludes_passages_and_replies(
+    caplog,
+) -> None:
+    from shin_ai.services.embeddings import interaction_embedding_scope
+
+    async def scenario() -> None:
+        model = _FakeModel()
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def offload(function, *args):
+            if args == ("query: who built you",):
+                started.set()
+                await release.wait()
+            return function(*args)
+
+        configured_threads: list[int | None] = []
+        service = EmbeddingService(
+            "fake",
+            max_concurrency=2,
+            cpu_threads=3,
+            model_factory=lambda _name: model,
+            offload=offload,
+            configure_threads=configured_threads.append,
+        )
+
+        with caplog.at_level("INFO", logger="shin_ai"):
+            with interaction_embedding_scope():
+                t1 = asyncio.create_task(service.encode("query:  who   built you "))
+                t2 = asyncio.create_task(service.encode("query: who built you"))
+                await started.wait()
+                release.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                assert r1 == "query: who built you"
+                assert r2 == "query: who built you"
+                # Cached hit after completion does not re-encode.
+                r3 = await service.encode("query: who\tbuilt\nyou")
+                assert r3 == "query: who built you"
+                assert model.calls == 1
+
+                # Different reply chain query does NOT collide.
+                r_reply = await service.encode("query: who built you Earlier reply: hi")
+                assert r_reply == "query: who built you Earlier reply: hi"
+                assert model.calls == 2
+
+                # Passages are NEVER cached/shared.
+                await service.encode_background("passage: secret text")
+                await service.encode_background("passage: secret text")
+                assert model.calls == 4
+
+        assert configured_threads == [3]
+        completed = [
+            rec for rec in caplog.records if getattr(rec, "event_name", None) == "embedding.completed"
+        ]
+        assert len(completed) == 4
+        assert all("wait_ms" in rec.event_fields and "infer_ms" in rec.event_fields for rec in completed)
+        assert all("secret text" not in rec.getMessage() for rec in completed)
+        assert all("who built you" not in rec.getMessage() for rec in completed)
+        await service.close()
+
+    asyncio.run(scenario())
+
+
+def test_shared_query_cancellation_safety_and_interactive_priority() -> None:
+    from shin_ai.services.embeddings import interaction_embedding_scope
+
+    async def scenario() -> None:
+        model = _FakeModel()
+        first_started = asyncio.Event()
+        first_release = asyncio.Event()
+        order: list[str] = []
+
+        async def offload(function, *args):
+            text = args[0]
+            order.append(text)
+            if text == "query: shared":
+                first_started.set()
+                await first_release.wait()
+            return function(*args)
+
+        service = EmbeddingService(
+            "fake",
+            max_concurrency=1,
+            model_factory=lambda _name: model,
+            offload=offload,
+            configure_threads=lambda _n: None,
+        )
+
+        # Cancelling one waiter leaves the shared query running for the surviving waiter,
+        # while interactive queries preempt queued background saves.
+        with interaction_embedding_scope():
+            w1 = asyncio.create_task(service.encode("query: shared"))
+            w2 = asyncio.create_task(service.encode("query:  shared "))
+            await first_started.wait()
+
+            bg = asyncio.create_task(service.encode_background("passage: bg-save"))
+            await asyncio.sleep(0)
+            interactive = asyncio.create_task(service.encode("query: urgent"))
+            await asyncio.sleep(0)
+
+            w1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await w1
+
+            first_release.set()
+            assert await w2 == "query: shared"
+            assert await interactive == "query: urgent"
+            assert await bg == "passage: bg-save"
+
+        assert order == ["query: shared", "query: urgent", "passage: bg-save"]
+        await service.close()
+
+    asyncio.run(scenario())

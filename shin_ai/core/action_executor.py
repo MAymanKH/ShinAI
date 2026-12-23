@@ -502,54 +502,51 @@ async def save_interaction_memory(
         )
         return
 
-    try:
-        if memory_saver is None:
-            from shin_ai.utils.memory import save_memory as memory_saver
+    if memory_saver is None:
+        from shin_ai.utils.memory import save_memory as memory_saver
 
-        short_context = reply_text.strip()
+    short_context = reply_text.strip()
 
-        mem_parts = list(messages)  # text messages first
-        deliveries = {"text"} if any(messages) else set()
+    mem_parts = list(messages)  # text messages first
+    deliveries = {"text"} if any(messages) else set()
 
-        for action in completed_actions:
-            action_type = action.get("type")
-            if action_type in {"reaction", "sticker", "moderation", "group"}:
-                deliveries.add(action_type)
-            if action_type == "reaction":
-                mem_parts.append(f"[Reacted: {action.get('emoji', '')}]")
-            elif action_type == "sticker":
-                sid = action.get("sticker_id", "")
-                if platform == "whatsapp":
-                    desc = WHATSAPP_STICKER_TO_DESCRIPTION.get(sid, "Unknown Sticker")
-                else:
-                    desc = TELEGRAM_STICKER_TO_DESCRIPTION.get(sid, "Unknown Sticker")
-                mem_parts.append(f"[Sent Sticker: {desc}]")
-            elif action_type == "group":
-                mem_parts.append(f"[Group action: {action['action']}]")
-            elif action_type == "moderation":
-                target = action.get("target_username") or "the reply target"
-                mem_parts.append(f"[Action: {action.get('action', '')} on {target}]")
+    for action in completed_actions:
+        action_type = action.get("type")
+        if action_type in {"reaction", "sticker", "moderation", "group"}:
+            deliveries.add(action_type)
+        if action_type == "reaction":
+            mem_parts.append(f"[Reacted: {action.get('emoji', '')}]")
+        elif action_type == "sticker":
+            sid = action.get("sticker_id", "")
+            if platform == "whatsapp":
+                desc = WHATSAPP_STICKER_TO_DESCRIPTION.get(sid, "Unknown Sticker")
+            else:
+                desc = TELEGRAM_STICKER_TO_DESCRIPTION.get(sid, "Unknown Sticker")
+            mem_parts.append(f"[Sent Sticker: {desc}]")
+        elif action_type == "group":
+            mem_parts.append(f"[Group action: {action['action']}]")
+        elif action_type == "moderation":
+            target = action.get("target_username") or "the reply target"
+            mem_parts.append(f"[Action: {action.get('action', '')} on {target}]")
 
-        final_memory = " ".join(part for part in mem_parts if part)
+    final_memory = " ".join(part for part in mem_parts if part)
 
-        await memory_saver(
-            platform=platform,
-            user_id=msg.from_user.id,
-            username=msg.from_user.username,
-            display_name=msg.from_user.full_name,
-            prompt=original_prompt,
-            response=final_memory,
-            context=short_context,
-            chat_id=msg.chat.id,
-            chat_title=msg.chat.title or "Private Chat",
-            chat_type=msg.chat.type,
-            guild_id=msg.chat.guild_id,
-            guild_name=msg.chat.guild_name,
-            trigger=trigger,
-            deliveries=",".join(sorted(deliveries)),
-        )
-    except Exception as e:
-        logger.error("Failed to save long-term memory: %s", e)
+    await memory_saver(
+        platform=platform,
+        user_id=msg.from_user.id,
+        username=msg.from_user.username,
+        display_name=msg.from_user.full_name,
+        prompt=original_prompt,
+        response=final_memory,
+        context=short_context,
+        chat_id=msg.chat.id,
+        chat_title=msg.chat.title or "Private Chat",
+        chat_type=msg.chat.type,
+        guild_id=msg.chat.guild_id,
+        guild_name=msg.chat.guild_name,
+        trigger=trigger,
+        deliveries=",".join(sorted(deliveries)),
+    )
 
 
 # ---------------------------------------------------------------------------

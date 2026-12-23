@@ -15,6 +15,7 @@ Payload = TypeVar("Payload")
 Handler = Callable[[Payload], Awaitable[None]]
 ErrorHandler = Callable[[Payload, BaseException], None]
 DropHandler = Callable[[Sequence[Payload], str], Awaitable[None]]
+StartHandler = Callable[[Payload, float, float], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +31,7 @@ class _Job[Payload]:
     sequence: int
     chat_key: Hashable
     payload: Payload
+    submitted_at: float
     ready_at: float
     expires_at: float
 
@@ -53,6 +55,7 @@ class InteractionScheduler[Payload]:
         job_ttl_seconds: float,
         on_error: ErrorHandler[Payload] | None = None,
         on_drop: DropHandler[Payload] | None = None,
+        on_start: StartHandler[Payload] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if min(max_concurrent, max_pending, per_chat_limit) <= 0:
@@ -64,6 +67,7 @@ class InteractionScheduler[Payload]:
         self.job_ttl_seconds = job_ttl_seconds
         self._on_error = on_error
         self._on_drop = on_drop
+        self._on_start = on_start
         self._clock = clock
 
         self._condition = asyncio.Condition()
@@ -136,6 +140,7 @@ class InteractionScheduler[Payload]:
                 sequence=next(self._sequence),
                 chat_key=chat_key,
                 payload=payload,
+                submitted_at=now,
                 # Delay the first message in a chat burst, then drain that
                 # chat in order, matching the bot's existing behavior.
                 ready_at=ready_at,
@@ -216,10 +221,15 @@ class InteractionScheduler[Payload]:
 
     async def _run_job(self, job: _Job[Payload]) -> None:
         try:
-            if self._clock() > job.expires_at:
+            started_at = self._clock()
+            if started_at > job.expires_at:
                 if self._on_drop:
                     await self._on_drop((job.payload,), "interaction_expired")
                 return
+            if self._on_start:
+                queue_wait = max(0.0, started_at - job.ready_at)
+                delay = max(0.0, job.ready_at - job.submitted_at)
+                self._on_start(job.payload, queue_wait, delay)
             await self._handler(job.payload)
         except asyncio.CancelledError:
             raise

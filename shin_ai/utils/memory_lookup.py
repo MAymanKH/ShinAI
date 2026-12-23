@@ -11,6 +11,7 @@ import time
 
 from shin_ai.services.embeddings import get_embedding_service
 from shin_ai.settings import get_settings
+from shin_ai.utils.db import collection_count
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory import _get_memory_collection
 from shin_ai.utils.memory_lookup_filters import (
@@ -319,13 +320,22 @@ async def _lookup_with_keywords(
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
 
-    query_emb = await get_embedding_service().encode(f"query: {keywords}")
+    normalized = " ".join((keywords or "").split())
+    if not normalized:
+        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
+    collection = await asyncio.to_thread(_get_memory_collection)
+    count = await collection_count(collection)
+    if count is not None and count <= 0:
+        return []
+
+    query_emb = await get_embedding_service().encode(f"query: {normalized}")
     query_emb_list = query_emb.tolist()
+    n_results = min(limit * 3, count) if count is not None else limit * 3
     results = await asyncio.to_thread(
-        _get_memory_collection().query,
+        collection.query,
         query_embeddings=[query_emb_list],
         where=where_filter,
-        n_results=limit * 3,
+        n_results=n_results,
         include=["documents", "distances", "embeddings", "metadatas"],
     )
     docs = results.get("documents", [[]])[0]

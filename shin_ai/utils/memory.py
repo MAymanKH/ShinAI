@@ -3,10 +3,10 @@ import time
 import uuid
 from datetime import datetime
 
-from shin_ai.services.embeddings import get_embedding_service
+from shin_ai.services.embeddings import encode_embedding, get_embedding_service
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import normalize_chat_id
-from shin_ai.utils.db import get_chroma_client
+from shin_ai.utils.db import collection_count, get_chroma_client
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import (
     fetch_newest_memories,
@@ -49,99 +49,112 @@ async def save_memory(
     """
     Saves a user-bot interaction to the vector database.
     """
-    try:
-        if not response or not prompt:
-            return
+    if not response or not prompt:
+        return
+    started = time.monotonic()
 
-        # Get formatted timestamp
-        now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    # Get formatted timestamp
+    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
-        # Format the memory text.
-        speaker = display_name or username or str(user_id)
-        if (
-            username
-            and display_name
-            and normalize_memory_name(username) != normalize_memory_name(display_name)
-        ):
-            speaker = f"{display_name} (@{username.lstrip('@')})"
-        if context:
-            # If there is context (previous reply), include it so the memory stands on its own
-            memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}\nContext: {context}"
-        else:
-            memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
+    # Format the memory text.
+    speaker = display_name or username or str(user_id)
+    if username and display_name and normalize_memory_name(username) != normalize_memory_name(display_name):
+        speaker = f"{display_name} (@{username.lstrip('@')})"
+    if context:
+        # If there is context (previous reply), include it so the memory stands on its own
+        memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}\nContext: {context}"
+    else:
+        memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
 
-        # Clean up reaction responses for better reading in future
-        if response.startswith("react:"):
-            reaction = response.split(":")[1]
-            memory_text = f"User ({speaker}) said: {prompt}\nBot reacted with: {reaction}"
-        elif response.startswith("sticker:"):
-            memory_text = f"User ({speaker}) said: {prompt}\nBot sent a sticker."
+    # Clean up reaction responses for better reading in future
+    if response.startswith("react:"):
+        reaction = response.split(":")[1]
+        memory_text = f"User ({speaker}) said: {prompt}\nBot reacted with: {reaction}"
+    elif response.startswith("sticker:"):
+        memory_text = f"User ({speaker}) said: {prompt}\nBot sent a sticker."
 
-        # Add timestamp and chat title to the readable memory text
-        chat_prefix = (
-            f" [Chat: {chat_title} on {platform.title()}]"
-            if chat_title
-            else f" [Platform: {platform.title()}]"
-        )
-        memory_text = f"[{now_str}]{chat_prefix}\n{memory_text}"
+    # Add timestamp and chat title to the readable memory text
+    chat_prefix = (
+        f" [Chat: {chat_title} on {platform.title()}]" if chat_title else f" [Platform: {platform.title()}]"
+    )
+    memory_text = f"[{now_str}]{chat_prefix}\n{memory_text}"
 
-        # Metadata for filtering/context
-        meta = {
-            "platform": platform,
-            "user_id": str(user_id),
-            "timestamp": int(time.time()),
-            "date_string": now_str,
-            "type": "conversation",
-        }
-        if username:
-            meta["username"] = username
-            meta["username_normalized"] = normalize_memory_name(username)
-        if display_name:
-            display_norm = normalize_memory_name(display_name)
-            meta["display_name_normalized"] = display_norm
-            parts = display_norm.split()
-            if len(parts) > 1:
-                meta["first_name_normalized"] = parts[0]
-        if chat_id:
-            meta["chat_id"] = normalize_chat_id(platform, chat_id)
-        if chat_title:
-            meta["chat_title"] = chat_title
-            meta["chat_title_normalized"] = normalize_memory_name(chat_title)
-        if chat_type:
-            meta["chat_type"] = chat_type.upper()
-        if guild_id:
-            meta["guild_id"] = str(guild_id)
-        if guild_name:
-            meta["guild_name"] = guild_name
-        if trigger:
-            meta["trigger"] = trigger
-        if deliveries:
-            meta["deliveries"] = deliveries
+    # Metadata for filtering/context
+    meta = {
+        "platform": platform,
+        "user_id": str(user_id),
+        "timestamp": int(time.time()),
+        "date_string": now_str,
+        "type": "conversation",
+    }
+    if username:
+        meta["username"] = username
+        meta["username_normalized"] = normalize_memory_name(username)
+    if display_name:
+        display_norm = normalize_memory_name(display_name)
+        meta["display_name_normalized"] = display_norm
+        parts = display_norm.split()
+        if len(parts) > 1:
+            meta["first_name_normalized"] = parts[0]
+    if chat_id:
+        meta["chat_id"] = normalize_chat_id(platform, chat_id)
+    if chat_title:
+        meta["chat_title"] = chat_title
+        meta["chat_title_normalized"] = normalize_memory_name(chat_title)
+    if chat_type:
+        meta["chat_type"] = chat_type.upper()
+    if guild_id:
+        meta["guild_id"] = str(guild_id)
+    if guild_name:
+        meta["guild_name"] = guild_name
+    if trigger:
+        meta["trigger"] = trigger
+    if deliveries:
+        meta["deliveries"] = deliveries
 
-        # Unique Memory ID
-        mem_id = str(uuid.uuid4())
+    # Unique Memory ID
+    mem_id = str(uuid.uuid4())
 
-        # Create embedding.
-        # Only the interaction itself is embedded. The timestamp/chat header is
-        # identical across every memory, so including it pulls all documents
-        # toward each other and measurably flattens retrieval separation --
-        # time and chat are filterable through metadata instead.
-        # E5 requires the "passage: " prefix for stored documents.
-        searchable_text = f"passage: User ({speaker}) said: {prompt}\nBot replied: {response}"
-        # Off-thread to avoid blocking event loop
-        embedding_tensor = await get_embedding_service().encode(searchable_text)
-        embedding = embedding_tensor.tolist()
+    # Create embedding.
+    # Only the interaction itself is embedded. The timestamp/chat header is
+    # identical across every memory, so including it pulls all documents
+    # toward each other and measurably flattens retrieval separation --
+    # time and chat are filterable through metadata instead.
+    # E5 requires the "passage: " prefix for stored documents.
+    searchable_text = f"passage: User ({speaker}) said: {prompt}\nBot replied: {response}"
+    # Off-thread to avoid blocking event loop; background priority yields to interactive queries.
+    embed_started = time.monotonic()
+    embedding_tensor = await encode_embedding(get_embedding_service(), searchable_text, background=True)
+    embed_ms = max(0, round((time.monotonic() - embed_started) * 1_000))
+    embedding = embedding_tensor.tolist()
 
-        await asyncio.to_thread(
-            _get_memory_collection().add,
-            ids=[mem_id],
-            documents=[memory_text],
-            embeddings=[embedding],
-            metadatas=[meta],
-        )
-        logger.debug("Memory saved for user %s (chat=%s platform=%s)", username, chat_id, platform)
-    except Exception as e:
-        logger.error("Failed to save memory for user %s: %s", username, e, exc_info=True)
+    write_started = time.monotonic()
+    collection = await asyncio.to_thread(_get_memory_collection)
+    await asyncio.to_thread(
+        collection.add,
+        ids=[mem_id],
+        documents=[memory_text],
+        embeddings=[embedding],
+        metadatas=[meta],
+    )
+    write_ms = max(0, round((time.monotonic() - write_started) * 1_000))
+    duration_ms = max(0, round((time.monotonic() - started) * 1_000))
+    logger.info(
+        "Memory saved — platform=%s embed_ms=%d write_ms=%d duration_ms=%d",
+        platform,
+        embed_ms,
+        write_ms,
+        duration_ms,
+        extra={
+            "event_name": "memory.saved",
+            "event_fields": {
+                "platform": platform,
+                "embed_ms": embed_ms,
+                "write_ms": write_ms,
+                "duration_ms": duration_ms,
+            },
+        },
+    )
 
 
 # Memory Retrieval
@@ -278,15 +291,24 @@ async def _rank_diverse(query_embedding: list, documents: list, embeddings: list
 async def retrieve_memories(query: str, *, platform: str, chat_id: int | str, limit: int = 4):
     """Retrieve semantically relevant past interactions for the current chat."""
     try:
+        normalized = " ".join((query or "").split())
+        if not normalized or limit <= 0:
+            return []
+        collection = await asyncio.to_thread(_get_memory_collection)
+        count = await collection_count(collection)
+        if count is not None and count <= 0:
+            return []
+
         # E5 requires "query: " prefix for search queries, off-thread
-        query_emb_tensor = await get_embedding_service().encode(f"query: {query}")
+        query_emb_tensor = await get_embedding_service().encode(f"query: {normalized}")
         query_emb = query_emb_tensor.tolist()
 
         # Fetch a large pool for MMR deduplication
+        n_results = min(20, count) if count is not None else 20
         results = await asyncio.to_thread(
-            _get_memory_collection().query,
+            collection.query,
             query_embeddings=[query_emb],
-            n_results=20,
+            n_results=n_results,
             where=memory_chat_filter(platform, chat_id),
             include=["documents", "distances", "embeddings"],
         )

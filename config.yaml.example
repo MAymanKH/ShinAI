@@ -153,6 +153,8 @@ embedding:
   model: intfloat/multilingual-e5-large
   max_concurrency: 1
   batch_size: 16
+  # Max PyTorch CPU threads for embedding inference (set to null to keep PyTorch's default).
+  cpu_threads: 2
 
 # Embedded mode is for one process. Concurrent bot processes that must share
 # long-term memory should connect to the same separately-running Chroma server.
@@ -176,8 +178,10 @@ runtime:
   shutdown_grace_seconds: 30
   # Never let a stuck platform presence request hold response cleanup forever.
   typing_action_timeout_seconds: 2
-  # Seconds per platform context lookup.
+  # Seconds per platform lookup or automatic style, social, or memory retrieval stage.
   context_lookup_timeout_seconds: 5
+  # Bounded background queue for post-response long-term memory persistence.
+  memory_save_queue_size: 256
   # Native Discord/WhatsApp message objects can be large; keep only recent items.
   platform_message_cache_size: 500
   # Image/static-sticker bounds apply before media is retained for model calls.
