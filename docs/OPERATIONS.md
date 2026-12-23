@@ -101,6 +101,17 @@ If memory still grows continuously after traffic stops, check these first:
 5. Compare each process separately; SQLite coordination does not combine their
    RSS values or model allocations.
 
+## Recent chat history
+
+The SQLite context database stores message text in plain text, including
+messages that never triggered a reply. Restrict access to the database and
+its WAL files. The bot filters expired records on read and prunes them on
+writes. Retention starts when a message is recorded locally. Disabling
+persistence stops future reads and writes and leaves existing files in place.
+
+WhatsApp caches group information for 30 seconds for prompt context. Action
+handlers fetch fresh roles before checking permissions.
+
 ## Inspect local requests
 
 Run the tracker from the repository with the same configuration as the bot.

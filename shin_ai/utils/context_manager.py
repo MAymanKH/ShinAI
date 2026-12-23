@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
+from shin_ai.services.context_store import load_persisted_chat_entries, persist_chat_entries
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key
 
@@ -21,6 +22,7 @@ class _ChatContext:
     next_seq: int = 0
     render_anchor: int = 0
     hydrated: bool = False
+    store_loaded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +34,27 @@ class RecentContextStats:
     excerpted_messages: int
     render_anchor: int
     chars: int
+
+
+def _numeric_msg_id(entry: dict) -> int | None:
+    if entry.get("platform") == "whatsapp":
+        return None
+    msg_id = entry.get("msg_id")
+    if isinstance(msg_id, bool) or msg_id is None:
+        return None
+    if isinstance(msg_id, int):
+        return msg_id
+    if isinstance(msg_id, str) and msg_id.isdigit():
+        return int(msg_id)
+    return None
+
+
+def _entry_timestamp(entry: dict) -> float:
+    raw = entry.get("timestamp")
+    try:
+        return float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class ContextBuffer:
@@ -76,6 +99,17 @@ class ContextBuffer:
         text = stored_entry.get("text")
         if isinstance(text, str) and len(text) > self.max_text_chars:
             stored_entry["text"] = text[: self.max_text_chars]
+        msg_id = stored_entry.get("msg_id")
+        if msg_id is not None:
+            target_id = str(msg_id)
+            for idx, (existing_seq, existing_entry) in enumerate(context.messages):
+                existing_id = existing_entry.get("msg_id")
+                if existing_id is not None and str(existing_id) == target_id:
+                    context.messages[idx] = (existing_seq, stored_entry)
+                    context.last_access = now
+                    self._chats.move_to_end(chat_key)
+                    self._prune(now)
+                    return
         seq = context.next_seq
         context.next_seq += 1
         context.messages.append((seq, stored_entry))
@@ -127,7 +161,27 @@ class ContextBuffer:
         self._chats.move_to_end(chat_key)
         self._prune(now)
 
-    def prepend_missing(self, chat_key: str, entries: list[dict]) -> int:
+    def is_store_loaded(self, chat_key: str) -> bool:
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        return bool(context and context.store_loaded)
+
+    def mark_store_loaded(self, chat_key: str) -> None:
+        now = self._clock()
+        self._prune(now)
+        context = self._chats.get(chat_key)
+        if context is None:
+            context = _ChatContext(deque(maxlen=self.messages_per_chat), now, store_loaded=True)
+            self._chats[chat_key] = context
+        else:
+            context.store_loaded = True
+            context.last_access = now
+        self._chats.move_to_end(chat_key)
+        self._prune(now)
+
+    def merge_history(self, chat_key: str, entries: list[dict]) -> int:
+        """Merge chronological backfilled/restored entries with live items without losing live content."""
         if not entries:
             return 0
         now = self._clock()
@@ -137,36 +191,107 @@ class ContextBuffer:
             context = _ChatContext(deque(maxlen=self.messages_per_chat), now)
             self._chats[chat_key] = context
 
-        existing_items = [entry for _, entry in context.messages]
-        existing_ids = {
-            str(entry.get("msg_id")) for entry in existing_items if entry.get("msg_id") is not None
-        }
-        to_prepend: list[dict] = []
-        for entry in entries:
+        existing_sequenced = list(context.messages)
+        existing_items = [entry for _, entry in existing_sequenced]
+        existing_by_id: dict[str, tuple[int, dict]] = {}
+        for idx, entry in enumerate(existing_items):
             msg_id = entry.get("msg_id")
-            if msg_id is not None and str(msg_id) in existing_ids:
-                continue
+            if msg_id is not None and str(msg_id) not in existing_by_id:
+                existing_by_id[str(msg_id)] = (idx, entry)
+
+        incoming_dedup: list[tuple[int, dict]] = []
+        incoming_pos_by_id: dict[str, int] = {}
+        seen_incoming_ids: set[str] = set()
+        for inc_idx, entry in enumerate(entries):
+            msg_id = entry.get("msg_id")
+            id_key = str(msg_id) if msg_id is not None else None
+            if id_key is not None:
+                if id_key in seen_incoming_ids:
+                    continue
+                seen_incoming_ids.add(id_key)
+                incoming_pos_by_id[id_key] = inc_idx
+                if id_key in existing_by_id:
+                    continue
             stored = dict(entry)
             text = stored.get("text")
             if isinstance(text, str) and len(text) > self.max_text_chars:
                 stored["text"] = text[: self.max_text_chars]
-            if msg_id is not None:
-                existing_ids.add(str(msg_id))
-            to_prepend.append(stored)
+            incoming_dedup.append((inc_idx, stored))
 
-        if not to_prepend:
+        if not incoming_dedup:
+            context.last_access = now
+            self._chats.move_to_end(chat_key)
+            self._prune(now)
             return 0
 
-        combined = (to_prepend + existing_items)[-self.messages_per_chat :]
+        # Build tagged candidate pool: (entry, is_new, rank_group, rank_index)
+        candidates: list[tuple[dict, bool, int, int]] = []
+        for inc_idx, stored in incoming_dedup:
+            candidates.append((stored, True, 0, inc_idx))
+        for exist_idx, entry in enumerate(existing_items):
+            msg_id = entry.get("msg_id")
+            id_key = str(msg_id) if msg_id is not None else None
+            if id_key is not None and id_key in incoming_pos_by_id:
+                candidates.append((entry, False, 0, incoming_pos_by_id[id_key]))
+            else:
+                candidates.append((entry, False, 1, exist_idx))
+
+        numeric_ids = [_numeric_msg_id(item[0]) for item in candidates]
+        if all(num is not None for num in numeric_ids):
+            ordered = [
+                candidate
+                for _, candidate in sorted(
+                    zip(numeric_ids, candidates, strict=True),
+                    key=lambda pair: (pair[0], pair[1][2], pair[1][3]),
+                )
+            ]
+        else:
+            ordered = sorted(
+                candidates,
+                key=lambda item: (_entry_timestamp(item[0]), item[2], item[3]),
+            )
+
+        retained = ordered[-self.messages_per_chat :]
+        added_count = sum(1 for _, is_new, _, _ in retained if is_new)
+        combined = [entry for entry, _, _, _ in retained]
+
+        if added_count == 0 and combined == existing_items:
+            context.last_access = now
+            self._chats.move_to_end(chat_key)
+            self._prune(now)
+            return 0
+
+        new_anchor = 0
+        if context.render_anchor > 0 and existing_sequenced:
+            anchor_entry = next(
+                (entry for seq, entry in existing_sequenced if seq >= context.render_anchor),
+                None,
+            )
+            if anchor_entry is not None:
+                anchor_id = anchor_entry.get("msg_id")
+                anchor_id_key = str(anchor_id) if anchor_id is not None else None
+                for idx, entry in enumerate(combined):
+                    if entry is anchor_entry or (
+                        anchor_id_key is not None
+                        and entry.get("msg_id") is not None
+                        and str(entry.get("msg_id")) == anchor_id_key
+                    ):
+                        new_anchor = idx
+                        break
+
         context.messages = deque(
-            ((idx, item) for idx, item in enumerate(combined)), maxlen=self.messages_per_chat
+            ((idx, item) for idx, item in enumerate(combined)),
+            maxlen=self.messages_per_chat,
         )
         context.next_seq = len(combined)
-        context.render_anchor = 0
+        context.render_anchor = new_anchor
         context.last_access = now
         self._chats.move_to_end(chat_key)
         self._prune(now)
-        return len(to_prepend)
+        return added_count
+
+    def prepend_missing(self, chat_key: str, entries: list[dict]) -> int:
+        return self.merge_history(chat_key, entries)
 
 
 _context_buffer: ContextBuffer | None = None
@@ -312,7 +437,9 @@ def add_message_to_context(msg: UnifiedMessage, *, coordination_scope: str | Non
     entry = _build_message_entry(msg)
     if entry is None:
         return
-    _get_buffer().append(_get_chat_key(msg.platform, msg.chat.id, coordination_scope), entry)
+    chat_key = _get_chat_key(msg.platform, msg.chat.id, coordination_scope)
+    _get_buffer().append(chat_key, entry)
+    persist_chat_entries(platform=msg.platform, chat_key=chat_key, entries=(entry,), overwrite=True)
 
 
 def is_chat_history_hydrated(
@@ -327,6 +454,25 @@ def mark_chat_history_hydrated(
     _get_buffer().mark_hydrated(_get_chat_key(platform, chat_id, coordination_scope))
 
 
+def is_chat_store_loaded(platform: str, chat_id: int | str, *, coordination_scope: str | None = None) -> bool:
+    return _get_buffer().is_store_loaded(_get_chat_key(platform, chat_id, coordination_scope))
+
+
+async def restore_chat_history(
+    platform: str, chat_id: int | str, *, coordination_scope: str | None = None
+) -> int:
+    """Restore persisted SQLite entries into RAM once per cold/evicted chat without losing live entries."""
+    buffer = _get_buffer()
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope)
+    if buffer.is_store_loaded(chat_key):
+        return 0
+    persisted = await load_persisted_chat_entries(platform, chat_key)
+    buffer.mark_store_loaded(chat_key)
+    if not persisted:
+        return 0
+    return buffer.merge_history(chat_key, persisted)
+
+
 def seed_chat_history(
     platform: str,
     chat_id: int | str,
@@ -334,9 +480,14 @@ def seed_chat_history(
     *,
     coordination_scope: str | None = None,
 ) -> int:
-    """Prepend backfilled chronological messages into a cold chat buffer."""
+    """Merge backfilled/synced chronological messages into RAM and persistent store."""
     entries = [entry for item in messages if (entry := _build_message_entry(item)) is not None]
-    return _get_buffer().prepend_missing(_get_chat_key(platform, chat_id, coordination_scope), entries)
+    if not entries:
+        return 0
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope)
+    merged = _get_buffer().merge_history(chat_key, entries)
+    persist_chat_entries(platform=platform, chat_key=chat_key, entries=entries, overwrite=False)
+    return merged
 
 
 def add_bot_message_to_context(
@@ -359,21 +510,21 @@ def add_bot_message_to_context(
     user_name = bot_user.full_name or bot_user.first_name or "Bot"
     if bot_user.username and bot_user.username.lstrip("@") != compact_uid:
         user_name += f" (@{bot_user.username})"
-    _get_buffer().append(
-        _get_chat_key(platform, chat_id, coordination_scope),
-        {
-            "platform": platform,
-            "msg_id": msg_id,
-            "user_id": bot_user.id,
-            "user_name": user_name,
-            "text": text or "",
-            "media_types": (media_type,) if media_type else (),
-            "is_bot": True,
-            "reply_to_id": reply_to_id,
-            "reply_to_user_id": reply_to_user_id,
-            "timestamp": timestamp or time.time(),
-        },
-    )
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope)
+    entry = {
+        "platform": platform,
+        "msg_id": msg_id,
+        "user_id": bot_user.id,
+        "user_name": user_name,
+        "text": text or "",
+        "media_types": (media_type,) if media_type else (),
+        "is_bot": True,
+        "reply_to_id": reply_to_id,
+        "reply_to_user_id": reply_to_user_id,
+        "timestamp": timestamp or time.time(),
+    }
+    _get_buffer().append(chat_key, entry)
+    persist_chat_entries(platform=platform, chat_key=chat_key, entries=(entry,), overwrite=True)
 
 
 def buffered_chat_messages(

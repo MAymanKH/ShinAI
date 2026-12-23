@@ -4,7 +4,7 @@ import httpx
 from pyrogram import Client, enums
 from pyrogram.types import ChatPermissions, Message
 
-from shin_ai.platforms.base import PlatformAdapter, collect_media_bytes
+from shin_ai.platforms.base import HistoryLookupError, PlatformAdapter, collect_media_bytes
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -184,7 +184,7 @@ class TelegramPlatform(PlatformAdapter):
             raw_messages = await self.client.get_messages(chat_id, ids, replies=0)
         except Exception as error:
             logger.warning("Telegram recent history lookup failed (%s)", type(error).__name__)
-            return []
+            raise HistoryLookupError(f"Telegram recent history lookup failed: {error}") from error
         if raw_messages is None:
             return []
         messages = raw_messages if isinstance(raw_messages, (list, tuple)) else [raw_messages]
@@ -211,7 +211,10 @@ class TelegramPlatform(PlatformAdapter):
         return unified
 
     async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
-        recent = await self.get_recent_messages_before(message, limit=30)
+        try:
+            recent = await self.get_recent_messages_before(message, limit=30)
+        except HistoryLookupError:
+            return []
         matches = [
             target
             for target in recent

@@ -107,6 +107,10 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
             "request tracker store",
             _lazy_closer("shin_ai.services.request_tracker", "close_request_tracker_store"),
         ),
+        (
+            "chat context store",
+            _lazy_closer("shin_ai.services.context_store", "close_chat_context_store"),
+        ),
     )
 
 

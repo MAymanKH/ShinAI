@@ -197,6 +197,9 @@ class RuntimeSettings:
     media_max_file_bytes: int
     media_max_total_bytes: int
     media_download_timeout_seconds: float
+    context_database_path: Path | None = None
+    context_retention_seconds: float = 604_800.0
+    context_lookup_timeout_seconds: float = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,6 +692,16 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
 
     runtime_raw = raw.get("runtime") or {}
     context_raw = runtime_raw.get("context") or {}
+    context_db_raw = context_raw.get("database_path", "data/chat_context.sqlite3")
+    if context_db_raw in (None, "", False):
+        context_database_path: Path | None = None
+    else:
+        context_db_str = _optional_string(context_db_raw)
+        if context_db_str is None:
+            context_database_path = None
+        else:
+            candidate = Path(context_db_str)
+            context_database_path = candidate if candidate.is_absolute() else project_root / candidate
     runtime = RuntimeSettings(
         max_concurrent_interactions=_positive_int(
             runtime_raw.get("max_concurrent_interactions"),
@@ -737,6 +750,17 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             context_raw.get("ttl_seconds"),
             name="runtime.context.ttl_seconds",
             default=7_200.0,
+        ),
+        context_database_path=context_database_path,
+        context_retention_seconds=_positive_float(
+            context_raw.get("retention_seconds"),
+            name="runtime.context.retention_seconds",
+            default=604_800.0,
+        ),
+        context_lookup_timeout_seconds=_positive_float(
+            runtime_raw.get("context_lookup_timeout_seconds"),
+            name="runtime.context_lookup_timeout_seconds",
+            default=5.0,
         ),
         platform_message_cache_size=_positive_int(
             runtime_raw.get("platform_message_cache_size"),

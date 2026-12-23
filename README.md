@@ -461,8 +461,11 @@ change. Each command can apply one change to the current group or channel.
 message buffer and returns message IDs, senders, timestamps, and snippets.
 Pass a message ID to read the retained text of a single message, including
 parts omitted from the prompt excerpt.
-The buffer holds messages observed by this bot process under
-`runtime.context` limits and clears when the process restarts. Use
+By default, the bot saves recent message text, speaker and reply IDs, and
+attachment labels in `data/chat_context.sqlite3`. It keeps up to 50 messages
+per chat across 2,000 chats, with a seven-day retention window. Media bytes
+stay out of the database. Set `runtime.context.database_path` to `null` to
+keep recent context in RAM only. Use
 `memory_lookup_tool` for older exchanges recorded in long-term memory.
 
 #### On-demand media

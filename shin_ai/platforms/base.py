@@ -1,9 +1,13 @@
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable, Awaitable
+from collections.abc import AsyncIterable, Awaitable, Sequence
 from typing import Any
 
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
+
+
+class HistoryLookupError(RuntimeError):
+    """Raised when a platform history fetch fails transiently and may be retried."""
 
 
 async def collect_media_bytes(chunks: AsyncIterable[bytes], max_bytes: int) -> bytes:
@@ -184,6 +188,17 @@ class PlatformAdapter(ABC):
     async def get_chat_member_status(self, chat_id: int | str, user_id: int | str) -> str:
         """Gets member status (e.g. 'ADMINISTRATOR', 'MEMBER', 'OWNER'). Returns 'Unknown' if unavailable."""
         pass
+
+    async def get_chat_member_statuses(
+        self, chat_id: int | str, user_ids: Sequence[int | str]
+    ) -> dict[str, str]:
+        """Resolve member statuses for multiple users in one chat; adapters may batch."""
+        statuses: dict[str, str] = {}
+        for user_id in user_ids:
+            key = str(user_id)
+            if key not in statuses:
+                statuses[key] = await self.get_chat_member_status(chat_id, user_id)
+        return statuses
 
     @abstractmethod
     async def ban_chat_member(self, chat_id: int | str, user_id: int | str) -> None:

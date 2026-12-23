@@ -268,3 +268,94 @@ def test_telegram_username_mentions_extracted_with_utf16_offsets(monkeypatch):
 
     rendered, _ = context_manager.get_recent_context("telegram", 1, 11, coordination_scope="tg")
     assert "mentions:@alex" in rendered
+
+
+def test_merge_history_orders_overlapping_numeric_entries_and_preserves_live_content() -> None:
+    buffer = ContextBuffer(max_chats=2, messages_per_chat=10, ttl_seconds=60)
+    buffer.append(
+        "tg_1",
+        {"platform": "telegram", "msg_id": 2, "text": "live-2-rich", "timestamp": 100.0},
+    )
+    buffer.append(
+        "tg_1",
+        {"platform": "telegram", "msg_id": 4, "text": "live-4", "timestamp": 100.5},
+    )
+
+    # Known repro: merging fetched [1, 2, 3] into live [2, 4] must produce [1, 2, 3, 4],
+    # not [1, 3, 2, 4], and must keep live content for ID 2.
+    added = buffer.merge_history(
+        "tg_1",
+        [
+            {"platform": "telegram", "msg_id": 1, "text": "fetched-1", "timestamp": 200.0},
+            {"platform": "telegram", "msg_id": 2, "text": "fetched-2-stale", "timestamp": 200.1},
+            {"platform": "telegram", "msg_id": 3, "text": "fetched-3", "timestamp": 200.2},
+        ],
+    )
+
+    assert added == 2
+    snap = buffer.snapshot("tg_1")
+    assert [item["msg_id"] for item in snap] == [1, 2, 3, 4]
+    assert snap[1]["text"] == "live-2-rich"
+
+
+def test_merge_history_orders_overlapping_whatsapp_entries_and_preserves_anchors_and_scopes(
+    monkeypatch,
+) -> None:
+    buffer = ContextBuffer(max_chats=4, messages_per_chat=6, ttl_seconds=60)
+    monkeypatch.setattr(context_manager, "_context_buffer", buffer)
+
+    # WhatsApp opaque IDs merge by timestamp and overlap position without losing live entries.
+    buffer.append("wa_a", {"platform": "whatsapp", "msg_id": "WA2", "text": "live-2", "timestamp": 20.0})
+    buffer.append("wa_a", {"platform": "whatsapp", "msg_id": "WA4", "text": "live-4", "timestamp": 40.0})
+    added = buffer.merge_history(
+        "wa_a",
+        [
+            {"platform": "whatsapp", "msg_id": "WA1", "text": "sync-1", "timestamp": 10.0},
+            {"platform": "whatsapp", "msg_id": "WA2", "text": "sync-2-stale", "timestamp": 20.0},
+            {"platform": "whatsapp", "msg_id": "WA3", "text": "sync-3", "timestamp": 30.0},
+        ],
+    )
+    assert added == 2
+    assert [(item["msg_id"], item["text"]) for item in buffer.snapshot("wa_a")] == [
+        ("WA1", "sync-1"),
+        ("WA2", "live-2"),
+        ("WA3", "sync-3"),
+        ("WA4", "live-4"),
+    ]
+
+    # Duplicate live append updates in place without creating duplicate IDs or disturbing anchor.
+    buffer.set_render_anchor("wa_a", 2)
+    buffer.append(
+        "wa_a", {"platform": "whatsapp", "msg_id": "WA2", "text": "live-2-edited", "timestamp": 20.0}
+    )
+    assert [item["msg_id"] for item in buffer.snapshot("wa_a")] == ["WA1", "WA2", "WA3", "WA4"]
+    assert buffer.snapshot("wa_a")[1]["text"] == "live-2-edited"
+    _, anchor = buffer.snapshot_for_render("wa_a")
+    assert anchor == 2
+
+    # Merging an older entry preserves the anchor message (WA3) and enforces messages_per_chat.
+    buffer.merge_history(
+        "wa_a",
+        [{"platform": "whatsapp", "msg_id": "WA0", "text": "sync-0", "timestamp": 5.0}],
+    )
+    sequenced, new_anchor = buffer.snapshot_for_render("wa_a")
+    assert [item["msg_id"] for _, item in sequenced] == ["WA0", "WA1", "WA2", "WA3", "WA4"]
+    assert sequenced[new_anchor][1]["msg_id"] == "WA3"
+
+    # Separate credential scopes remain isolated.
+    chat = UnifiedChat(1, "Group", "GROUP")
+    user = UnifiedUser(10, "alex", "Alex", False)
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 1, chat, user, text="scope A"), coordination_scope="telegram:aaa"
+    )
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 1, chat, user, text="scope B"), coordination_scope="telegram:bbb"
+    )
+    assert (
+        context_manager.buffered_chat_messages("telegram", 1, coordination_scope="telegram:aaa")[0]["text"]
+        == "scope A"
+    )
+    assert (
+        context_manager.buffered_chat_messages("telegram", 1, coordination_scope="telegram:bbb")[0]["text"]
+        == "scope B"
+    )

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -57,6 +59,7 @@ from shin_ai.utils.logger_config import logger
 
 WHATSAPP_STICKERS_DIR = DATA_DIR / "whatsapp_stickers"
 _IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_GROUP_INFO_CACHE_TTL_SECONDS = 30.0
 
 
 def _is_image_document(media: UnifiedMedia | None) -> bool:
@@ -75,8 +78,99 @@ class WhatsAppPlatform(PlatformAdapter):
         self._unified_message_cache: OrderedDict[tuple[str, str], UnifiedMessage] = OrderedDict()
         self._cache_limit = get_settings().runtime.platform_message_cache_size
         self._group_title_cache: OrderedDict[str, str] = OrderedDict()
+        self._group_info_cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
+        self._group_info_inflight: dict[str, asyncio.Task[Any]] = {}
         self._participant_directory = WhatsAppParticipantDirectory()
         self._media_downloads = NativeWorkLimiter(1, task_name="shinai-whatsapp-media")
+
+    def _lock(self) -> RLock:
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            lock = RLock()
+            self._cache_lock = lock
+        return lock
+
+    def _group_info_store(self) -> OrderedDict[str, tuple[float, Any]]:
+        cache = getattr(self, "_group_info_cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._group_info_cache = cache
+        return cache
+
+    def _group_info_tasks(self) -> dict[str, asyncio.Task[Any]]:
+        inflight = getattr(self, "_group_info_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._group_info_inflight = inflight
+        return inflight
+
+    def _cache_group_info(self, chat_id: str, group_info: Any) -> None:
+        if group_info is None:
+            return
+        cache = self._group_info_store()
+        limit = getattr(self, "_cache_limit", 500)
+        with self._lock():
+            cache[chat_id] = (time.monotonic(), group_info)
+            cache.move_to_end(chat_id)
+            while len(cache) > limit:
+                cache.popitem(last=False)
+
+    def _get_cached_group_info(self, chat_id: str) -> Any | None:
+        cache = self._group_info_store()
+        now = time.monotonic()
+        with self._lock():
+            entry = cache.get(chat_id)
+            if entry is None:
+                return None
+            cached_at, group_info = entry
+            if now - cached_at > _GROUP_INFO_CACHE_TTL_SECONDS:
+                cache.pop(chat_id, None)
+                return None
+            cache.move_to_end(chat_id)
+            return group_info
+
+    def _invalidate_group_info(self, chat_id: str) -> None:
+        cache = getattr(self, "_group_info_cache", None)
+        if cache is not None:
+            with self._lock():
+                cache.pop(chat_id, None)
+
+    async def _fetch_group_info(self, chat_jid: JIDType, chat_id: str, *, force: bool = False) -> Any | None:
+        if not force:
+            cached = self._get_cached_group_info(chat_id)
+            if cached is not None:
+                return cached
+
+        inflight = self._group_info_tasks()
+        existing = inflight.get(chat_id) if not force else None
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        client = getattr(self, "client", None)
+        get_info = getattr(client, "get_group_info", None) if client else None
+        if get_info is None:
+            return None
+
+        timeout = get_settings().runtime.context_lookup_timeout_seconds
+
+        async def _load() -> Any:
+            async with asyncio.timeout(timeout):
+                info = await self._run_sync(get_info, chat_jid)
+            if info is not None and inflight.get(chat_id) is asyncio.current_task():
+                self._cache_group_info(chat_id, info)
+            return info
+
+        task = asyncio.create_task(_load(), name="shinai-whatsapp-group-info")
+        inflight[chat_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if inflight.get(chat_id) is done_task:
+                inflight.pop(chat_id, None)
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     def _participants(self) -> WhatsAppParticipantDirectory:
         directory = getattr(self, "_participant_directory", None)
@@ -111,7 +205,7 @@ class WhatsAppPlatform(PlatformAdapter):
             title = group_info.GroupName.Name
             cache = getattr(self, "_group_title_cache", None)
             if cache is not None:
-                with self._cache_lock:
+                with self._lock():
                     cache[chat_id] = title
                     cache.move_to_end(chat_id)
                 self._trim_cache_if_needed()
@@ -152,8 +246,14 @@ class WhatsAppPlatform(PlatformAdapter):
         if not callable(get_info):
             return None
         try:
-            group_info = await self._run_sync(get_info, chat_jid)
+            group_info = await self._fetch_group_info(chat_jid, chat_id, force=force)
             return self._index_group_info(chat_id, group_info)
+        except TimeoutError:
+            logger.warning(
+                "Timed out fetching WhatsApp group info",
+                extra={"event_name": "whatsapp.group_info_timeout"},
+            )
+            return None
         except Exception as e:
             logger.debug("Failed to fetch group info for %s: %s", chat_id, e)
             return None
@@ -756,10 +856,17 @@ class WhatsAppPlatform(PlatformAdapter):
                 logger.debug("WhatsApp connection task ended with: %s", results[0])
             self._connect_task = None
 
-        with self._cache_lock:
+        with self._lock():
             self._raw_message_cache.clear()
             self._unified_message_cache.clear()
             self._group_title_cache.clear()
+            self._group_info_store().clear()
+        tasks = list(self._group_info_tasks().values())
+        self._group_info_tasks().clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._participants().clear()
         self._bot_user_cache = None
 
@@ -1108,31 +1215,58 @@ class WhatsAppPlatform(PlatformAdapter):
 
         return None
 
+    @staticmethod
+    def _resolve_status_from_group_info(group_info: Any, user_id: int | str) -> str:
+        target = normalize_jid_identity(str(user_id))
+        if not target or group_info is None:
+            return "Unknown"
+        for participant in getattr(group_info, "Participants", ()) or ():
+            aliases = (participant.JID, participant.LID, participant.PhoneNumber)
+            candidate_ids = {
+                jid_to_user_id(jid) if "@" in target else jid.User for jid in aliases if jid.User
+            }
+            if target in candidate_ids:
+                if participant.IsSuperAdmin:
+                    return "OWNER"
+                if participant.IsAdmin:
+                    return "ADMINISTRATOR"
+                return "MEMBER"
+        return "Unknown"
+
+    async def get_chat_member_statuses(
+        self, chat_id: int | str, user_ids: Sequence[int | str]
+    ) -> dict[str, str]:
+        unique_ids = list(dict.fromkeys(str(user_id) for user_id in user_ids))
+        if not unique_ids:
+            return {}
+        chat_jid = self._chat_id_to_jid(chat_id)
+        if chat_jid.Server != "g.us":
+            return {uid: "MEMBER" for uid in unique_ids}
+
+        norm_chat_id = normalize_jid_identity(Jid2String(chat_jid)) or str(chat_id)
+        try:
+            group_info = await self._fetch_group_info(chat_jid, norm_chat_id)
+        except TimeoutError:
+            logger.warning(
+                "Timed out fetching WhatsApp group info for member statuses",
+                extra={"event_name": "whatsapp.group_info_timeout"},
+            )
+            return {uid: "Unknown" for uid in unique_ids}
+        except Exception:
+            return {uid: "Unknown" for uid in unique_ids}
+
+        return {uid: self._resolve_status_from_group_info(group_info, uid) for uid in unique_ids}
+
     async def get_chat_member_status(self, chat_id: int | str, user_id: int | str) -> str:
+        # Action handlers use this check for authorization, so bypass prompt caches.
         chat_jid = self._chat_id_to_jid(chat_id)
         if chat_jid.Server != "g.us":
             return "MEMBER"
-
-        target = normalize_jid_identity(str(user_id))
-        if not target:
-            return "Unknown"
-        try:
-            group_info = await self._run_sync(self.client.get_group_info, chat_jid)
-            for participant in group_info.Participants:
-                aliases = (participant.JID, participant.LID, participant.PhoneNumber)
-                candidate_ids = {
-                    jid_to_user_id(jid) if "@" in target else jid.User for jid in aliases if jid.User
-                }
-                if target in candidate_ids:
-                    if participant.IsSuperAdmin:
-                        return "OWNER"
-                    if participant.IsAdmin:
-                        return "ADMINISTRATOR"
-                    return "MEMBER"
-        except Exception:
-            return "Unknown"
-
-        return "Unknown"
+        key = normalize_jid_identity(Jid2String(chat_jid)) or str(chat_id)
+        info = await self._fetch_group_info(chat_jid, key, force=True)
+        if info is None:
+            raise RuntimeError("WhatsApp group roles are unavailable")
+        return self._resolve_status_from_group_info(info, user_id)
 
     async def ban_chat_member(self, chat_id: int | str, user_id: int | str) -> None:
         chat_jid = self._chat_id_to_jid(chat_id)
@@ -1143,6 +1277,7 @@ class WhatsAppPlatform(PlatformAdapter):
             [user_jid],
             ParticipantChange.REMOVE,
         )
+        self._invalidate_group_info(normalize_jid_identity(Jid2String(chat_jid)) or str(chat_id))
 
     async def kick_chat_member(self, chat_id: int | str, user_id: int | str) -> None:
         await self.ban_chat_member(chat_id, user_id)
@@ -1156,6 +1291,7 @@ class WhatsAppPlatform(PlatformAdapter):
             [user_jid],
             ParticipantChange.ADD,
         )
+        self._invalidate_group_info(normalize_jid_identity(Jid2String(chat_jid)) or str(chat_id))
 
     async def restrict_chat_member(
         self, chat_id: int | str, user_id: int | str, can_send_messages: bool
@@ -1176,6 +1312,7 @@ class WhatsAppPlatform(PlatformAdapter):
         key = normalize_jid_identity(Jid2String(chat_jid))
         self._group_title_cache[key] = title
         self._group_title_cache.move_to_end(key)
+        self._invalidate_group_info(key)
         self._trim_cache_if_needed()
 
     async def create_chat_invite_link(self, chat_id: int | str) -> str:

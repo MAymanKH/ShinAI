@@ -330,8 +330,21 @@ async def get_reply_chain(
         else:
             if parent is None and platform and remote_lookups < 4:
                 remote_lookups += 1
+                timeout = get_settings().runtime.context_lookup_timeout_seconds
                 try:
-                    parent = await platform.get_message(msg.chat.id, parent_id)
+                    async with asyncio.timeout(timeout):
+                        parent = await platform.get_message(msg.chat.id, parent_id)
+                except TimeoutError:
+                    logger.warning(
+                        "Timed out fetching parent message %s for reply chain after %.1fs",
+                        parent_id,
+                        timeout,
+                        extra={
+                            "event_name": "reply_chain.timeout",
+                            "event_fields": {"remote_lookups": remote_lookups, "timeout_seconds": timeout},
+                        },
+                    )
+                    break
                 except Exception as error:
                     logger.warning("Failed to fetch parent message %s for reply chain: %s", parent_id, error)
                     break

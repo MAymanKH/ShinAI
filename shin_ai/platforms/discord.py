@@ -3,7 +3,7 @@ import asyncio
 import discord
 import httpx
 
-from shin_ai.platforms.base import PlatformAdapter, collect_media_bytes
+from shin_ai.platforms.base import HistoryLookupError, PlatformAdapter, collect_media_bytes
 from shin_ai.platforms.models import (
     UnifiedChat,
     UnifiedMedia,
@@ -238,7 +238,7 @@ class DiscordPlatform(PlatformAdapter):
             ]
         except Exception as error:
             logger.warning("Discord recent history lookup failed (%s)", type(error).__name__)
-            return []
+            raise HistoryLookupError(f"Discord recent history lookup failed: {error}") from error
 
         unified = [self.to_unified_message(native) for native in raw_messages if native is not None]
         unified.sort(key=lambda target: int(target.id))
@@ -254,7 +254,10 @@ class DiscordPlatform(PlatformAdapter):
         return unified
 
     async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
-        recent = await self.get_recent_messages_before(message, limit=30)
+        try:
+            recent = await self.get_recent_messages_before(message, limit=30)
+        except HistoryLookupError:
+            return []
         matches = [
             target
             for target in recent

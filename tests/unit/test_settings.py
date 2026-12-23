@@ -11,7 +11,10 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.coordination.backend == "sqlite"
     assert parsed.coordination.reply_state_ttl_seconds == 86_400
     assert parsed.runtime.typing_action_timeout_seconds == 2
+    assert parsed.runtime.context_lookup_timeout_seconds == 5.0
     assert parsed.runtime.context_message_chars == 4_000
+    assert parsed.runtime.context_database_path == settings.PROJECT_ROOT / "data/chat_context.sqlite3"
+    assert parsed.runtime.context_retention_seconds == 604_800.0
     assert parsed.runtime.media_max_items == 5
     assert parsed.runtime.media_max_total_bytes == 20_000_000
     assert parsed.chroma.path == settings.PROJECT_ROOT / "chroma_db"
@@ -195,3 +198,23 @@ def test_token_usage_database_path_can_be_customized_or_disabled() -> None:
         _minimal_raw_config(token_usage={"database_path": "/tmp/custom.sqlite3"})
     )
     assert str(custom.token_usage.database_path) == "/tmp/custom.sqlite3"
+
+
+def test_context_store_settings() -> None:
+    default_parsed = settings.parse_settings(_minimal_raw_config())
+    assert default_parsed.runtime.context_database_path == (
+        settings.PROJECT_ROOT / "data/chat_context.sqlite3"
+    )
+    assert default_parsed.runtime.context_retention_seconds == 604_800.0
+    assert default_parsed.runtime.context_lookup_timeout_seconds == 5.0
+    disabled = settings.parse_settings(
+        _minimal_raw_config(
+            runtime={
+                "context_lookup_timeout_seconds": 3.5,
+                "context": {"database_path": None, "retention_seconds": 3600},
+            },
+        )
+    )
+    assert disabled.runtime.context_database_path is None
+    assert disabled.runtime.context_retention_seconds == 3600.0
+    assert disabled.runtime.context_lookup_timeout_seconds == 3.5

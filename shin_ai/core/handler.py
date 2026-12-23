@@ -48,10 +48,12 @@ from shin_ai.utils.context_manager import (
     compact_user_id,
     get_recent_context_with_stats,
     is_chat_history_hydrated,
+    is_chat_store_loaded,
     mark_chat_history_hydrated,
     mentioned_user_labels,
     mentioned_users,
     reply_parent_id,
+    restore_chat_history,
     seed_chat_history,
 )
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
@@ -72,6 +74,7 @@ RequestOutcome = tuple[RequestStatus, str | None]
 
 _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
 _shutting_down = False
+_COLD_BACKFILL_LIMIT = 30
 
 _CAPACITY_MESSAGE = (
     "وصلنا لحد الاستخدام المتاح، فجرّب تاني كمان شوية. البوت ده مجاني ومفتوح المصدر "
@@ -348,36 +351,88 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
 
 
 async def _hydrate_cold_context(platform: PlatformAdapter, msg: UnifiedMessage) -> None:
-    """Backfill recent messages once after startup when a chat buffer has no prior turns."""
+    """Restore persisted context and backfill recent platform messages once per cold chat."""
     scope = getattr(platform, "coordination_scope", None)
+    timeout = get_settings().runtime.context_lookup_timeout_seconds
     try:
-        if is_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope):
+        hydrated = is_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
+        store_loaded = is_chat_store_loaded(msg.platform, msg.chat.id, coordination_scope=scope)
+        if hydrated and store_loaded:
             return
-        buffered = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=scope)
-        prior_count = sum(1 for entry in buffered if str(entry.get("msg_id")) != str(msg.id))
-        if prior_count > 0:
+
+        live_buffered = buffered_chat_messages(msg.platform, msg.chat.id, coordination_scope=scope)
+        live_prior_count = sum(1 for entry in live_buffered if str(entry.get("msg_id")) != str(msg.id))
+
+        if not store_loaded:
+            try:
+                async with asyncio.timeout(timeout):
+                    restored = await restore_chat_history(msg.platform, msg.chat.id, coordination_scope=scope)
+                if restored:
+                    logger.info(
+                        "Persisted context restored — restored=%d",
+                        restored,
+                        extra={
+                            "event_name": "context.restored",
+                            "event_fields": {"restored": restored},
+                        },
+                    )
+            except TimeoutError:
+                logger.warning(
+                    "Persisted context restore timed out after %.1fs",
+                    timeout,
+                    extra={
+                        "event_name": "context.restore_timeout",
+                        "event_fields": {"timeout_seconds": timeout},
+                    },
+                )
+            except Exception as error:
+                logger.warning("Persisted context restore skipped (%s)", type(error).__name__)
+
+        if hydrated:
+            return
+        # After a failed fetch, restored rows may fill the buffer without covering the missing gap.
+        if not store_loaded and live_prior_count >= _COLD_BACKFILL_LIMIT:
             mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
             return
+
         fetcher = getattr(platform, "get_recent_messages_before", None)
         if not callable(fetcher):
             mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
             return
-        fetched = await fetcher(msg, limit=30)
-        mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
+
+        async with asyncio.timeout(timeout):
+            fetched = await fetcher(msg, limit=_COLD_BACKFILL_LIMIT)
         seeded = seed_chat_history(
             msg.platform,
             msg.chat.id,
             [item for item in fetched if str(item.id) != str(msg.id)],
             coordination_scope=scope,
         )
+        mark_chat_history_hydrated(msg.platform, msg.chat.id, coordination_scope=scope)
         if seeded:
             logger.info(
                 "Cold context hydrated — seeded=%d",
                 seeded,
                 extra={"event_name": "context.hydrated", "event_fields": {"seeded": seeded}},
             )
+    except TimeoutError:
+        logger.warning(
+            "Cold context hydration timed out after %.1fs; will retry",
+            timeout,
+            extra={
+                "event_name": "context.hydrate_timeout",
+                "event_fields": {"timeout_seconds": timeout},
+            },
+        )
     except Exception as error:
-        logger.warning("Cold context hydration skipped: %s", error)
+        logger.warning(
+            "Cold context hydration skipped (%s); will retry",
+            type(error).__name__,
+            extra={
+                "event_name": "context.hydrate_failed",
+                "event_fields": {"error_type": type(error).__name__},
+            },
+        )
 
 
 def _safe_recent_context(
@@ -868,13 +923,51 @@ def _should_use_speculative_reply(msg: UnifiedMessage) -> bool:
 
 async def _get_member_statuses(platform: PlatformAdapter, msg: UnifiedMessage) -> tuple[str, str]:
     user_status = "Unknown"
+    reply_target_user = msg.reply_to_message.from_user if msg.reply_to_message else None
     reply_target_status = "N/A"
 
     if msg.chat.type in ["GROUP", "SUPERGROUP"] and msg.from_user:
-        user_status = await platform.get_chat_member_status(msg.chat.id, msg.from_user.id)
-        if msg.reply_to_message and msg.reply_to_message.from_user:
-            reply_target_status = await platform.get_chat_member_status(
-                msg.chat.id, msg.reply_to_message.from_user.id
+        target_ids: list[int | str] = [msg.from_user.id]
+        if reply_target_user is not None:
+            reply_target_status = "Unknown"
+            if str(reply_target_user.id) != str(msg.from_user.id):
+                target_ids.append(reply_target_user.id)
+
+        timeout = get_settings().runtime.context_lookup_timeout_seconds
+        try:
+            batch_getter = getattr(platform, "get_chat_member_statuses", None)
+            async with asyncio.timeout(timeout):
+                if callable(batch_getter):
+                    statuses = await batch_getter(msg.chat.id, target_ids)
+                    user_status = statuses.get(str(msg.from_user.id), "Unknown")
+                    if reply_target_user is not None:
+                        reply_target_status = statuses.get(str(reply_target_user.id), "Unknown")
+                else:
+                    user_status = await platform.get_chat_member_status(msg.chat.id, msg.from_user.id)
+                    if reply_target_user is not None:
+                        if str(reply_target_user.id) == str(msg.from_user.id):
+                            reply_target_status = user_status
+                        else:
+                            reply_target_status = await platform.get_chat_member_status(
+                                msg.chat.id, reply_target_user.id
+                            )
+        except TimeoutError:
+            logger.warning(
+                "Timed out fetching chat member statuses after %.1fs",
+                timeout,
+                extra={
+                    "event_name": "context.member_status_timeout",
+                    "event_fields": {"timeout_seconds": timeout},
+                },
+            )
+        except Exception as error:
+            logger.warning(
+                "Chat member status lookup failed (%s)",
+                type(error).__name__,
+                extra={
+                    "event_name": "context.member_status_failed",
+                    "event_fields": {"error_type": type(error).__name__},
+                },
             )
 
     return user_status, reply_target_status

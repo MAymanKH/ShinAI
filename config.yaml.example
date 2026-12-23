@@ -176,6 +176,8 @@ runtime:
   shutdown_grace_seconds: 30
   # Never let a stuck platform presence request hold response cleanup forever.
   typing_action_timeout_seconds: 2
+  # Seconds per platform context lookup.
+  context_lookup_timeout_seconds: 5
   # Native Discord/WhatsApp message objects can be large; keep only recent items.
   platform_message_cache_size: 500
   # Image/static-sticker bounds apply before media is retained for model calls.
@@ -188,6 +190,10 @@ runtime:
     messages_per_chat: 50
     message_chars: 4000
     ttl_seconds: 7200
+    # Persistent bounded SQLite WAL store for recent chat context across restarts and RAM TTL eviction.
+    # Set database_path to null to keep short-term context strictly in memory.
+    database_path: data/chat_context.sqlite3
+    retention_seconds: 604800
 
 # --- Multi-instance coordination ---
 # Instances that share a Gemini key pool MUST use the same namespace and the same absolute
