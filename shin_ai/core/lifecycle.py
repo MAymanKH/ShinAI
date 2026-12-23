@@ -103,6 +103,10 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
             "token usage store",
             _lazy_closer("shin_ai.services.token_usage", "close_token_usage_store"),
         ),
+        (
+            "request tracker store",
+            _lazy_closer("shin_ai.services.request_tracker", "close_request_tracker_store"),
+        ),
     )
 
 

@@ -57,3 +57,18 @@ def token_usage_database(monkeypatch, tmp_path):
     token_usage.close_token_usage_store_sync()
     yield path
     token_usage.close_token_usage_store_sync()
+
+
+@pytest.fixture(autouse=True)
+def request_tracker_database(monkeypatch, tmp_path):
+    from shin_ai.services import request_tracker
+
+    path = tmp_path / "data" / "requests.sqlite3"
+    base = settings_module.get_settings()
+    isolated = dataclasses.replace(
+        base, request_tracker=dataclasses.replace(base.request_tracker, database_path=path)
+    )
+    monkeypatch.setattr(request_tracker, "get_settings", lambda: isolated)
+    request_tracker.close_request_tracker_store_sync()
+    yield path
+    request_tracker.close_request_tracker_store_sync()
