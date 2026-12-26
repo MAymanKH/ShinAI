@@ -2,7 +2,7 @@
 
 # ShinAI
 
-An intelligent multi-platform bot that acts like a real group member - not an assistant. Features personality-driven responses, long-term memory with RAG architecture, style learning, and contextual awareness across Telegram, Discord, and WhatsApp.
+An intelligent multi-platform bot that acts like a real group member - not an assistant. Features personality-driven responses, long-term memory with vector search, and contextual awareness across Telegram, Discord, and WhatsApp.
 
 [![Telegram](https://img.shields.io/badge/Telegram-Chat-26A5E4?style=for-the-badge&logo=telegram&logoColor=white&labelColor=1f2937)](https://t.me/shinobi7kbot)
 [![Discord](https://img.shields.io/badge/Discord-Add%20Me-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=1f2937)](https://discordapp.com/users/855437723166703616)
@@ -26,7 +26,7 @@ An intelligent multi-platform bot that acts like a real group member - not an as
   - [Group Chat Member Persona](#group-chat-member-persona)
   - [Smart Response Types & Platform Tool-Calling](#smart-response-types--platform-tool-calling)
   - [Memory & Retrieval System](#memory--retrieval-system)
-  - [Context Awareness & RAG Engine](#context-awareness--rag-engine)
+  - [Context Awareness & Prompt Structure](#context-awareness--prompt-structure)
   - [Real-Time Web Search](#real-time-web-search)
   - [Conversational Dynamics](#conversational-dynamics)
   - [Audio Processing Pipeline](#audio-processing-pipeline)
@@ -48,8 +48,7 @@ I wanted an AI that didn't just stand on the sidelines waiting for a command, bu
 - 💬 **Personality System**: Fully customizable bot personality and behavior
 - 🎭 **Social Context**: Recognizes group members across platforms and adapts responses
 - 🔄 **Reply Chain Tracking**: Understands conversation context with deep history retrieval
-- 📝 **Long-term Memory**: Remembers past conversations using vector embeddings
-- 🎨 **Style Learning**: Learns communication patterns from example messages
+- 📝 **Long-term Memory**: Remembers past conversations using vector embeddings via `memory_lookup_tool`
 - 🌐 **Real-Time Web Search**: Web searching, fetching, and scraping capabilities used when needed
 - 🎙️ **Voice Message Transcription**: Audio transcription with Gemini Transcribe 1, Groq Whisper fallback, and local faster-whisper as a last resort
 - 📌 **Sticker Support**: Send stickers as responses with custom mappings
@@ -325,27 +324,18 @@ ShinAI uses a **Retrieval-Augmented Generation (RAG)** architecture to create co
                                 │
                                 ▼
 ┌──────────────────────────────────────────────────────────────┐
-│                      Context Collection                      │
-│  ┌───────────────┐  ┌───────────────┐  ┌───────────────────┐ │
-│  │ Recent Chat   │  │ Long-term     │  │ Social Context    │ │
-│  │ Context       │  │ Memory (RAG)  │  │ (Member Profiles) │ │
-│  └───────────────┘  └───────────────┘  └───────────────────┘ │
-│  ┌───────────────┐  ┌───────────────┐  ┌───────────────────┐ │
-│  │ Reply Chain   │  │ Style Example │  │ Runtime Metadata  │ │
-│  │ Context       │  │ (Optional)    │  │ (User/Chat Info)  │ │
-│  └───────────────┘  └───────────────┘  └───────────────────┘ │
+│                 Interaction History & Prompt                 │
+│  ┌─────────────────────────┐  ┌────────────────────────────┐ │
+│  │ <conversation>          │  │ <context>                  │ │
+│  │ Recent transcript +     │  │ Platform, chat, time,      │ │
+│  │ missing reply ancestors │  │ trigger ID, relevant names │ │
+│  └─────────────────────────┘  └────────────────────────────┘ │
 └──────────────────────────────────────────────────────────────┘
                                 │
                                 ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                    System Prompt Builder                        │
-│         Combines personality + context + instructions           │
-└─────────────────────────────────────────────────────────────────┘
-                                │
-                                ▼
-┌─────────────────────────────────────────────────────────────────┐
 │                          AI Provider                            │
-│               Runs tool-calling generation loop                 │
+│    Tool-calling loop (history search, memory, web, media...)    │
 └─────────────────────────────────────────────────────────────────┘
                                 │
                                 ▼
@@ -380,7 +370,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with native vision or an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
-| `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory with fine-grained filters when the injected memories are insufficient | All platforms ✅ |
+| `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory on demand by topic, person, chat, platform, or time range | All platforms ✅ |
 
 #### Stickers & Reactions
 - **Reactions**: Preferred for closing conversation loops, acknowledging messages, or ending a laugh chain.
@@ -415,11 +405,9 @@ User (@username) said: What's your favorite anime?
 Bot replied: steins gate obviously, are you even asking?
 ```
 
-- **Vector Embeddings & ChromaDB**: Message and style text are converted into dense vector representations using `sentence-transformers` (defaulting to the multilingual `intfloat/multilingual-e5-large` model) and indexed inside a local ChromaDB instance.
-- **People and groups**. Automatic recall matches usernames, full or first names, and group titles against the newest stored exchanges. It prefers the current chat first and falls back across chats and platforms when needed.
-- **Topic and time**. Automatic semantic recall searches the current chat and uses relative time phrases such as "yesterday" to narrow the search.
-- **Lookup tool**. The model can search past exchanges by name, topic, chat title, platform, and time range. The tool prefers the current chat first with four newest results, falls back across chats when nothing matches locally, and accepts `all_chats: true`, titles, or platform filters for direct cross-chat recall. The model can request nearby exchanges when it needs more context.
-- **Older records**. Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
+- **Vector Embeddings & ChromaDB**: Delivered exchanges are converted into dense vector representations using `sentence-transformers` (defaulting to the multilingual `intfloat/multilingual-e5-large` model) and saved in the background to ChromaDB.
+- **On-demand lookup tool**: Long-term memory is queried only when the model calls `memory_lookup_tool` (no automatic embedding lookup on every prompt). The tool searches past exchanges by keywords, username, chat title, platform, and time range, preferring the current chat first with four newest results and falling back across chats when needed, or searching across chats directly with `all_chats: true`, titles, or platform filters.
+- **Older records**: Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 
 ### Context Awareness & Prompt Structure
 
@@ -457,10 +445,10 @@ resolution, history search, and media tools:
   interaction with no ongoing SQLite recording by default, falling back to the
   trigger and inline reply on lookup failure.
 - **Telegram** fetches up to 100 preceding message IDs on demand per interaction
-  and merges them with `data/chat_context.sqlite3` (fresh fetches win over stale
-  saved duplicates and prune deleted messages in range, while keeping forum
-  topics, older persisted messages, and recent live arrivals), falling back to
-  SQLite on failure.
+  and reconciles them with `data/chat_context.sqlite3` (fresh fetches win over
+  stale saved duplicates without resetting `recorded_at`, and prune only
+  explicit empty/tombstone IDs while keeping forum topics, valid fallback
+  history, and recent live arrivals), falling back to SQLite on failure.
 - **WhatsApp** uses bounded local SQLite persistence (`data/chat_context.sqlite3`)
   plus `HistorySyncEv` without letting sync overwrite newer live entries.
 

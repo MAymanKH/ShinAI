@@ -108,23 +108,31 @@ If memory still grows continuously after traffic stops, check these first:
 
 ## Recent chat history and queued memory saves
 
-The SQLite context database stores message text in plain text, including
-messages that never triggered a reply. Restrict access to the database and
-its WAL files. The bot filters expired records on read and prunes them on
-writes. Retention starts when a message is recorded locally. Disabling
-persistence stops future reads and writes and leaves existing files in place.
+Telegram and WhatsApp persist recent chat history in `runtime.context.database_path`
+(`data/chat_context.sqlite3` by default), while Discord fetches live channel
+history on demand without ongoing SQLite recording. The SQLite context database
+stores message text in plain text, including messages that never triggered a
+reply. Restrict access to the database and its WAL files.
 
-Automatic style, social, and memory lookups run concurrently. Each gets
-`runtime.context_lookup_timeout_seconds` (five seconds by default), including
-any wait for the embedding model. A slow lookup logs `context.lookup_timeout`.
-The reply still uses the recent transcript and exact social matches. Raise
-the timeout if you prefer to wait longer for semantic recall.
+The bot filters expired records on read and prunes them on writes. Retention
+starts when a message is first recorded locally (`recorded_at`). Repeated
+Telegram fetches preserve existing `recorded_at` timestamps on unedited and
+edited rows and do not re-insert messages older than `retention_seconds`.
+Setting `database_path: null` switches local history to an in-memory SQLite
+database and leaves any existing files on disk untouched.
+
+`runtime.context_lookup_timeout_seconds` (five seconds by default) bounds
+on-demand platform history fetches, remote reply-chain lookups, and WhatsApp
+group-info fetches. A slow fetch logs `context.history_fetch_timeout`,
+`reply_chain.timeout`, or `whatsapp.group_info_timeout` and falls back cleanly
+to local history or marks missing parents unavailable. Long-term memory runs on
+demand through `memory_lookup_tool` rather than automatically on every prompt.
 
 Long-term memory saves run after delivery. If the queue fills, the bot logs
 `memory.save_dropped` and skips the new save. Shutdown drains the queue for
 up to `runtime.shutdown_grace_seconds`. A forced exit can lose pending saves.
-WhatsApp caches group information for 30 seconds for prompt context. Action
-handlers fetch fresh roles before checking permissions.
+Prompt building never queries admin or member roles; moderation and group action
+handlers always fetch live roles before checking permissions.
 
 ## Inspect local requests
 

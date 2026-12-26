@@ -64,7 +64,9 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
-| Short context | `utils/context_manager.py` | Bounded credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store offloaded to a single worker thread, plus chronological `<conversation>` transcript rendering |
+| Short context store | `utils/context_manager.py` | Bounded credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store offloaded to a single worker thread, plus scoped history search |
+| Interaction history | `core/interaction_history.py` | Single-snapshot history acquisition per interaction, fresh-over-stale merging, conditional refresh, and relevant `<context>` participant selection |
+| Transcript rendering | `core/transcript.py` | Pure chronological `<conversation>` selection, budget fitting, tag/newline escaping, and `[YOU]` spoofing protection |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
@@ -93,24 +95,33 @@ Recent history retrieval is platform-specific and shared across the interaction
 refetching per tool:
 
 - **Discord** fetches live channel history (up to 100 messages) on each
-  interaction with no ongoing SQLite recording by default, gracefully falling
-  back to the available trigger and inline reply on failure.
+  interaction with no ongoing SQLite recording by default, keeping the normal
+  history snapshot capped at 100 entries and gracefully falling back to the
+  trigger and inline reply on failure.
 - **Telegram** fetches up to 100 preceding IDs on demand per interaction and
-  reconciles them against the bounded SQLite WAL store (fresh fetches overwrite
-  stale saved duplicates and remove deleted IDs in range, while preserving forum
-  topics, older persisted entries, and newer live arrivals), falling back to
-  SQLite on failure.
+  reconciles them against the bounded SQLite WAL store in one step (fresh
+  fetches overwrite stale saved duplicates without resetting `recorded_at` or
+  reviving expired rows, and prune only explicit matching empty/tombstone IDs
+  while preserving forum topics, valid fallback history, and newer live
+  arrivals). Confirmed deletions stay unavailable across inline quotes, reply
+  resolution, history search, and media tools. If SQLite is unwritable, fresh
+  results still merge over stale local rows in memory; on fetch failure, the
+  handler falls back to SQLite.
 - **WhatsApp** uses the bounded local SQLite WAL store plus `HistorySyncEv`.
 
-Local SQLite persistence lives at `runtime.context.database_path` (or `:memory:`
-when set to `null`), retains up to `runtime.context.messages_per_chat` (default
-100) messages across `max_chats` (2,000) chats, enforces seven-day expiry on both
-reads and prunes by local recording time (`recorded_at`), runs writes/reads off
-the asyncio event loop on a single worker thread, and safely migrates legacy
-`chat_context_*` tables to `chat_history_*` without leaving orphan plaintext. All
-history, reply, search, and media paths enforce credential, platform, canonical
-chat, and topic/thread isolation (including Telegram forum topics via
-`message_thread_id`).
+Persisted history reloads after initial acquisition only when intervening async
+work (speculative preflight or remote reply lookups) could allow newer local
+arrivals. `search_chat_history` searches up to 100 scoped messages and can also
+retrieve injected extra reply ancestors outside the 100-message window by ID
+within the same interaction scope. Local SQLite persistence lives at
+`runtime.context.database_path` (or `:memory:` when set to `null`), retains up
+to `runtime.context.messages_per_chat` (default 100) messages across `max_chats`
+(2,000) chats, enforces seven-day expiry on both reads and prunes by local
+recording time (`recorded_at`), runs writes and reads off the asyncio event loop
+on a single worker thread, and safely migrates legacy `chat_context_*` tables to
+`chat_history_*` without leaving orphan plaintext. All history, reply, search,
+and media paths enforce credential, platform, canonical chat, and topic/thread
+isolation (including Telegram forum topics via `message_thread_id`).
 
 Speculative preflight uses a compact `<conversation>` + `<context>` prompt and
 has no tools. The `provider.usage` log event records input, cached input, output,
