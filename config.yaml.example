@@ -183,15 +183,19 @@ runtime:
   media_download_timeout_seconds: 15
   context:
     max_chats: 2000
-    # Max recent messages retained per chat/topic (also caps cold backfill size).
-    messages_per_chat: 50
-    message_chars: 4000
-    # Idle RAM TTL and max silent gap (seconds) before older turns stop being injected into <chat_history>.
-    ttl_seconds: 7200
-    # Persistent bounded SQLite WAL store for recent chat context across restarts.
-    # Set database_path to null to keep short-term context strictly in memory.
+    # Max recent messages retained and searchable per chat/topic (also caps on-demand fetch size).
+    messages_per_chat: 100
+    # Max recent messages shown automatically in <conversation> (including trigger, plus missing reply ancestors).
+    prompt_messages: 30
+    # Max text characters retained and injected per historical message.
+    message_chars: 4096
+    # Overall <conversation> character target after escaping, including dates and headers.
+    prompt_max_chars: 24000
+    # Persistent bounded SQLite WAL store for Telegram/WhatsApp chat history across restarts.
+    # Discord fetches live channel history on each interaction without ongoing SQLite recording.
+    # Set database_path to null to keep local history strictly in memory.
     database_path: data/chat_context.sqlite3
-    # Max age (seconds) for persisted messages and recovered history.
+    # Max local retention age (seconds) enforced on read and prune by local recording time (7 days).
     retention_seconds: 604800
 
 # --- Multi-instance coordination ---

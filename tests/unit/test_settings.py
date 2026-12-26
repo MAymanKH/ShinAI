@@ -13,7 +13,10 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.runtime.typing_action_timeout_seconds == 2
     assert parsed.runtime.context_lookup_timeout_seconds == 5.0
     assert parsed.runtime.memory_save_queue_size == 256
-    assert parsed.runtime.context_message_chars == 4_000
+    assert parsed.runtime.context_messages_per_chat == 100
+    assert parsed.runtime.context_prompt_messages == 30
+    assert parsed.runtime.context_message_chars == 4_096
+    assert parsed.runtime.context_prompt_max_chars == 24_000
     assert parsed.runtime.context_database_path == settings.PROJECT_ROOT / "data/chat_context.sqlite3"
     assert parsed.runtime.context_retention_seconds == 604_800.0
     assert parsed.embedding.cpu_threads == 2
@@ -204,6 +207,10 @@ def test_token_usage_database_path_can_be_customized_or_disabled() -> None:
 
 def test_context_store_and_embedding_cpu_thread_settings() -> None:
     default_parsed = settings.parse_settings(_minimal_raw_config())
+    assert default_parsed.runtime.context_messages_per_chat == 100
+    assert default_parsed.runtime.context_prompt_messages == 30
+    assert default_parsed.runtime.context_message_chars == 4_096
+    assert default_parsed.runtime.context_prompt_max_chars == 24_000
     assert default_parsed.runtime.context_database_path == (
         settings.PROJECT_ROOT / "data/chat_context.sqlite3"
     )

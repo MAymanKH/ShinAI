@@ -200,6 +200,8 @@ class RuntimeSettings:
     context_retention_seconds: float = 604_800.0
     context_lookup_timeout_seconds: float = 5.0
     memory_save_queue_size: int = 256
+    context_prompt_messages: int = 30
+    context_prompt_max_chars: int = 24_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -738,12 +740,22 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         context_messages_per_chat=_positive_int(
             context_raw.get("messages_per_chat"),
             name="runtime.context.messages_per_chat",
-            default=50,
+            default=100,
+        ),
+        context_prompt_messages=_positive_int(
+            context_raw.get("prompt_messages"),
+            name="runtime.context.prompt_messages",
+            default=30,
         ),
         context_message_chars=_positive_int(
             context_raw.get("message_chars"),
             name="runtime.context.message_chars",
-            default=4_000,
+            default=4_096,
+        ),
+        context_prompt_max_chars=_positive_int(
+            context_raw.get("prompt_max_chars"),
+            name="runtime.context.prompt_max_chars",
+            default=24_000,
         ),
         context_ttl_seconds=_positive_float(
             context_raw.get("ttl_seconds"),
