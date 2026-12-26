@@ -26,6 +26,9 @@ class InteractionHistory:
     thread_id: str | None
     entries: list[dict[str, Any]] = field(default_factory=list)
     messages_by_id: dict[str, UnifiedMessage] = field(default_factory=dict)
+    deleted_ids: frozenset[str] = frozenset()
+    extra_entries_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
+    fresh_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     source: str = "sqlite"
 
     def matches(

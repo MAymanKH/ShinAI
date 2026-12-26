@@ -17,7 +17,6 @@ class HistoryFetchResult:
 
     messages: list[UnifiedMessage]
     deleted_ids: tuple[int | str, ...] = ()
-    authoritative: bool = False
 
 
 async def collect_media_bytes(chunks: AsyncIterable[bytes], max_bytes: int) -> bytes:

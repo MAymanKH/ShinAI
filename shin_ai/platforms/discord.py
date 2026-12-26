@@ -236,7 +236,7 @@ class DiscordPlatform(PlatformAdapter):
         try:
             chat_id = int(message.chat.id)
         except (TypeError, ValueError):
-            return HistoryFetchResult([], authoritative=True)
+            return HistoryFetchResult([])
         count = max(1, min(limit, 100))
         try:
             channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
@@ -264,7 +264,7 @@ class DiscordPlatform(PlatformAdapter):
                 "event_fields": {"requested": count, "found": len(unified)},
             },
         )
-        return HistoryFetchResult(unified, authoritative=True)
+        return HistoryFetchResult(unified)
 
     async def get_recent_messages_before(
         self, message: UnifiedMessage, *, limit: int = 100

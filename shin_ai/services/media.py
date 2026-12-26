@@ -67,14 +67,18 @@ async def _explicit_message(
         target_id: int | str = int(message_id)
     else:
         target_id = message_id
+    history = _scoped_interaction_history(platform, msg)
+    if history is not None and str(target_id) in history.deleted_ids:
+        return None
     candidate = msg
     for _ in range(11):
         if candidate is None or not _same_chat(candidate, msg):
             break
+        if history is not None and str(candidate.id) in history.deleted_ids:
+            break
         if str(candidate.id) == str(target_id):
             return candidate
         candidate = candidate.reply_to_message
-    history = _scoped_interaction_history(platform, msg)
     if history is not None:
         cached = history.messages_by_id.get(str(target_id))
         if cached is not None and str(cached.id) == str(target_id) and _same_chat(cached, msg):
@@ -91,18 +95,23 @@ async def _reply_chain(
     platform: PlatformAdapter, start: UnifiedMessage, seen: set[str]
 ) -> AsyncIterator[UnifiedMessage]:
     history = _scoped_interaction_history(platform, start)
+    deleted_ids = history.deleted_ids if history is not None else frozenset()
     current = start
     for depth in range(11):
         key = str(current.id)
-        if key in seen or not _same_chat(current, start):
+        if key in seen or key in deleted_ids or not _same_chat(current, start):
             break
         seen.add(key)
         yield current
         if depth == 10:
             break
         reply = current.reply_to_message
+        if reply is not None and str(reply.id) in deleted_ids:
+            break
         if reply is None and current.reply_to_message_id is not None:
             parent_key = str(current.reply_to_message_id)
+            if parent_key in deleted_ids:
+                break
             if history is not None:
                 cached = history.messages_by_id.get(parent_key)
                 if cached is not None and _same_chat(cached, start):
@@ -120,6 +129,7 @@ async def _recent_candidates(
     platform: PlatformAdapter, msg: UnifiedMessage, seen: set[str], *, audio: bool = False
 ) -> AsyncIterator[UnifiedMessage]:
     history = _scoped_interaction_history(platform, msg)
+    deleted_ids = history.deleted_ids if history is not None else frozenset()
     recent_messages = get_recent_audio_messages if audio else get_recent_media_messages
     for entry in recent_messages(
         platform.platform_name,
@@ -130,7 +140,7 @@ async def _recent_candidates(
     ):
         target_id = entry["msg_id"]
         target_key = str(target_id)
-        if target_key in seen:
+        if target_key in seen or target_key in deleted_ids:
             continue
         target = history.messages_by_id.get(target_key) if history is not None else None
         if target is None or not _same_chat(target, msg):

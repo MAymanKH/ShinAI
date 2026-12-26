@@ -176,8 +176,14 @@ class TelegramPlatform(PlatformAdapter):
 
     async def get_message(self, chat_id: int | str, message_id: int | str) -> UnifiedMessage | None:
         try:
-            msg = await self.client.get_messages(int(chat_id), int(message_id))
-            if msg:
+            expected_chat_id = int(chat_id)
+            msg = await self.client.get_messages(expected_chat_id, int(message_id))
+            if (
+                msg
+                and not getattr(msg, "empty", False)
+                and getattr(msg, "chat", None) is not None
+                and getattr(msg.chat, "id", None) == expected_chat_id
+            ):
                 return self.to_unified_message(msg)
         except Exception as e:
             logger.error("Error getting message on Telegram: %s", e)
@@ -215,11 +221,24 @@ class TelegramPlatform(PlatformAdapter):
             if not native:
                 continue
             native_id = getattr(native, "id", None)
-            if getattr(native, "empty", False):
-                if isinstance(native_id, int) and native_id in id_set:
-                    explicit_empty_ids.add(native_id)
+            if not isinstance(native_id, int) or isinstance(native_id, bool) or native_id not in id_set:
                 continue
-            if not getattr(native, "chat", None) or native.chat.id != chat_id or native_id not in id_set:
+            native_chat = getattr(native, "chat", None)
+            if getattr(native, "empty", False):
+                if native_chat is not None:
+                    native_chat_id = getattr(native_chat, "id", None)
+                    if native_chat_id is not None and native_chat_id != chat_id:
+                        continue
+                raw_stub_thread = getattr(native, "message_thread_id", None)
+                if raw_stub_thread is None:
+                    stub_topic = getattr(native, "topic", None)
+                    raw_stub_thread = getattr(stub_topic, "id", None) if stub_topic is not None else None
+                if raw_stub_thread is not None and not isinstance(raw_stub_thread, bool):
+                    if normalize_thread_id(raw_stub_thread) != target_thread:
+                        continue
+                explicit_empty_ids.add(native_id)
+                continue
+            if native_chat is None or getattr(native_chat, "id", None) != chat_id:
                 continue
             item = self.to_unified_message(native)
             if normalize_thread_id(item.chat.thread_id) != target_thread:
@@ -227,12 +246,8 @@ class TelegramPlatform(PlatformAdapter):
             found_ids.add(int(item.id))
             unified.append(item)
 
-        # If Telegram returned messages/stubs for the requested range, any requested ID absent
-        # from this topic's live results is deleted (or not in this topic) and can be pruned from this topic bucket.
-        if messages:
-            deleted_ids: list[int] = sorted((id_set - found_ids) | explicit_empty_ids)
-        else:
-            deleted_ids = []
+        # Prune only explicit matching empty/tombstone IDs; never infer deletion from absence.
+        deleted_ids: list[int] = sorted(explicit_empty_ids - found_ids)
 
         unified.sort(key=lambda target: int(target.id))
         logger.info(

@@ -145,7 +145,7 @@ def test_trigger_message_id_still_falls_back_to_recent_album_and_image_documents
 
 
 def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(monkeypatch) -> None:
-    from shin_ai.core import handler
+    from shin_ai.core import interaction_history, transcript
     from shin_ai.platforms.telegram import TelegramPlatform
 
     context_manager.reset_context_buffer()
@@ -177,16 +177,17 @@ def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(
     trigger.chat.type = "SUPERGROUP"
     context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
 
-    history = asyncio.run(handler._acquire_interaction_history(platform, trigger))
-    transcript = context_manager.render_conversation_transcript(
-        history.entries, handler._build_trigger_entry(trigger)
+    history = asyncio.run(interaction_history.acquire_interaction_history(platform, trigger))
+    rendered = transcript.render_conversation_transcript(
+        history.entries, interaction_history.build_trigger_entry(trigger)
     )
-    assert "#98 Giga Chat [u:-1001] [photo]" in transcript.rendered
+    assert "#98 Giga Chat [u:-1001] [photo]" in rendered.rendered
     assert client.get_messages.await_count == 1
     assert "98" in history.messages_by_id
 
 
 def test_find_and_open_attachments_outside_the_prompt_history_without_refetch(monkeypatch) -> None:
+    from shin_ai.core import transcript
     from shin_ai.core.request_context import InteractionHistory, set_interaction_history
 
     context_manager.reset_context_buffer()
@@ -203,13 +204,13 @@ def test_find_and_open_attachments_outside_the_prompt_history_without_refetch(mo
     scoped = context_manager.buffered_chat_messages(
         "telegram", trigger.chat.id, coordination_scope=platform.coordination_scope
     )
-    transcript = context_manager.render_conversation_transcript(
+    rendered = transcript.render_conversation_transcript(
         scoped,
         context_manager.build_message_entry(trigger),
         max_recent_messages=2,
     )
-    assert "#3 " in transcript.rendered and "[sticker 👍]" in transcript.rendered
-    assert "#1 " not in transcript.rendered and "#2 " not in transcript.rendered
+    assert "#3 " in rendered.rendered and "[sticker 👍]" in rendered.rendered
+    assert "#1 " not in rendered.rendered and "#2 " not in rendered.rendered
 
     # Bind InteractionHistory with messages_by_id: tools must share it with ZERO get_message / refetch calls.
     set_interaction_history(

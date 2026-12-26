@@ -233,8 +233,9 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
 @pytest.mark.integration
 @pytest.mark.parametrize("text", ["@123 transcripe", "transcribe both", "لا الريكورد اللي تحته"])
 def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypatch, text):
+    from shin_ai.core.interaction_history import build_trigger_entry
+    from shin_ai.core.transcript import render_conversation_transcript
     from shin_ai.platforms.models import UnifiedMedia
-    from shin_ai.utils.context_manager import render_conversation_transcript
 
     note = _message()
     note.id, note.text, note.reply_to_message_id = 9, None, 8
@@ -249,8 +250,8 @@ def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypa
     for name in ("start_typing", "stop_typing", "save_interaction_memory"):
         monkeypatch.setattr(handler, name, AsyncMock())
 
-    note_entry = handler._build_trigger_entry(note)
-    trigger_entry = handler._build_trigger_entry(msg)
+    note_entry = build_trigger_entry(note)
+    trigger_entry = build_trigger_entry(msg)
     transcript = render_conversation_transcript([], trigger_entry, ancestors=[note_entry])
     context_block = handler._build_context_block(
         _Platform(), msg, ancestors=[note_entry], transcript=transcript

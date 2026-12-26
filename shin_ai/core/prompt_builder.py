@@ -13,15 +13,15 @@ from typing import Any
 
 from dateutil.tz import tzlocal
 
+from shin_ai.core.transcript import (
+    escape_conversation_tags,
+    sanitize_display_name,
+    sanitize_single_line,
+)
 from shin_ai.data.loader import (
     PERSONALITY,
     TELEGRAM_STICKER_MAPPINGS,
     WHATSAPP_STICKER_MAPPINGS,
-)
-from shin_ai.utils.context_manager import (
-    escape_conversation_tags,
-    sanitize_display_name,
-    sanitize_single_line,
 )
 
 

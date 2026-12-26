@@ -131,9 +131,7 @@ async def test_keyword_memory_lookup_encodes_once_per_query(tmp_path, monkeypatc
         metadatas=[{"platform": "telegram", "chat_id": "20", "timestamp": 1_000_000}],
     )
 
-    lookup = json.loads(
-        await memory_lookup_tool(keywords="sci-fi movie", chat_scope=("telegram", 20))
-    )
+    lookup = json.loads(await memory_lookup_tool(keywords="sci-fi movie", chat_scope=("telegram", 20)))
 
     assert lookup["count"] == 1
     assert "sci-fi movie" in lookup["results"][0]["text"]

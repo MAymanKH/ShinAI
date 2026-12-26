@@ -23,6 +23,12 @@ from shin_ai.core.action_executor import (
     execute_text_messages,
     save_interaction_memory,
 )
+from shin_ai.core.interaction_history import (
+    acquire_interaction_history,
+    build_trigger_entry,
+    collect_context_participants,
+    refresh_persisted_history,
+)
 from shin_ai.core.interaction_scheduler import InteractionScheduler, SubmissionResult
 from shin_ai.core.prompt_builder import (
     build_context_block,
@@ -39,26 +45,17 @@ from shin_ai.core.response_policy import (
     is_trivial_message,
     parse_model_response,
 )
+from shin_ai.core.transcript import ConversationTranscriptStats, render_conversation_transcript
 from shin_ai.platforms.base import PlatformAdapter
-from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
+from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.usage import capture_provider_execution
 from shin_ai.services.embeddings import interaction_embedding_scope
 from shin_ai.services.media import extract_prompt
 from shin_ai.services.replies import ReplyChainResult, format_reply_summary, resolve_reply_chain
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
-from shin_ai.services.social import resolve_preferred_name
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id, normalize_thread_id
-from shin_ai.utils.context_manager import (
-    ConversationTranscriptStats,
-    build_message_entry,
-    compact_user_id,
-    load_chat_history_async,
-    reconcile_chat_history_async,
-    render_conversation_transcript,
-    reply_parent_id,
-)
+from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
@@ -509,268 +506,19 @@ async def _timed(awaitable: Awaitable[Any]) -> tuple[Any, int]:
     return result, max(0, round((time.monotonic() - started) * 1_000))
 
 
-def _same_message_scope(candidate: UnifiedMessage, target: UnifiedMessage) -> bool:
-    return (
-        candidate.platform == target.platform
-        and candidate.chat is not None
-        and normalize_chat_id(target.platform, candidate.chat.id)
-        == normalize_chat_id(target.platform, target.chat.id)
-        and normalize_thread_id(candidate.chat.thread_id) == normalize_thread_id(target.chat.thread_id)
-    )
-
-
-def _build_trigger_entry(
-    msg: UnifiedMessage, *, live_override: UnifiedMessage | None = None
-) -> dict[str, Any]:
-    """Build the trigger entry without silently truncating the user's input text."""
-    source = live_override if live_override is not None else msg
-    entry = build_message_entry(source, max_text_chars=None)
-    if entry is None:
-        entry = {
-            "platform": msg.platform,
-            "msg_id": msg.id,
-            "user_id": "",
-            "user_name": "User",
-            "text": source.text or source.caption or "",
-            "media_types": (),
-            "reply_to_id": reply_parent_id(source),
-            "reply_to_user_id": None,
-            "mentioned_users": [],
-            "timestamp": source.date if source.date > 0 else time.time(),
-        }
-    elif entry["timestamp"] <= 0:
-        entry["timestamp"] = time.time()
-    return entry
-
-
-def _seed_inline_messages(msg: UnifiedMessage, messages_by_id: dict[str, UnifiedMessage]) -> None:
-    messages_by_id.setdefault(str(msg.id), msg)
-    parent = msg.reply_to_message
-    if parent is not None and _same_message_scope(parent, msg):
-        messages_by_id.setdefault(str(parent.id), parent)
-
-
-async def _acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMessage) -> InteractionHistory:
-    """Acquire scoped recent messages once for this interaction (shared across prompt and tools)."""
-    runtime = get_settings().runtime
-    fetch_limit = runtime.context_messages_per_chat
-    max_text_chars = runtime.context_message_chars
-    timeout = runtime.context_lookup_timeout_seconds
-    scope = getattr(platform, "coordination_scope", platform.platform_name)
-    persists = bool(getattr(platform, "persists_chat_history", True))
-    norm_chat = normalize_chat_id(msg.platform, msg.chat.id)
-    norm_thread = normalize_thread_id(msg.chat.thread_id)
-
-    fetcher = getattr(platform, "fetch_interaction_history", None)
-    fetched_result = None
-    fetch_failed = False
-
-    if callable(fetcher):
-        try:
-            async with asyncio.timeout(timeout):
-                fetched_result = await fetcher(msg, limit=fetch_limit)
-        except TimeoutError:
-            fetch_failed = True
-            logger.warning(
-                "History fetch timed out after %.1fs; using fallback",
-                timeout,
-                extra={
-                    "event_name": "context.history_fetch_timeout",
-                    "event_fields": {"timeout_seconds": timeout},
-                },
-            )
-        except Exception as error:
-            fetch_failed = True
-            logger.warning(
-                "History fetch failed (%s); using fallback",
-                type(error).__name__,
-                extra={
-                    "event_name": "context.history_fetch_failed",
-                    "event_fields": {"error_type": type(error).__name__},
-                },
-            )
-
-    messages_by_id: dict[str, UnifiedMessage] = {}
-
-    if not persists:
-        # Live-only platform (Discord): no SQLite recording or reads.
-        entries: list[dict[str, Any]] = []
-        if fetched_result is not None:
-            for item in fetched_result.messages:
-                if not _same_message_scope(item, msg):
-                    continue
-                messages_by_id[str(item.id)] = item
-                entry = build_message_entry(item, max_text_chars=max_text_chars)
-                if entry is not None:
-                    entries.append(entry)
-            _seed_inline_messages(msg, messages_by_id)
-            if not any(str(e["msg_id"]) == str(msg.id) for e in entries):
-                trig = build_message_entry(msg, max_text_chars=max_text_chars)
-                if trig is not None:
-                    entries.append(trig)
-            source = "live"
-        else:
-            _seed_inline_messages(msg, messages_by_id)
-            trig = build_message_entry(msg, max_text_chars=max_text_chars)
-            if trig is not None:
-                entries.append(trig)
-            source = "live_fallback"
-        return InteractionHistory(
-            platform=msg.platform,
-            chat_id=norm_chat,
-            coordination_scope=scope,
-            thread_id=norm_thread,
-            entries=entries,
-            messages_by_id=messages_by_id,
-            source=source,
-        )
-
-    # Persisted platforms (Telegram on-demand + SQLite reconcile/fallback; WhatsApp SQLite + HistorySync).
-    if fetched_result is not None:
-        for item in fetched_result.messages:
-            if _same_message_scope(item, msg):
-                messages_by_id[str(item.id)] = item
-        await reconcile_chat_history_async(
-            msg.platform,
-            msg.chat.id,
-            fetched_result.messages,
-            coordination_scope=scope,
-            thread_id=msg.chat.thread_id,
-            delete_ids=fetched_result.deleted_ids,
-        )
-
-    _seed_inline_messages(msg, messages_by_id)
-    entries = await load_chat_history_async(
-        msg.platform,
-        msg.chat.id,
-        coordination_scope=scope,
-        thread_id=msg.chat.thread_id,
-        limit=fetch_limit,
-    )
-    if not entries and fetched_result is not None and fetched_result.messages:
-        for item in fetched_result.messages:
-            if not _same_message_scope(item, msg):
-                continue
-            entry = build_message_entry(item, max_text_chars=max_text_chars)
-            if entry is not None:
-                entries.append(entry)
-
-    if fetched_result is not None:
-        source = "live_merged"
-    elif fetch_failed:
-        source = "sqlite_fallback"
-    else:
-        source = "sqlite"
-
-    return InteractionHistory(
-        platform=msg.platform,
-        chat_id=norm_chat,
-        coordination_scope=scope,
-        thread_id=norm_thread,
-        entries=entries,
-        messages_by_id=messages_by_id,
-        source=source,
-    )
-
-
-async def _refresh_persisted_history(
-    platform: PlatformAdapter, msg: UnifiedMessage, history: InteractionHistory
-) -> None:
-    """Reload SQLite snapshot on persisted platforms so mid-flight live arrivals are included."""
-    if not getattr(platform, "persists_chat_history", True):
-        return
-    refreshed = await load_chat_history_async(
-        msg.platform,
-        msg.chat.id,
-        coordination_scope=history.coordination_scope,
-        thread_id=msg.chat.thread_id,
-        limit=get_settings().runtime.context_messages_per_chat,
-    )
-    if refreshed:
-        history.entries = refreshed
-
-
-def _collect_context_participants(
-    msg: UnifiedMessage,
-    *,
-    ancestors: Sequence[dict[str, Any]],
-    transcript_participants: Sequence[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Collect relevant users (trigger, reply target, mentions, transcript) with preferred names."""
-    people: list[dict[str, Any]] = []
-    seen: set[str] = set()
-
-    def _add_user(user: UnifiedUser | None) -> None:
-        if user is None or user.is_self:
-            return
-        uid = compact_user_id(user.id)
-        if uid in seen:
-            return
-        seen.add(uid)
-        username = (user.username or "").strip().lstrip("@")
-        if username == uid:
-            username = ""
-        preferred = resolve_preferred_name(
-            username=username or None,
-            first_name=user.first_name,
-            platform=msg.platform,
-        )
-        people.append(
-            {
-                "user_id": uid,
-                "user_name": (user.full_name or user.first_name or "").strip(),
-                "username": username,
-                "preferred_name": preferred or "",
-            }
-        )
-
-    _add_user(msg.from_user)
-    if msg.reply_to_message is not None:
-        _add_user(msg.reply_to_message.from_user)
-    for ent in msg.entities + msg.caption_entities:
-        if ent.type in {"MENTION", "TEXT_MENTION"} and ent.user is not None:
-            _add_user(ent.user)
-
-    for entry in (*ancestors, *transcript_participants):
-        raw_uid = entry.get("user_id")
-        if entry.get("is_bot") or raw_uid in (None, ""):
-            continue
-        uid = compact_user_id(raw_uid)
-        if uid in seen:
-            continue
-        seen.add(uid)
-        username = str(entry.get("username") or "").strip().lstrip("@")
-        if username == uid:
-            username = ""
-        display_name = str(entry.get("user_name") or "").strip()
-        first_name = display_name.split()[0] if display_name else None
-        preferred = resolve_preferred_name(
-            username=username or None,
-            first_name=first_name,
-            platform=msg.platform,
-        )
-        people.append(
-            {
-                "user_id": uid,
-                "user_name": display_name,
-                "username": username,
-                "preferred_name": preferred or "",
-            }
-        )
-    return people
-
-
 def _build_context_block(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
     *,
     ancestors: Sequence[dict[str, Any]] = (),
     transcript: ConversationTranscriptStats | None = None,
+    deleted_ids: set[str] | frozenset[str] = frozenset(),
 ) -> str:
-    participants = _collect_context_participants(
+    participants = collect_context_participants(
         msg,
         ancestors=ancestors,
-        transcript_participants=transcript.participants if transcript is not None else (),
+        rendered_entries=transcript.included_entries if transcript is not None else (),
+        deleted_ids=deleted_ids,
     )
     block = build_context_block(
         platform_name=platform.platform_name,
@@ -830,7 +578,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         prompt = extract_prompt(msg)
         retrieval_started = time.monotonic()
 
-        history, history_ms = await _timed(_acquire_interaction_history(platform, msg))
+        history, history_ms = await _timed(acquire_interaction_history(platform, msg))
         set_interaction_history(history)
 
         live_trigger = (
@@ -840,26 +588,41 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
         if live_trigger is not None:
             prompt = extract_prompt(live_trigger)
-        trigger_entry = _build_trigger_entry(msg, live_override=live_trigger)
+        trigger_entry = build_trigger_entry(
+            msg,
+            live_override=live_trigger,
+            deleted_ids=history.deleted_ids,
+        )
 
+        intervened_async = False
         if _should_use_speculative_reply(msg):
+            preflight_enabled = get_settings().ai.preflight.enabled
             if not await _passes_speculative_preflight(platform, msg, history, trigger_entry):
                 return "skipped", "speculative_preflight"
+            if preflight_enabled:
+                intervened_async = True
 
         reply_result, reply_chain_ms = await _timed(_resolve_reply_chain_safe(platform, msg, history))
-        await _refresh_persisted_history(platform, msg, history)
+        for anc in reply_result.ancestors:
+            if anc.get("msg_id") is not None:
+                history.extra_entries_by_id.setdefault(str(anc["msg_id"]), anc)
+        if reply_result.remote_lookups > 0:
+            intervened_async = True
+        if intervened_async:
+            await refresh_persisted_history(platform, msg, history)
 
         transcript = render_conversation_transcript(
             history.entries,
             trigger_entry,
             ancestors=reply_result.ancestors,
-            unavailable_reply_ids=reply_result.unavailable_ids,
+            unavailable_reply_ids=reply_result.unavailable_ids | history.deleted_ids,
         )
         context_block = _build_context_block(
             platform,
             msg,
             ancestors=reply_result.ancestors,
             transcript=transcript,
+            deleted_ids=history.deleted_ids,
         )
         reply_summary = format_reply_summary(reply_result.ancestors)
 
@@ -904,6 +667,7 @@ async def _resolve_reply_chain_safe(
             platform,
             scoped_entries=history.entries if history is not None else None,
             messages_by_id=history.messages_by_id if history is not None else None,
+            deleted_ids=history.deleted_ids if history is not None else None,
         )
     except Exception as error:
         logger.error("Error resolving reply chain: %s", error, exc_info=True)
@@ -926,10 +690,14 @@ async def _passes_speculative_preflight(
         return True
 
     scoped_entries = history.entries if history is not None else ()
-    effective_trigger = trigger_entry if trigger_entry is not None else _build_trigger_entry(msg)
+    deleted_ids = history.deleted_ids if history is not None else frozenset()
+    effective_trigger = (
+        trigger_entry if trigger_entry is not None else build_trigger_entry(msg, deleted_ids=deleted_ids)
+    )
     preflight_transcript = render_conversation_transcript(
         scoped_entries,
         effective_trigger,
+        unavailable_reply_ids=deleted_ids,
         max_recent_messages=6,
         max_chars=2_000,
         historical_max_chars=300,
@@ -938,6 +706,7 @@ async def _passes_speculative_preflight(
         platform,
         msg,
         transcript=preflight_transcript,
+        deleted_ids=deleted_ids,
     )
     eval_prompt = build_user_prompt(
         conversation=preflight_transcript.rendered,

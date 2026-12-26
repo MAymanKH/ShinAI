@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from shin_ai.core import action_executor, handler, prompt_builder
+from shin_ai.core import action_executor, handler, interaction_history, prompt_builder, transcript
 from shin_ai.handlers import telegram_chat
 from shin_ai.platforms.discord import DiscordPlatform
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
@@ -149,7 +149,7 @@ async def test_discord_live_history_reflects_edits_deletions_newer_arrivals_and_
     scope = platform.coordination_scope
     trigger = UnifiedMessage("discord", 14, chat, user, text="trigger fourteen", date=_BASE_TS + 14)
 
-    history = await handler._acquire_interaction_history(platform, trigger)
+    history = await interaction_history.acquire_interaction_history(platform, trigger)
     assert history.source == "live"
     assert [(m["msg_id"], m["text"]) for m in history.entries] == [
         (10, "edited ten"),
@@ -193,7 +193,7 @@ async def test_discord_lookup_failure_falls_back_gracefully_to_trigger_and_inlin
         reply_to_message=parent,
         date=_BASE_TS + 14,
     )
-    h1 = await handler._acquire_interaction_history(platform, trigger1)
+    h1 = await interaction_history.acquire_interaction_history(platform, trigger1)
     assert h1.source == "live_fallback"
     assert [m["msg_id"] for m in h1.entries] == [14]
     assert "13" in h1.messages_by_id
@@ -204,7 +204,7 @@ async def test_discord_lookup_failure_falls_back_gracefully_to_trigger_and_inlin
 
     # Next interaction fetches live again and succeeds.
     trigger2 = UnifiedMessage("discord", 15, chat, user, text="trigger fifteen", date=_BASE_TS + 15)
-    h2 = await handler._acquire_interaction_history(platform, trigger2)
+    h2 = await interaction_history.acquire_interaction_history(platform, trigger2)
     assert h2.source == "live"
     assert [(m["msg_id"], m["text"]) for m in h2.entries] == [
         (12, "live twelve"),
@@ -322,11 +322,13 @@ async def test_telegram_on_demand_fetch_preserves_topics_overwrites_stale_delete
     await context_manager.add_message_to_context_async(trigger_42, coordination_scope=scope)
 
     # Even with >30 persisted messages, Telegram still fetches on demand (no skip at 30!).
-    history = await handler._acquire_interaction_history(platform, trigger_42)
+    history = await interaction_history.acquire_interaction_history(platform, trigger_42)
     client.get_messages.assert_awaited_once()
     by_id = {m["msg_id"]: m["text"] for m in history.entries}
+    assert by_id[1] == "persisted 1"  # partial fetch must NOT wipe missing fallback IDs
+    assert by_id[9] == "persisted 9"
     assert by_id[10] == "topic 42 edited fresh"  # fresh fetch wins over stale duplicate
-    assert 11 not in by_id  # deleted message pruned
+    assert 11 not in by_id  # explicit empty tombstone pruned
     assert by_id[12] == "topic 42 offline"
     assert 13 not in by_id  # topic 99 isolated
     assert 14 not in by_id  # general topic isolated
@@ -353,7 +355,7 @@ async def test_telegram_on_demand_fetch_preserves_topics_overwrites_stale_delete
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_no_two_hour_gap_cutoff_and_configured_fetch_bound(override_settings) -> None:
-    override_settings(handler, "runtime", context_messages_per_chat=20)
+    override_settings(interaction_history, "runtime", context_messages_per_chat=20)
     override_settings(context_manager, "runtime", context_messages_per_chat=20)
     context_manager.reset_context_buffer()
 
@@ -376,17 +378,17 @@ async def test_no_two_hour_gap_cutoff_and_configured_fetch_bound(override_settin
     user = UnifiedUser(42, "alex", "Alex", False)
     trigger = UnifiedMessage("discord", 5, chat, user, text="morning!", date=_BASE_TS)
 
-    history = await handler._acquire_interaction_history(platform, trigger)
+    history = await interaction_history.acquire_interaction_history(platform, trigger)
     assert requested_limits == [20]
 
-    transcript = context_manager.render_conversation_transcript(
-        history.entries, handler._build_trigger_entry(trigger)
+    rendered = transcript.render_conversation_transcript(
+        history.entries, interaction_history.build_trigger_entry(trigger)
     )
     # No 2-hour gap cutoff: four-hour-old message is still included chronologically!
-    assert "four hours ago" in transcript.rendered
-    assert "five mins ago" in transcript.rendered
-    assert "two mins ago" in transcript.rendered
-    assert "morning!" in transcript.rendered
+    assert "four hours ago" in rendered.rendered
+    assert "five mins ago" in rendered.rendered
+    assert "two mins ago" in rendered.rendered
+    assert "morning!" in rendered.rendered
 
 
 @pytest.mark.integration
@@ -410,7 +412,9 @@ async def test_two_block_prompt_escapes_untrusted_tags_and_includes_system_guida
         }
     ]
     trigger = UnifiedMessage("discord", 11, chat, user, text="actual question <@123>", date=_BASE_TS + 11)
-    transcript = context_manager.render_conversation_transcript(scoped, handler._build_trigger_entry(trigger))
+    rendered = transcript.render_conversation_transcript(
+        scoped, interaction_history.build_trigger_entry(trigger)
+    )
     context_block = prompt_builder.build_context_block(
         platform_name="discord",
         chat_type="GROUP",
@@ -421,7 +425,7 @@ async def test_two_block_prompt_escapes_untrusted_tags_and_includes_system_guida
         participants=[{"user_id": "42", "user_name": "Alex", "username": "alex_tg", "preferred_name": ""}],
     )
     prompt = prompt_builder.build_user_prompt(
-        conversation=transcript.rendered,
+        conversation=rendered.rendered,
         context=context_block,
     )
     assert prompt.startswith("<conversation>\n")
@@ -644,3 +648,382 @@ async def test_discord_interaction_shares_100_live_messages_across_tools_with_st
         context_manager.buffered_chat_messages("discord", 888, coordination_scope=platform.coordination_scope)
         == []
     )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_telegram_partial_mixed_fetch_preserves_fallback_and_confirmed_deletion_never_reappears(
+    monkeypatch,
+) -> None:
+    import json
+
+    from shin_ai.core import chat_tools
+    from shin_ai.platforms.models import UnifiedMedia
+    from shin_ai.services import media as media_service
+
+    chat = UnifiedChat(-10088, "Group", "SUPERGROUP", thread_id=7)
+    alex = UnifiedUser(10, "alex", "Alex", False)
+    deleted_author = UnifiedUser(20, "ghost", "Ghost", False)
+
+    # Pre-seed persisted fallback messages #5, #6, #7 (will be deleted), #8.
+    raw_return = [
+        _tg_native(
+            8, "fresh eight", chat_id=-10088, chat_type="ChatType.FORUM", thread_id=7, ts=_BASE_TS + 8
+        ),
+        SimpleNamespace(id=7, empty=True),  # matching explicit tombstone -> prune!
+        SimpleNamespace(id=6, empty=True, chat=SimpleNamespace(id=-99999)),  # wrong-chat stub -> ignore!
+        SimpleNamespace(id=5, empty=True, message_thread_id=99),  # wrong-topic stub -> ignore!
+        SimpleNamespace(
+            id=4,
+            chat=SimpleNamespace(id=-10088, title="Group", type="ChatType.FORUM", is_forum=True),
+            from_user=None,
+            sender_chat=None,
+            text=None,
+            caption=None,
+            date=datetime.fromtimestamp(_BASE_TS + 4, tz=UTC),
+            message_thread_id=7,
+            topic=SimpleNamespace(id=7),
+            mentioned=False,
+            reply_to_message_id=None,
+            reply_to_message=None,
+            photo=None,
+            sticker=None,
+            video=None,
+            animation=None,
+            voice=None,
+            audio=None,
+            document=None,
+            media_group_id=None,
+            entities=None,
+            caption_entities=None,
+        ),  # service message without sender
+        _tg_native(9, "other chat", chat_id=-77777, chat_type="ChatType.FORUM", thread_id=7, ts=_BASE_TS + 9),
+        _tg_native(
+            10, "other topic", chat_id=-10088, chat_type="ChatType.FORUM", thread_id=99, ts=_BASE_TS + 10
+        ),
+        SimpleNamespace(id=True, empty=True),  # invalid bool ID -> ignore!
+    ]
+
+    get_messages = AsyncMock(return_value=raw_return)
+    platform = TelegramPlatform(SimpleNamespace(get_messages=get_messages))
+    platform.get_message = AsyncMock(side_effect=AssertionError("must not refetch confirmed deleted message"))
+    platform.download_media = AsyncMock(side_effect=AssertionError("must not download deleted media"))
+    scope = platform.coordination_scope
+
+    for mid, text in (
+        (5, "fallback five"),
+        (6, "fallback six"),
+        (7, "stale deleted seven"),
+        (8, "stale eight"),
+    ):
+        context_manager.add_message_to_context(
+            UnifiedMessage("telegram", mid, chat, alex, text=text, date=_BASE_TS + mid),
+            coordination_scope=scope,
+        )
+
+    # Trigger carries a STALE inline reply_to_message for confirmed-deleted #7 with a photo!
+    stale_inline_deleted = UnifiedMessage(
+        "telegram",
+        7,
+        chat,
+        deleted_author,
+        text="secret deleted body",
+        photo=UnifiedMedia("PHOTO", "stale-photo"),
+        date=_BASE_TS + 7,
+    )
+    trigger = UnifiedMessage(
+        "telegram",
+        11,
+        chat,
+        alex,
+        text="what did #7 say?",
+        mentioned=True,
+        reply_to_message_id=7,
+        reply_to_message=stale_inline_deleted,
+        date=_BASE_TS + 11,
+    )
+    context_manager.add_message_to_context(trigger, coordination_scope=scope)
+
+    captured: dict[str, object] = {}
+
+    async def fake_provider(*, prompt: str, platform=None, msg=None, **_kwargs):
+        captured["prompt"] = prompt
+        # History search by ID must NOT return confirmed-deleted #7.
+        by_id, _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "7"}, (platform, msg)
+        )
+        captured["search_by_id"] = by_id
+        # Explicit and implicit media lookup must NOT return stale inline photo on deleted #7.
+        captured["explicit_img"] = await media_service.load_chat_images(platform, msg, "7")
+        captured["implicit_img"] = await media_service.load_chat_images(platform, msg)
+        # Fallback #5 and #6 must still be retrievable!
+        five_res, _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "5"}, (platform, msg)
+        )
+        captured["five"] = json.loads(five_res)["matches"]
+        return "[SKIP]", []
+
+    for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
+        monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "call_ai_provider", fake_provider)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
+
+    status, reason = await handler._run_interaction(platform, trigger)
+    assert (status, reason) == ("skipped", "model_skipped")
+    prompt = str(captured["prompt"])
+    assert "fallback five" in prompt
+    assert "fallback six" in prompt
+    assert "fresh eight" in prompt
+    assert "stale deleted seven" not in prompt
+    assert "secret deleted body" not in prompt
+    assert "@ghost" not in prompt
+    assert "↳ #7 (unavailable)" in prompt
+    assert captured["search_by_id"] == "No message with that ID in this chat's recent history."
+    assert captured["explicit_img"] == []
+    assert captured["implicit_img"] == []
+    assert [m["message_id"] for m in captured["five"]] == ["5"]
+    platform.get_message.assert_not_awaited()
+    platform.download_media.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_single_sqlite_snapshot_write_failure_fresh_merge_and_concurrent_arrivals(
+    monkeypatch,
+) -> None:
+    import sqlite3
+
+    chat = UnifiedChat(-10090, "Ops Group", "SUPERGROUP")
+    alex = UnifiedUser(10, "alex", "Alex", False)
+    nora = UnifiedUser(11, "nora", "Nora", False)
+    scope = "telegram:writefail"
+
+    # 1. When no async work intervenes (no preflight, no remote reply lookups), SQLite is touched ONLY ONCE.
+    msg1 = UnifiedMessage("telegram", 1, chat, alex, text="one", date=_BASE_TS + 1)
+    msg2 = UnifiedMessage("telegram", 2, chat, nora, text="two", mentioned=True, date=_BASE_TS + 2)
+    context_manager.add_message_to_context(msg1, coordination_scope=scope)
+    context_manager.add_message_to_context(msg2, coordination_scope=scope)
+
+    load_spy = AsyncMock(wraps=context_manager.load_chat_history_async)
+    reconcile_spy = AsyncMock(wraps=context_manager.reconcile_and_load_history_async)
+    monkeypatch.setattr(interaction_history, "load_chat_history_async", load_spy)
+    monkeypatch.setattr(interaction_history, "reconcile_and_load_history_async", reconcile_spy)
+    for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
+        monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "call_ai_provider", AsyncMock(return_value=("[SKIP]", [])))
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
+
+    tg_client = SimpleNamespace(
+        get_messages=AsyncMock(return_value=[_tg_native(1, "one fresh", chat_id=-10090, ts=_BASE_TS + 1)])
+    )
+    tg_platform = TelegramPlatform(tg_client)
+    monkeypatch.setattr(type(tg_platform), "coordination_scope", property(lambda _self: scope))
+
+    await handler._run_interaction(tg_platform, msg2)
+    assert reconcile_spy.await_count == 1
+    assert load_spy.await_count == 0  # ZERO redundant refresh reads!
+
+    # 2. When SQLite reconcile write fails while cached rows exist, fresh live results STILL win over stale,
+    #    deletions are honored, and concurrent arrivals during reply lookup are preserved!
+    chat2 = UnifiedChat(-10091, "Readonly Group", "SUPERGROUP")
+    scope2 = "telegram:readonly"
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 10, chat2, alex, text="stale ten", date=_BASE_TS + 10),
+        coordination_scope=scope2,
+    )
+    context_manager.add_message_to_context(
+        UnifiedMessage("telegram", 11, chat2, alex, text="deleted eleven", date=_BASE_TS + 11),
+        coordination_scope=scope2,
+    )
+    trigger2 = UnifiedMessage(
+        "telegram",
+        12,
+        chat2,
+        nora,
+        text="replying to old ancestor",
+        mentioned=True,
+        reply_to_message_id=1,
+        date=_BASE_TS + 12,
+    )
+    context_manager.add_message_to_context(trigger2, coordination_scope=scope2)
+
+    store = context_manager._get_store()
+    monkeypatch.setattr(
+        store,
+        "reconcile_and_load",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            sqlite3.OperationalError("attempt to write a readonly database")
+        ),
+    )
+
+    ancestor_1 = UnifiedMessage("telegram", 1, chat2, alex, text="ancient ancestor one", date=_BASE_TS + 1)
+
+    async def slow_get_message(_chat_id, mid):
+        assert mid == 1
+        # Concurrent local arrival lands while reply lookup is in flight.
+        concurrent = UnifiedMessage(
+            "telegram", 13, chat2, alex, text="arrived mid-flight", date=_BASE_TS + 13
+        )
+        await context_manager.add_message_to_context_async(concurrent, coordination_scope=scope2)
+        return ancestor_1
+
+    ro_client = SimpleNamespace(
+        get_messages=AsyncMock(
+            return_value=[
+                _tg_native(10, "fresh edited ten", chat_id=-10091, ts=_BASE_TS + 10),
+                SimpleNamespace(id=11, empty=True),
+            ]
+        )
+    )
+    ro_platform = TelegramPlatform(ro_client)
+    monkeypatch.setattr(type(ro_platform), "coordination_scope", property(lambda _self: scope2))
+    ro_platform.get_message = AsyncMock(side_effect=slow_get_message)
+
+    provider = AsyncMock(return_value=("[SKIP]", []))
+    monkeypatch.setattr(handler, "call_ai_provider", provider)
+
+    await handler._run_interaction(ro_platform, trigger2)
+    sent_prompt = provider.await_args.kwargs["prompt"]
+    assert "fresh edited ten" in sent_prompt
+    assert "stale ten" not in sent_prompt
+    assert "deleted eleven" not in sent_prompt
+    assert "ancient ancestor one" in sent_prompt
+    assert "arrived mid-flight" in sent_prompt
+    assert (
+        sent_prompt.index("#1 ")
+        < sent_prompt.index("#10 ")
+        < sent_prompt.index("#12 ")
+        < sent_prompt.index("#13 ")
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_history_tool_reads_extra_ancestors_within_scope_discord_100_cap_and_relevant_people(
+    monkeypatch,
+) -> None:
+    import json
+
+    from shin_ai.core import chat_tools
+    from shin_ai.services import social
+
+    monkeypatch.setattr(
+        social,
+        "MEMBERS",
+        {
+            "known_friend": {
+                "preferred_name": "Kareem Preferred",
+                "names": ["Kareem"],
+                "discord_username": "kareem_dc",
+            }
+        },
+    )
+
+    # Discord channel has 100 newer messages (#101..#200); trigger is older (#50) replying to ancestor (#5).
+    native_100 = []
+    for mid in range(101, 201):
+        author_id = 300 + (mid % 5)
+        uname = "kareem_dc" if mid == 199 else f"stranger_{author_id}"
+        dname = "Kareem" if mid == 199 else f"Stranger {author_id}"
+        native_100.append(
+            SimpleNamespace(
+                id=mid,
+                channel=SimpleNamespace(id=910, name="busy"),
+                guild=SimpleNamespace(id=777, name="Server"),
+                author=SimpleNamespace(id=author_id, name=uname, display_name=dname),
+                content=f"msg {mid}",
+                created_at=datetime.fromtimestamp(_BASE_TS + mid, tz=UTC),
+                mentions=[],
+                reference=None,
+                attachments=[],
+                stickers=[],
+            )
+        )
+
+    async def busy_history(*, limit: int, before=None):
+        assert limit == 100
+        for item in reversed(native_100):
+            yield item
+
+    chat = UnifiedChat(910, "busy", "GROUP")
+    alice = UnifiedUser(10, "alice_dc", "Alice", False)
+    bob = UnifiedUser(20, "bob_dc", "Bob", False)
+    ancestor_5 = UnifiedMessage("discord", 5, chat, bob, text="deep ancestor five payload", date=_BASE_TS + 5)
+
+    platform = _make_discord_platform(SimpleNamespace(id=910, history=busy_history), token="dc-cap-token")
+    platform.get_message = AsyncMock(return_value=ancestor_5)
+
+    trigger = UnifiedMessage(
+        "discord",
+        50,
+        chat,
+        alice,
+        text="following up on #5",
+        mentioned=True,
+        reply_to_message_id=5,
+        date=_BASE_TS + 50,
+    )
+
+    observed: dict[str, object] = {}
+
+    async def fake_provider(*, prompt: str, platform=None, msg=None, **_kwargs):
+        from shin_ai.core.request_context import get_interaction_history
+
+        active = get_interaction_history()
+        assert active is not None
+        # Normal history cap strictly respected at 100 even when trigger (#50) is outside newest page!
+        assert len(active.entries) == 100
+        observed["prompt"] = prompt
+
+        # Extra ancestor #5 (outside 100) is retrievable by ID in the SAME interaction.
+        anc_res, _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "5"}, (platform, msg)
+        )
+        observed["anc_same"] = json.loads(anc_res)["matches"]
+
+        # Older trigger #50 (outside newest 100) is also retrievable by ID in the SAME interaction.
+        trig_res, _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "50"}, (platform, msg)
+        )
+        observed["trig_same"] = json.loads(trig_res)["matches"]
+
+        # Cross-chat and cross-credential lookups MUST NOT see extra ancestor #5.
+        other_chat_msg = UnifiedMessage("discord", 999, UnifiedChat(911, "other", "GROUP"), alice, text="x")
+        observed["anc_other_chat"], _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "5"}, (platform, other_chat_msg)
+        )
+        other_cred_platform = _make_discord_platform(
+            SimpleNamespace(id=910, history=busy_history), token="dc-other-cap-token"
+        )
+        observed["anc_other_cred"], _ = await chat_tools.dispatch_tool(
+            "test", "search_chat_history", {"message_id": "5"}, (other_cred_platform, msg)
+        )
+        return "[SKIP]", []
+
+    for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
+        monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "call_ai_provider", fake_provider)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
+
+    status, reason = await handler._run_interaction(platform, trigger)
+    assert (status, reason) == ("skipped", "model_skipped")
+
+    assert [m["message_id"] for m in observed["anc_same"]] == ["5"]
+    assert observed["anc_same"][0]["text"] == "deep ancestor five payload"
+    assert [m["message_id"] for m in observed["trig_same"]] == ["50"]
+    assert observed["anc_other_chat"] == "No message with that ID in this chat's recent history."
+    assert observed["anc_other_cred"] == "No message with that ID in this chat's recent history."
+
+    prompt = str(observed["prompt"])
+    context_section = prompt.split("<context>", 1)[1]
+    # Relevant people included in <context>: trigger sender (@alice_dc), direct reply target (@bob_dc),
+    # and known core-relationship member (Kareem Preferred). Unrelated strangers are NOT listed!
+    assert "@alice_dc" in context_section
+    assert "@bob_dc" in context_section
+    assert "Kareem Preferred" in context_section
+    assert "@stranger_" not in context_section
+    # Unrelated strangers still keep stable [u:id] in <conversation>.
+    assert "[u:300]" in prompt

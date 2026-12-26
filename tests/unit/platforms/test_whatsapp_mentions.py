@@ -176,9 +176,8 @@ async def test_incoming_lid_mentions_resolve_names_canonical_ids_and_bot_self() 
     assert msg.reply_to_message.from_user.id == "201234567890@s.whatsapp.net"
     assert msg.reply_to_message.from_user.first_name == "Omar"
 
-    # Mention labels surface [YOU] and human-readable names with canonical compact IDs.
-    labels = context_manager.mentioned_user_labels(msg)
-    assert labels == ["[YOU] [u:201000000000]", "Omar [u:201234567890]"]
+    # Mention extraction resolves canonical compact user IDs for bot and Omar.
+    assert context_manager.mentioned_users(msg) == ["201000000000", "201234567890"]
 
 
 @pytest.mark.asyncio

@@ -22,7 +22,14 @@ def test_oversized_chat_messages_are_not_retained_at_full_size() -> None:
         for index in range(1_000):
             store.upsert(
                 f"chat-{index}",
-                [{"platform": "telegram", "msg_id": index, "text": f"{oversized}{index}", "timestamp": 1000.0 + index}],
+                [
+                    {
+                        "platform": "telegram",
+                        "msg_id": index,
+                        "text": f"{oversized}{index}",
+                        "timestamp": 1000.0 + index,
+                    }
+                ],
             )
 
         gc.collect()

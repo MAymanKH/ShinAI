@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from shin_ai.core import chat_tools, handler
+from shin_ai.core import chat_tools, handler, interaction_history, transcript
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedMessageEntity, UnifiedUser
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.services import replies
@@ -59,7 +59,7 @@ async def test_acquire_interaction_history_isolates_store_and_fetch_errors(monke
     )
 
     with caplog.at_level("WARNING", logger="shin_ai"):
-        history = await handler._acquire_interaction_history(platform, msg)
+        history = await interaction_history.acquire_interaction_history(platform, msg)
 
     assert history.source == "live_fallback"
     assert [entry["msg_id"] for entry in history.entries] == [10]
@@ -287,7 +287,7 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
     user = UnifiedUser(2, "alex", "Alex", False, last_name="Stone")
     msg = UnifiedMessage("telegram", 10, chat, user, text="@shin hi", mentioned=True)
     platform = SimpleNamespace(platform_name="telegram", coordination_scope="tg:1")
-    stats = context_manager.ConversationTranscriptStats(
+    stats = transcript.ConversationTranscriptStats(
         rendered='[2026-12-25]\n19:10:00 #9 Alex Stone [u:2]: "hello"\n19:10:05 #10 Alex Stone [u:2]: "@shin hi"',
         included_ids={"9", "10"},
         included_messages=2,
@@ -297,7 +297,6 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
         trigger_truncated=False,
         trigger_original_chars=8,
         chars=96,
-        participants=(),
     )
 
     monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))

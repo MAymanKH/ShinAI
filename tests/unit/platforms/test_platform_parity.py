@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from shin_ai.core import handler
+from shin_ai.core import interaction_history, transcript
 from shin_ai.platforms.discord import DiscordPlatform
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
@@ -102,18 +102,18 @@ async def test_discord_live_history_loads_multi_image_without_sqlite_or_refetch(
         date=datetime(2026, 12, 3, 20, 0, 43, tzinfo=UTC).timestamp(),
     )
 
-    history = await handler._acquire_interaction_history(platform, trigger)
+    history = await interaction_history.acquire_interaction_history(platform, trigger)
     set_interaction_history(history)
     # Discord does not record to SQLite.
     assert (
         context_manager.buffered_chat_messages("discord", 555, coordination_scope=platform.coordination_scope)
         == []
     )
-    transcript = context_manager.render_conversation_transcript(
-        history.entries, handler._build_trigger_entry(trigger)
+    rendered = transcript.render_conversation_transcript(
+        history.entries, interaction_history.build_trigger_entry(trigger)
     )
-    assert "#101 " in transcript.rendered and "[photo, document]" in transcript.rendered
-    assert "#102 " in transcript.rendered and "#103 " in transcript.rendered
+    assert "#101 " in rendered.rendered and "[photo, document]" in rendered.rendered
+    assert "#102 " in rendered.rendered and "#103 " in rendered.rendered
 
     # Converting the multi-image Discord message keeps all 3 photos and sets document size_bytes.
     unified_photo = platform.to_unified_message(photo_msg)
@@ -232,11 +232,13 @@ async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_docume
         "120363000111@g.us",
         coordination_scope=platform.coordination_scope,
     )
-    transcript = context_manager.render_conversation_transcript(scoped, handler._build_trigger_entry(trigger))
-    assert '#SYNC-1 Omar [u:201234567890] [photo]: "High-res receipt"' in transcript.rendered
+    rendered = transcript.render_conversation_transcript(
+        scoped, interaction_history.build_trigger_entry(trigger)
+    )
+    assert '#SYNC-1 Omar [u:201234567890] [photo]: "High-res receipt"' in rendered.rendered
     assert (
         '#SYNC-2 Nora [u:201111111111] mentions:201234567890: "@201234567890 check that receipt"'
-        in transcript.rendered
+        in rendered.rendered
     )
 
     # Even if ContextBuffer is reset, WhatsAppPlatform recovers synced messages & image docs from its cache.

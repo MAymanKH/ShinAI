@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.core.request_context import get_interaction_history
+from shin_ai.core.transcript import sanitize_display_name, text_excerpt
 from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
@@ -25,9 +26,7 @@ from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id, norma
 from shin_ai.utils.context_manager import (
     build_message_entry,
     reply_parent_id,
-    sanitize_display_name,
     scoped_chat_messages,
-    text_excerpt,
 )
 from shin_ai.utils.logger_config import logger
 
@@ -346,6 +345,7 @@ async def resolve_reply_chain(
     *,
     scoped_entries: Sequence[dict[str, Any]] | None = None,
     messages_by_id: dict[str, UnifiedMessage] | None = None,
+    deleted_ids: set[str] | frozenset[str] | None = None,
 ) -> ReplyChainResult:
     """Resolve up to 10 ancestors using scoped history first, then at most 4 remote lookups."""
     parent_id = reply_parent_id(msg)
@@ -376,8 +376,16 @@ async def resolve_reply_chain(
     if messages_by_id is None:
         messages_by_id = active_history.messages_by_id if active_history is not None else {}
 
+    confirmed_deleted = (
+        frozenset(str(mid) for mid in deleted_ids)
+        if deleted_ids is not None
+        else (active_history.deleted_ids if active_history is not None else frozenset())
+    )
+
     known_entries = {
-        str(entry["msg_id"]): entry for entry in scoped_entries if entry.get("msg_id") is not None
+        str(entry["msg_id"]): entry
+        for entry in scoped_entries
+        if entry.get("msg_id") is not None and str(entry["msg_id"]) not in confirmed_deleted
     }
     visited = {str(msg.id)}
     chat_id = normalize_chat_id(msg.platform, msg.chat.id)
@@ -394,6 +402,10 @@ async def resolve_reply_chain(
         if parent_key in visited:
             break
         visited.add(parent_key)
+
+        if parent_key in confirmed_deleted:
+            unavailable_ids.add(parent_key)
+            break
 
         entry = known_entries.get(parent_key)
         if entry is not None:
@@ -439,17 +451,18 @@ async def resolve_reply_chain(
             unavailable_ids.add(parent_key)
             break
 
+        resolved_entry = _entry_from_unified_parent(candidate)
         if active_history is not None:
             active_history.messages_by_id.setdefault(parent_key, candidate)
+            active_history.extra_entries_by_id.setdefault(parent_key, resolved_entry)
 
-        resolved_entry = _entry_from_unified_parent(candidate)
         ancestors.append(resolved_entry)
         parent_id = resolved_entry.get("reply_to_id")
         inline_parent = candidate.reply_to_message
 
     if parent_id is not None:
         tail_key = str(parent_id)
-        if tail_key not in visited and tail_key not in known_entries:
+        if tail_key in confirmed_deleted or (tail_key not in visited and tail_key not in known_entries):
             unavailable_ids.add(tail_key)
 
     logger.debug(

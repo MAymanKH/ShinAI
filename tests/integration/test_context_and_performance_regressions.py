@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
-from shin_ai.core import handler, lifecycle
+from shin_ai.core import handler, interaction_history, lifecycle, transcript
 from shin_ai.core.action_executor import ActionExecutionResult
 from shin_ai.core.interaction_scheduler import InteractionScheduler
 from shin_ai.platforms.discord import DiscordPlatform
@@ -85,14 +85,14 @@ async def test_telegram_fresh_fetch_wins_over_stale_saved_duplicate_and_recovers
     context_manager.add_message_to_context(msg2, coordination_scope=platform.coordination_scope)
     context_manager.add_message_to_context(msg3, coordination_scope=platform.coordination_scope)
 
-    history = await handler._acquire_interaction_history(platform, msg3)
+    history = await interaction_history.acquire_interaction_history(platform, msg3)
     client.get_messages.assert_awaited_once()
-    transcript = context_manager.render_conversation_transcript(
-        history.entries, handler._build_trigger_entry(msg3)
+    rendered = transcript.render_conversation_transcript(
+        history.entries, interaction_history.build_trigger_entry(msg3)
     )
-    assert '#1 Alex [u:10]: "first message"' in transcript.rendered
-    assert '#2 Alex [u:10]: "edited fresh two"' in transcript.rendered
-    assert "stale saved two" not in transcript.rendered
+    assert '#1 Alex [u:10]: "first message"' in rendered.rendered
+    assert '#2 Alex [u:10]: "edited fresh two"' in rendered.rendered
+    assert "stale saved two" not in rendered.rendered
 
 
 @pytest.mark.integration
@@ -112,12 +112,12 @@ async def test_telegram_and_discord_transient_failures_fall_back_and_recover_on_
     context_manager.add_message_to_context(saved_prior, coordination_scope=tg_platform.coordination_scope)
     context_manager.add_message_to_context(tg_trigger, coordination_scope=tg_platform.coordination_scope)
 
-    fallback = await handler._acquire_interaction_history(tg_platform, tg_trigger)
+    fallback = await interaction_history.acquire_interaction_history(tg_platform, tg_trigger)
     assert tg_client.get_messages.await_count == 1
     assert fallback.source == "sqlite_fallback"
     assert [m["msg_id"] for m in fallback.entries] == [4, 5]
 
-    recovered = await handler._acquire_interaction_history(tg_platform, tg_trigger)
+    recovered = await interaction_history.acquire_interaction_history(tg_platform, tg_trigger)
     assert tg_client.get_messages.await_count == 2
     assert recovered.source == "live_merged"
     assert any(m["msg_id"] == 1 and m["text"] == "recovered" for m in recovered.entries)
@@ -143,12 +143,12 @@ async def test_telegram_and_discord_transient_failures_fall_back_and_recover_on_
     dc_platform.token = "dc-retry-token"
     dc_trigger = UnifiedMessage("discord", 11, UnifiedChat(555, "general", "GROUP"), user, text="yo")
 
-    dc_fallback = await handler._acquire_interaction_history(dc_platform, dc_trigger)
+    dc_fallback = await interaction_history.acquire_interaction_history(dc_platform, dc_trigger)
     assert attempts == 1
     assert dc_fallback.source == "live_fallback"
     assert [m["msg_id"] for m in dc_fallback.entries] == [11]
 
-    dc_live = await handler._acquire_interaction_history(dc_platform, dc_trigger)
+    dc_live = await interaction_history.acquire_interaction_history(dc_platform, dc_trigger)
     assert attempts == 2
     assert dc_live.source == "live"
     assert [(m["msg_id"], m["text"]) for m in dc_live.entries] == [(10, "discord prior"), (11, "yo")]
@@ -342,7 +342,7 @@ async def test_whatsapp_live_action_authorization_bypasses_caches() -> None:
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_external_context_lookup_timeouts_fall_back_gracefully(monkeypatch, override_settings) -> None:
-    override_settings(handler, "runtime", context_lookup_timeout_seconds=0.05)
+    override_settings(interaction_history, "runtime", context_lookup_timeout_seconds=0.05)
     override_settings(replies, "runtime", context_lookup_timeout_seconds=0.05)
 
     async def hang(*_args, **_kwargs):
@@ -360,7 +360,7 @@ async def test_external_context_lookup_timeouts_fall_back_gracefully(monkeypatch
     )
 
     # 1. History fetch timeout falls back cleanly to SQLite.
-    fallback = await handler._acquire_interaction_history(platform, trigger)
+    fallback = await interaction_history.acquire_interaction_history(platform, trigger)
     assert fallback.source == "sqlite_fallback"
 
     # 2. Reply chain remote lookup timeout falls back with parent marked unavailable.
