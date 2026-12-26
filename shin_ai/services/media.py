@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import partial
 
+from shin_ai.core.request_context import InteractionHistory, get_interaction_history
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage
 from shin_ai.services.audio_transcriber import transcribe_audio_source
@@ -40,6 +41,21 @@ def _same_chat(msg: UnifiedMessage, chat: UnifiedMessage) -> bool:
     )
 
 
+def _scoped_interaction_history(platform: PlatformAdapter, msg: UnifiedMessage) -> InteractionHistory | None:
+    history = get_interaction_history()
+    if history is None:
+        return None
+    scope = getattr(platform, "coordination_scope", platform.platform_name)
+    if history.matches(
+        platform=msg.platform,
+        chat_id=msg.chat.id,
+        coordination_scope=scope,
+        thread_id=msg.chat.thread_id,
+    ):
+        return history
+    return None
+
+
 async def _explicit_message(
     platform: PlatformAdapter, msg: UnifiedMessage, message_id: str
 ) -> UnifiedMessage | None:
@@ -48,7 +64,7 @@ async def _explicit_message(
     if platform.uses_integer_message_ids:
         if not message_id.isascii() or not message_id.isdecimal() or len(message_id) > 20:
             return None
-        target_id = int(message_id)
+        target_id: int | str = int(message_id)
     else:
         target_id = message_id
     candidate = msg
@@ -58,8 +74,15 @@ async def _explicit_message(
         if str(candidate.id) == str(target_id):
             return candidate
         candidate = candidate.reply_to_message
+    history = _scoped_interaction_history(platform, msg)
+    if history is not None:
+        cached = history.messages_by_id.get(str(target_id))
+        if cached is not None and str(cached.id) == str(target_id) and _same_chat(cached, msg):
+            return cached
     target = await platform.get_message(msg.chat.id, target_id)
     if target and str(target.id) == str(target_id) and _same_chat(target, msg):
+        if history is not None:
+            history.messages_by_id[str(target_id)] = target
         return target
     return None
 
@@ -67,6 +90,7 @@ async def _explicit_message(
 async def _reply_chain(
     platform: PlatformAdapter, start: UnifiedMessage, seen: set[str]
 ) -> AsyncIterator[UnifiedMessage]:
+    history = _scoped_interaction_history(platform, start)
     current = start
     for depth in range(11):
         key = str(current.id)
@@ -78,7 +102,15 @@ async def _reply_chain(
             break
         reply = current.reply_to_message
         if reply is None and current.reply_to_message_id is not None:
-            reply = await platform.get_message(start.chat.id, current.reply_to_message_id)
+            parent_key = str(current.reply_to_message_id)
+            if history is not None:
+                cached = history.messages_by_id.get(parent_key)
+                if cached is not None and _same_chat(cached, start):
+                    reply = cached
+            if reply is None:
+                reply = await platform.get_message(start.chat.id, current.reply_to_message_id)
+                if reply is not None and _same_chat(reply, start) and history is not None:
+                    history.messages_by_id[parent_key] = reply
         if not reply:
             break
         current = reply
@@ -87,6 +119,7 @@ async def _reply_chain(
 async def _recent_candidates(
     platform: PlatformAdapter, msg: UnifiedMessage, seen: set[str], *, audio: bool = False
 ) -> AsyncIterator[UnifiedMessage]:
+    history = _scoped_interaction_history(platform, msg)
     recent_messages = get_recent_audio_messages if audio else get_recent_media_messages
     for entry in recent_messages(
         platform.platform_name,
@@ -96,12 +129,21 @@ async def _recent_candidates(
         thread_id=msg.chat.thread_id,
     ):
         target_id = entry["msg_id"]
-        if str(target_id) in seen:
+        target_key = str(target_id)
+        if target_key in seen:
             continue
-        target = await platform.get_message(msg.chat.id, target_id)
-        if target and str(target.id) == str(target_id) and _same_chat(target, msg):
-            seen.add(str(target_id))
+        target = history.messages_by_id.get(target_key) if history is not None else None
+        if target is None or not _same_chat(target, msg):
+            target = await platform.get_message(msg.chat.id, target_id)
+            if target and str(target.id) == target_key and _same_chat(target, msg) and history is not None:
+                history.messages_by_id[target_key] = target
+        if target and str(target.id) == target_key and _same_chat(target, msg):
+            seen.add(target_key)
             yield target
+
+    # When interaction history is already loaded, never refetch platform history per tool call.
+    if history is not None:
+        return
 
     fetcher = getattr(platform, "get_recent_media_before", None)
     if callable(fetcher):

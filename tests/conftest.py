@@ -76,7 +76,7 @@ def request_tracker_database(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def context_store_database(monkeypatch, tmp_path):
-    from shin_ai.core import handler
+    from shin_ai.core import request_context
     from shin_ai.utils import context_manager
 
     path = tmp_path / "data" / "chat_context.sqlite3"
@@ -87,7 +87,7 @@ def context_store_database(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(context_manager, "get_settings", lambda: isolated)
     context_manager.reset_context_buffer()
-    handler.clear_member_status_cache()
+    request_context.reset_request_context()
     yield path
     context_manager.reset_context_buffer()
-    handler.clear_member_status_cache()
+    request_context.reset_request_context()

@@ -5,6 +5,7 @@ from pyrogram import Client, enums
 from pyrogram.types import ChatPermissions, Message
 
 from shin_ai.platforms.base import (
+    HistoryFetchResult,
     HistoryLookupError,
     PlatformAdapter,
     collect_media_bytes,
@@ -182,44 +183,57 @@ class TelegramPlatform(PlatformAdapter):
             logger.error("Error getting message on Telegram: %s", e)
         return None
 
-    async def get_recent_messages_before(
-        self, message: UnifiedMessage, *, limit: int = 30
-    ) -> list[UnifiedMessage]:
+    async def fetch_interaction_history(
+        self, message: UnifiedMessage, *, limit: int = 100
+    ) -> HistoryFetchResult:
+        """Fetch up to `limit` preceding IDs on demand, filtering by topic and tracking deletions."""
         if str(message.chat.type).upper() not in {"SUPERGROUP", "GROUP", "PRIVATE", "FORUM"}:
-            return []
+            return HistoryFetchResult([])
         try:
             chat_id = int(message.chat.id)
             before_id = int(message.id)
         except (TypeError, ValueError):
-            return []
-        count = max(1, min(limit, 50))
+            return HistoryFetchResult([])
+        count = max(1, min(limit, 100))
         ids = list(range(before_id - 1, max(0, before_id - 1 - count), -1))
         if not ids:
-            return []
+            return HistoryFetchResult([])
         try:
             raw_messages = await self.client.get_messages(chat_id, ids, replies=0)
         except Exception as error:
             logger.warning("Telegram recent history lookup failed (%s)", type(error).__name__)
             raise HistoryLookupError(f"Telegram recent history lookup failed: {error}") from error
         if raw_messages is None:
-            return []
+            return HistoryFetchResult([])
         messages = raw_messages if isinstance(raw_messages, (list, tuple)) else [raw_messages]
         id_set = set(ids)
         target_thread = normalize_thread_id(message.chat.thread_id)
-        unified = []
+        unified: list[UnifiedMessage] = []
+        found_ids: set[int] = set()
+        explicit_empty_ids: set[int] = set()
         for native in messages:
-            if (
-                not native
-                or getattr(native, "empty", False)
-                or not getattr(native, "chat", None)
-                or native.chat.id != chat_id
-                or native.id not in id_set
-            ):
+            if not native:
+                continue
+            native_id = getattr(native, "id", None)
+            if getattr(native, "empty", False):
+                if isinstance(native_id, int) and native_id in id_set:
+                    explicit_empty_ids.add(native_id)
+                continue
+            if not getattr(native, "chat", None) or native.chat.id != chat_id or native_id not in id_set:
                 continue
             item = self.to_unified_message(native)
             if normalize_thread_id(item.chat.thread_id) != target_thread:
                 continue
+            found_ids.add(int(item.id))
             unified.append(item)
+
+        # If Telegram returned messages/stubs for the requested range, any requested ID absent
+        # from this topic's live results is deleted (or not in this topic) and can be pruned from this topic bucket.
+        if messages:
+            deleted_ids: list[int] = sorted((id_set - found_ids) | explicit_empty_ids)
+        else:
+            deleted_ids = []
+
         unified.sort(key=lambda target: int(target.id))
         logger.info(
             "Telegram recent history lookup — checked=%d found=%d",
@@ -230,7 +244,13 @@ class TelegramPlatform(PlatformAdapter):
                 "event_fields": {"checked": len(ids), "found": len(unified)},
             },
         )
-        return unified
+        return HistoryFetchResult(unified, deleted_ids=tuple(deleted_ids))
+
+    async def get_recent_messages_before(
+        self, message: UnifiedMessage, *, limit: int = 100
+    ) -> list[UnifiedMessage]:
+        result = await self.fetch_interaction_history(message, limit=limit)
+        return result.messages
 
     async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
         try:

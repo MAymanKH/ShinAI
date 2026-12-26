@@ -27,10 +27,14 @@ is why the application is built inside `asyncio.run`, not at module scope.
    or rejected the attempt.
 5. The handler filters out trivial messages before downloads, transcription,
    or retrieval. A sticker addressed directly to the bot can reach the model.
-6. The core handler builds the prompt from recent chat history, compact message
-   metadata (including known member preferred names and cached member status),
-   optional reply ancestors, and the triggering message. Long-term memory is
-   queried on demand via `memory_lookup_tool`.
+6. The core handler acquires scoped recent history once per interaction and builds a
+   two-block user prompt: `<conversation>` (one chronological transcript with date
+   separators, stable `#id` and `[u:...]` IDs, bot `[YOU]` labels, reply links `↳ #id Name`,
+   missing reply ancestors, and the triggering message) followed by `<context>` (compact
+   platform/chat/time metadata, `Triggered by: #id`, interaction type, and known
+   usernames/preferred names). Prompt building never queries admin/member statuses;
+   live role checks remain strictly on action execution. Long-term memory is queried on
+   demand via `memory_lookup_tool`.
 7. `provider_router` checks the total time budget before retry and fallback attempts.
    Gemini delegates key and model selection to `GeminiScheduler`. Both providers
    use `core/chat_tools.py` to declare and dispatch tools. Only the image and
@@ -60,7 +64,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
-| Short context | `utils/context_manager.py` | Single credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store with age/gap bounds and chunked prefix-stable rendering |
+| Short context | `utils/context_manager.py` | Bounded credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store offloaded to a single worker thread, plus chronological `<conversation>` transcript rendering |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
 | Request tracking | `services/request_tracker.py` | Bounded SQLite lifecycle records correlate with logs by request ID |
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
@@ -74,33 +78,45 @@ Process-local state includes interaction queues, HTTP clients, platform object
 caches, short chat context, the embedding model, and the optional Whisper child.
 It is deliberately bounded and released during shutdown.
 
-The prompt sends up to 12,000 characters of recent chat activity with stable
-speaker and reply IDs, using a flat per-message cap so older lines never mutate
-as they age, and advancing line 1 in chunks on rollover to preserve prompt
-prefix caching. Recent text and metadata (never raw platform objects or media
-bytes) live in a single SQLite WAL store at `runtime.context.database_path`
-(or an in-memory SQLite store when set to `null`). All ingest, backfill, prompt
-rendering, reply tracking, and `search_chat_history` calls enforce credential,
-platform, canonical chat, and topic/thread isolation (including Telegram forum
-topics via `message_thread_id`).
+The prompt builds one chronological `<conversation>` transcript (up to 30 recent
+messages including the trigger, plus up to 10 missing reply ancestors with at most
+4 extra remote lookups) and a compact `<context>` block. Historical message text
+is retained and injected up to 4,096 characters, and `<conversation>` targets
+24,000 characters after escaping (including date separators and headers),
+prioritizing the full trigger (handling extreme inputs explicitly), direct parent,
+older ancestors, and then newest messages in a pure sliding window with no 2-hour
+gap cutoff and no stride/anchor state. Reserved tags, multiline text, and untrusted
+speaker fields are neutralized.
 
-On a cold start, concurrent requests for the same chat or topic share a single
-backfill capped at 30 messages or `runtime.context.messages_per_chat`,
-whichever is smaller. Fetched messages are inserted with `INSERT OR IGNORE` so
-live turns already recorded always win; failed lookups leave the chat eligible
-for retry on the next message. Warm chats skip backfill.
+Recent history retrieval is platform-specific and shared across the interaction
+(transcript, reply resolution, `search_chat_history`, and media tools) without
+refetching per tool:
 
-The automatic transcript stops at a silent gap longer than `ttl_seconds`.
-Explicit replies and history searches can still reach earlier retained turns.
-The prompt marks history as untrusted, escapes reserved section tags, and omits
-empty optional blocks (`<chat_history>`, `<reply_chain>`). Unrelated
-conversations can still overlap in an active group.
+- **Discord** fetches live channel history (up to 100 messages) on each
+  interaction with no ongoing SQLite recording by default, gracefully falling
+  back to the available trigger and inline reply on failure.
+- **Telegram** fetches up to 100 preceding IDs on demand per interaction and
+  reconciles them against the bounded SQLite WAL store (fresh fetches overwrite
+  stale saved duplicates and remove deleted IDs in range, while preserving forum
+  topics, older persisted entries, and newer live arrivals), falling back to
+  SQLite on failure.
+- **WhatsApp** uses the bounded local SQLite WAL store plus `HistorySyncEv`.
 
-Speculative preflight uses a shorter transcript and has no tools. The
-`provider.usage` log event records input, cached input, output, and any cached
-output tokens when the provider reports usage, and persists daily totals by
-provider, model, and stage (`chat`, `preflight`, `image`, `transcription`) in a
-dedicated SQLite file for `/shinai_analytics`.
+Local SQLite persistence lives at `runtime.context.database_path` (or `:memory:`
+when set to `null`), retains up to `runtime.context.messages_per_chat` (default
+100) messages across `max_chats` (2,000) chats, enforces seven-day expiry on both
+reads and prunes by local recording time (`recorded_at`), runs writes/reads off
+the asyncio event loop on a single worker thread, and safely migrates legacy
+`chat_context_*` tables to `chat_history_*` without leaving orphan plaintext. All
+history, reply, search, and media paths enforce credential, platform, canonical
+chat, and topic/thread isolation (including Telegram forum topics via
+`message_thread_id`).
+
+Speculative preflight uses a compact `<conversation>` + `<context>` prompt and
+has no tools. The `provider.usage` log event records input, cached input, output,
+and any cached output tokens when the provider reports usage, and persists daily
+totals by provider, model, and stage (`chat`, `preflight`, `image`,
+`transcription`) in a dedicated SQLite file for `/shinai_analytics`.
 
 Shared SQLite state includes event claims, rate counters, reply markers,
 Gemini leases, rotation cursors, and pair health. Platform state is scoped by a

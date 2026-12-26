@@ -144,7 +144,7 @@ def test_trigger_message_id_still_falls_back_to_recent_album_and_image_documents
     assert images[2]["mime_type"] == "image/png"
 
 
-def test_cold_context_hydrates_once_and_preserves_anonymous_sender_and_image_docs(monkeypatch) -> None:
+def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(monkeypatch) -> None:
     from shin_ai.core import handler
     from shin_ai.platforms.telegram import TelegramPlatform
 
@@ -177,19 +177,18 @@ def test_cold_context_hydrates_once_and_preserves_anonymous_sender_and_image_doc
     trigger.chat.type = "SUPERGROUP"
     context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
 
-    asyncio.run(handler._hydrate_cold_context(platform, trigger))
-    rendered, _ = context_manager.get_recent_context(
-        "telegram", trigger.chat.id, trigger.id, coordination_scope=platform.coordination_scope
+    history = asyncio.run(handler._acquire_interaction_history(platform, trigger))
+    transcript = context_manager.render_conversation_transcript(
+        history.entries, handler._build_trigger_entry(trigger)
     )
-    assert "(id:98) Giga Chat (@gigachat) [u:-1001] [photo]" in rendered
+    assert "#98 Giga Chat [u:-1001] [photo]" in transcript.rendered
     assert client.get_messages.await_count == 1
-
-    # Second call for the same chat does not re-query Telegram.
-    asyncio.run(handler._hydrate_cold_context(platform, trigger))
-    assert client.get_messages.await_count == 1
+    assert "98" in history.messages_by_id
 
 
-def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> None:
+def test_find_and_open_attachments_outside_the_prompt_history_without_refetch(monkeypatch) -> None:
+    from shin_ai.core.request_context import InteractionHistory, set_interaction_history
+
     context_manager.reset_context_buffer()
     platform = _Platform()
     photo = _message(1, photo=UnifiedMedia("PHOTO", "photo"))
@@ -200,16 +199,29 @@ def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> No
     trigger = _message(5, text="What was in the earlier photo and voice message?")
     for message in (photo, voice, recent, unrelated):
         context_manager.add_message_to_context(message, coordination_scope=platform.coordination_scope)
-    history, _ = context_manager.get_recent_context(
-        "telegram",
-        trigger.chat.id,
-        trigger.id,
-        coordination_scope=platform.coordination_scope,
-        max_messages=1,
+
+    scoped = context_manager.buffered_chat_messages(
+        "telegram", trigger.chat.id, coordination_scope=platform.coordination_scope
     )
-    assert "(id:3)" in history and "[sticker 👍]" in history
-    assert "(id:1)" not in history and "(id:2)" not in history
-    platform.get_message.side_effect = lambda chat_id, message_id: {1: photo, 2: voice, 3: recent}[message_id]
+    transcript = context_manager.render_conversation_transcript(
+        scoped,
+        context_manager.build_message_entry(trigger),
+        max_recent_messages=2,
+    )
+    assert "#3 " in transcript.rendered and "[sticker 👍]" in transcript.rendered
+    assert "#1 " not in transcript.rendered and "#2 " not in transcript.rendered
+
+    # Bind InteractionHistory with messages_by_id: tools must share it with ZERO get_message / refetch calls.
+    set_interaction_history(
+        InteractionHistory(
+            platform="telegram",
+            chat_id=str(trigger.chat.id),
+            coordination_scope=platform.coordination_scope,
+            thread_id=None,
+            entries=scoped,
+            messages_by_id={"1": photo, "2": voice, "3": recent, "5": trigger},
+        )
+    )
     analyzer = AsyncMock(return_value="image description")
     transcriber = AsyncMock(return_value="voice transcript")
     monkeypatch.setattr(media_module, "transcribe_audio_source", transcriber)
@@ -235,6 +247,8 @@ def test_find_and_open_attachments_outside_the_prompt_history(monkeypatch) -> No
             assert analyzer.await_args.args[1][0]["position"] == f"Message ID {message_id}"
         result, _ = await dispatch_tool("test", "transcribe_audio", {"message_id": "2"}, context)
         assert "voice transcript" in result
+        platform.get_message.assert_not_awaited()
+        platform.get_recent_media_before.assert_not_awaited()
 
     asyncio.run(scenario())
 

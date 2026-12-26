@@ -11,19 +11,22 @@ import os
 import threading
 import uuid
 from collections import OrderedDict
-from typing import TYPE_CHECKING
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from shin_ai.coordination.runtime import get_coordination_store
+from shin_ai.core.request_context import get_interaction_history
 from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.services.media import extract_prompt
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id, normalize_thread_id
 from shin_ai.utils.context_manager import (
-    buffered_chat_messages,
-    compact_user_id,
+    build_message_entry,
     reply_parent_id,
+    sanitize_display_name,
+    scoped_chat_messages,
     text_excerpt,
 )
 from shin_ai.utils.logger_config import logger
@@ -309,136 +312,178 @@ async def check_reply_chain(
     return False
 
 
-async def fetch_reply_chain(
-    msg: UnifiedMessage, platform: PlatformAdapter | None = None
-) -> tuple[list[tuple[str, str, str]], int]:
-    """Resolve up to ten ancestors, with at most four lookups outside the local buffer."""
+@dataclass(frozen=True, slots=True)
+class ReplyChainResult:
+    """Resolved reply ancestors (closest-first) plus IDs that could not be loaded."""
+
+    ancestors: list[dict[str, Any]]
+    unavailable_ids: set[str]
+    remote_lookups: int = 0
+
+
+def _entry_from_unified_parent(parent: UnifiedMessage) -> dict[str, Any]:
+    max_chars = get_settings().runtime.context_message_chars
+    entry = build_message_entry(parent, max_text_chars=max_chars)
+    if entry is not None:
+        return entry
+    return {
+        "platform": parent.platform,
+        "msg_id": parent.id,
+        "user_id": "",
+        "user_name": "Unknown",
+        "text": (parent.text or parent.caption or "")[:max_chars],
+        "media_types": (),
+        "reply_to_id": reply_parent_id(parent),
+        "reply_to_user_id": None,
+        "mentioned_users": [],
+        "timestamp": parent.date if parent.date > 0 else 0.0,
+    }
+
+
+async def resolve_reply_chain(
+    msg: UnifiedMessage,
+    platform: PlatformAdapter | None = None,
+    *,
+    scoped_entries: Sequence[dict[str, Any]] | None = None,
+    messages_by_id: dict[str, UnifiedMessage] | None = None,
+) -> ReplyChainResult:
+    """Resolve up to 10 ancestors using scoped history first, then at most 4 remote lookups."""
     parent_id = reply_parent_id(msg)
     if parent_id is None:
-        return [], 0
+        return ReplyChainResult([], set(), 0)
 
-    buffered = {
-        str(entry["msg_id"]): entry
-        for entry in buffered_chat_messages(
-            msg.platform,
-            msg.chat.id,
-            coordination_scope=platform.coordination_scope if platform else None,
-            thread_id=msg.chat.thread_id,
-        )
+    scope = platform.coordination_scope if platform else None
+    active_history = get_interaction_history()
+    if active_history is not None and not active_history.matches(
+        platform=msg.platform,
+        chat_id=msg.chat.id,
+        coordination_scope=scope,
+        thread_id=msg.chat.thread_id,
+    ):
+        active_history = None
+
+    if scoped_entries is None:
+        if active_history is not None:
+            scoped_entries = active_history.entries
+        else:
+            scoped_entries = scoped_chat_messages(
+                msg.platform,
+                msg.chat.id,
+                coordination_scope=scope,
+                thread_id=msg.chat.thread_id,
+            )
+
+    if messages_by_id is None:
+        messages_by_id = active_history.messages_by_id if active_history is not None else {}
+
+    known_entries = {
+        str(entry["msg_id"]): entry for entry in scoped_entries if entry.get("msg_id") is not None
     }
     visited = {str(msg.id)}
     chat_id = normalize_chat_id(msg.platform, msg.chat.id)
     thread_id = normalize_thread_id(msg.chat.thread_id)
-    parent = msg.reply_to_message
+    inline_parent = msg.reply_to_message
     remote_lookups = 0
-    resolved: list[tuple[str, str, str]] = []
+    ancestors: list[dict[str, Any]] = []
+    unavailable_ids: set[str] = set()
 
     for _depth in range(10):
-        if parent_id is None or str(parent_id) in visited:
+        if parent_id is None:
             break
         parent_key = str(parent_id)
+        if parent_key in visited:
+            break
         visited.add(parent_key)
-        entry = buffered.get(parent_key)
+
+        entry = known_entries.get(parent_key)
         if entry is not None:
-            name = "you" if entry.get("is_bot") else entry["user_name"]
-            speaker_id = f" [u:{compact_user_id(entry['user_id'])}]"
-            content = entry["text"]
-            if media := entry["media_types"]:
-                content = f"[{', '.join(media)}] {content}".rstrip()
-            parent_id = entry["reply_to_id"]
-            parent = None
-        else:
-            if parent is None and platform and remote_lookups < 4:
-                remote_lookups += 1
-                timeout = get_settings().runtime.context_lookup_timeout_seconds
-                try:
-                    async with asyncio.timeout(timeout):
-                        parent = await platform.get_message(msg.chat.id, parent_id)
-                except TimeoutError:
-                    logger.warning(
-                        "Timed out fetching parent message %s for reply chain after %.1fs",
-                        parent_id,
-                        timeout,
-                        extra={
-                            "event_name": "reply_chain.timeout",
-                            "event_fields": {"remote_lookups": remote_lookups, "timeout_seconds": timeout},
-                        },
-                    )
-                    break
-                except Exception as error:
-                    logger.warning("Failed to fetch parent message %s for reply chain: %s", parent_id, error)
-                    break
-            if (
-                parent is None
-                or str(parent.id) != parent_key
-                or parent.platform != msg.platform
-                or normalize_chat_id(msg.platform, parent.chat.id) != chat_id
-                or normalize_thread_id(parent.chat.thread_id) != thread_id
-            ):
+            ancestors.append(entry)
+            parent_id = entry.get("reply_to_id")
+            inline_parent = None
+            continue
+
+        candidate = inline_parent
+        if candidate is None or str(candidate.id) != parent_key:
+            candidate = messages_by_id.get(parent_key)
+
+        if candidate is None and platform is not None and remote_lookups < 4:
+            remote_lookups += 1
+            timeout = get_settings().runtime.context_lookup_timeout_seconds
+            try:
+                async with asyncio.timeout(timeout):
+                    candidate = await platform.get_message(msg.chat.id, parent_id)
+            except TimeoutError:
+                logger.warning(
+                    "Timed out fetching parent message %s for reply chain after %.1fs",
+                    parent_id,
+                    timeout,
+                    extra={
+                        "event_name": "reply_chain.timeout",
+                        "event_fields": {"remote_lookups": remote_lookups, "timeout_seconds": timeout},
+                    },
+                )
+                unavailable_ids.add(parent_key)
                 break
-            sender = parent.from_user
-            name = (
-                ("you" if sender.is_self else (sender.full_name or sender.first_name))
-                if sender
-                else "Unknown"
-            )
-            speaker_id = f" [u:{compact_user_id(sender.id)}]" if sender else ""
-            content = extract_prompt(parent).strip()
-            parent_id = reply_parent_id(parent)
-            parent = parent.reply_to_message
+            except Exception as error:
+                logger.warning("Failed to fetch parent message %s for reply chain: %s", parent_id, error)
+                unavailable_ids.add(parent_key)
+                break
 
-        name = " ".join(name.split())[:80]
-        header = f"(id:{parent_key}) {name}{speaker_id}: "
-        resolved.append((parent_key, header, content or "[Media]"))
+        if (
+            candidate is None
+            or str(candidate.id) != parent_key
+            or candidate.platform != msg.platform
+            or normalize_chat_id(msg.platform, candidate.chat.id) != chat_id
+            or normalize_thread_id(candidate.chat.thread_id) != thread_id
+        ):
+            unavailable_ids.add(parent_key)
+            break
 
-    return resolved, remote_lookups
+        if active_history is not None:
+            active_history.messages_by_id.setdefault(parent_key, candidate)
 
+        resolved_entry = _entry_from_unified_parent(candidate)
+        ancestors.append(resolved_entry)
+        parent_id = resolved_entry.get("reply_to_id")
+        inline_parent = candidate.reply_to_message
 
-def format_reply_chain(
-    resolved: list[tuple[str, str, str]], *, included_ids: set[str], remote_lookups: int = 0
-) -> list[str]:
-    """Format the direct parent quote plus any older ancestors absent from <chat_history>."""
-    chain = [
-        (header, content)
-        for depth, (parent_key, header, content) in enumerate(resolved)
-        if depth == 0 or parent_key not in included_ids
-    ]
-    if not chain:
-        return []
+    if parent_id is not None:
+        tail_key = str(parent_id)
+        if tail_key not in visited and tail_key not in known_entries:
+            unavailable_ids.add(tail_key)
 
-    # Keep the direct parent and oldest available ancestor richer than the links between them.
-    remaining = 5_000 - sum(len(header) + 3 for header, _ in chain)
-    first_size = min(len(chain[0][1]), 1_600, remaining // 2)
-    last_size = min(len(chain[-1][1]), 800, remaining - first_size) if len(chain) > 1 else 0
-    middle_size = min(230, (remaining - first_size - last_size) // max(1, len(chain) - 2))
-    limits = [middle_size] * len(chain)
-    limits[0] = first_size
-    if len(chain) > 1:
-        limits[-1] = last_size
-    rendered = [
-        header + text_excerpt(content, limit) for (header, content), limit in zip(chain, limits, strict=True)
-    ]
-    total_chars = sum(len(line) for line in rendered)
     logger.debug(
-        "Reply chain built — ancestors=%d remote_lookups=%d chars=%d",
-        len(rendered),
+        "Reply chain resolved — ancestors=%d unavailable=%d remote_lookups=%d",
+        len(ancestors),
+        len(unavailable_ids),
         remote_lookups,
-        total_chars,
         extra={
             "event_name": "reply_chain.built",
             "event_fields": {
-                "ancestors": len(rendered),
+                "ancestors": len(ancestors),
+                "unavailable": len(unavailable_ids),
                 "remote_lookups": remote_lookups,
-                "chars": total_chars,
             },
         },
     )
-    return rendered
+    return ReplyChainResult(
+        ancestors=ancestors,
+        unavailable_ids=unavailable_ids,
+        remote_lookups=remote_lookups,
+    )
 
 
-async def get_reply_chain(
-    msg: UnifiedMessage, platform: PlatformAdapter | None = None, *, included_ids: set[str]
-) -> list[str]:
-    """Resolve and format up to ten ancestors, skipping older ones already in <chat_history>."""
-    resolved, remote_lookups = await fetch_reply_chain(msg, platform)
-    return format_reply_chain(resolved, included_ids=included_ids, remote_lookups=remote_lookups)
+def format_reply_summary(ancestors: Sequence[dict[str, Any]], *, max_chars: int = 400) -> str:
+    """Build a concise one-line direct-parent summary for long-term memory records."""
+    if not ancestors:
+        return ""
+    parent = ancestors[0]
+    name = sanitize_display_name(str(parent.get("user_name") or ""), is_bot=bool(parent.get("is_bot")))
+    media = parent.get("media_types") or ()
+    body = str(parent.get("text") or "").strip()
+    if media:
+        media_prefix = f"[{', '.join(str(m) for m in media)}]"
+        body = f"{media_prefix} {body}".strip() if body else media_prefix
+    if not body:
+        body = "[Media]"
+    return f"Replying to #{parent['msg_id']} {name}: {text_excerpt(body, max_chars)}"

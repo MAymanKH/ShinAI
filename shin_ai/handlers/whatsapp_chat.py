@@ -4,7 +4,7 @@ from typing import Any
 from shin_ai.core.handler import process_message
 from shin_ai.handlers.common import should_record_context, should_respond_to_message
 from shin_ai.settings import get_settings
-from shin_ai.utils.context_manager import add_message_to_context
+from shin_ai.utils.context_manager import add_message_to_context_async
 from shin_ai.utils.logger_config import logger
 
 
@@ -32,7 +32,9 @@ def register():
 
         try:
             if should_record_context(unified_msg):
-                add_message_to_context(unified_msg, coordination_scope=whatsapp_platform.coordination_scope)
+                await add_message_to_context_async(
+                    unified_msg, coordination_scope=whatsapp_platform.coordination_scope
+                )
         except Exception as e:
             logger.error("WhatsApp context recorder failed: %s", e)
 

@@ -13,6 +13,7 @@ CAPABILITIES = (
     "uses_integer_message_ids",
     "sticker_id_prefix",
     "prefers_native_reply",
+    "persists_chat_history",
     "coordination_scope",
 )
 
@@ -72,3 +73,4 @@ class TestDeclaredCapabilities:
 
         assert DiscordPlatform.supports_stickers.fget(None) is False
         assert DiscordPlatform.uses_integer_message_ids.fget(None) is True
+        assert DiscordPlatform.persists_chat_history.fget(None) is False

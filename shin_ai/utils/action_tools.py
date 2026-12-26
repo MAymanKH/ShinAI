@@ -61,7 +61,7 @@ SEND_REACTION_TOOL_SCHEMA = {
                     "type": "string",
                     "description": (
                         "The ID of the message to react to. "
-                        "Use the (id:XXXXX) value shown next to each message in the chat history. "
+                        "Use the #XXXXX ID shown on each line in <conversation> (pass the ID without #). "
                         "If omitted, reacts to the triggering message."
                     ),
                 },
@@ -121,7 +121,7 @@ SEND_STICKER_TOOL_SCHEMA = {
                     "type": "string",
                     "description": (
                         "Optional. ID of the message to reply to. "
-                        "Use the (id:XXXXX) tag from chat history. "
+                        "Use the #XXXXX ID from <conversation> (without #). "
                         "Defaults to the triggering message."
                     ),
                 },
@@ -195,7 +195,7 @@ MODERATE_USER_TOOL_SCHEMA = {
                     "type": "string",
                     "description": (
                         "Optional. ID of a message whose author to target. "
-                        "Use the (id:XXXXX) tag from chat history. "
+                        "Use the #XXXXX ID from <conversation> (without #). "
                         "Used when no username is known but you want to target a specific message author."
                     ),
                 },

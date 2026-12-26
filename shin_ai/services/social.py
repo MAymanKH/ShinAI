@@ -54,15 +54,20 @@ def get_platform_username_for_member(member_key: str, platform: str) -> str | No
     return username if username else None
 
 
-def resolve_member_preferred_name(user: UnifiedUser | None, platform: str = "") -> str | None:
-    """Return the static preferred_name for a known member, or None if unknown."""
-    if user is None or not MEMBERS:
+def resolve_preferred_name(
+    *,
+    username: str | None = None,
+    first_name: str | None = None,
+    platform: str = "",
+) -> str | None:
+    """Return the static preferred_name for a known member by username or first name."""
+    if not MEMBERS:
         return None
     key: str | None = None
-    if user.username:
-        key = resolve_username_to_key(user.username, platform)
-    if not key and user.first_name:
-        fname = user.first_name.lower().strip()
+    if username:
+        key = resolve_username_to_key(username, platform)
+    if not key and first_name:
+        fname = first_name.lower().strip()
         for candidate, data in MEMBERS.items():
             if fname in [name.lower() for name in data.get("names", [])]:
                 key = candidate
@@ -71,3 +76,14 @@ def resolve_member_preferred_name(user: UnifiedUser | None, platform: str = "") 
         return None
     preferred = MEMBERS[key].get("preferred_name")
     return str(preferred) if preferred else None
+
+
+def resolve_member_preferred_name(user: UnifiedUser | None, platform: str = "") -> str | None:
+    """Return the static preferred_name for a known member, or None if unknown."""
+    if user is None:
+        return None
+    return resolve_preferred_name(
+        username=user.username,
+        first_name=user.first_name,
+        platform=platform,
+    )

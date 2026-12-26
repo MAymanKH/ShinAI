@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -422,7 +421,7 @@ class WhatsAppPlatform(PlatformAdapter):
         self._cache_message(unified, event_msg)
         return unified
 
-    def ingest_history_sync(self, event: Any, *, max_per_chat: int = 30) -> dict[str, int]:
+    def ingest_history_sync(self, event: Any, *, max_per_chat: int = 100) -> dict[str, int]:
         """Warm in-memory participant mappings and recent chat buffers from WhatsApp HistorySyncEv."""
         data = getattr(event, "Data", None)
         if data is None:
@@ -1163,12 +1162,12 @@ class WhatsAppPlatform(PlatformAdapter):
         return None
 
     async def get_recent_messages_before(
-        self, message: UnifiedMessage, *, limit: int = 30
+        self, message: UnifiedMessage, *, limit: int = 100
     ) -> list[UnifiedMessage]:
         """Return recent in-memory cached or history-synced messages for this WhatsApp chat."""
         target_chat = str(message.chat.id)
         target_id = str(message.id)
-        count = max(1, min(limit, 50))
+        count = max(1, min(limit, 100))
         with self._cache_lock:
             cached = [
                 unified
@@ -1239,32 +1238,8 @@ class WhatsAppPlatform(PlatformAdapter):
                 return "MEMBER"
         return "Unknown"
 
-    async def get_chat_member_statuses(
-        self, chat_id: int | str, user_ids: Sequence[int | str]
-    ) -> dict[str, str]:
-        unique_ids = list(dict.fromkeys(str(user_id) for user_id in user_ids))
-        if not unique_ids:
-            return {}
-        chat_jid = self._chat_id_to_jid(chat_id)
-        if chat_jid.Server != "g.us":
-            return {uid: "MEMBER" for uid in unique_ids}
-
-        norm_chat_id = normalize_jid_identity(Jid2String(chat_jid)) or str(chat_id)
-        try:
-            group_info = await self._fetch_group_info(chat_jid, norm_chat_id)
-        except TimeoutError:
-            logger.warning(
-                "Timed out fetching WhatsApp group info for member statuses",
-                extra={"event_name": "whatsapp.group_info_timeout"},
-            )
-            return {uid: "Unknown" for uid in unique_ids}
-        except Exception:
-            return {uid: "Unknown" for uid in unique_ids}
-
-        return {uid: self._resolve_status_from_group_info(group_info, uid) for uid in unique_ids}
-
     async def get_chat_member_status(self, chat_id: int | str, user_id: int | str) -> str:
-        # Action handlers use this check for authorization, so bypass prompt caches.
+        # Action handlers use this check for live authorization, bypassing caches.
         chat_jid = self._chat_id_to_jid(chat_id)
         if chat_jid.Server != "g.us":
             return "MEMBER"

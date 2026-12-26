@@ -9,7 +9,7 @@ from shin_ai.handlers.common import (
 )
 from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.settings import get_settings
-from shin_ai.utils.context_manager import add_message_to_context
+from shin_ai.utils.context_manager import add_message_to_context_async
 from shin_ai.utils.logger_config import logger
 
 
@@ -38,7 +38,9 @@ def register(client) -> TelegramPlatform | None:
         try:
             unified_msg = telegram_platform.to_unified_message(msg)
             if should_record_context(unified_msg):
-                add_message_to_context(unified_msg, coordination_scope=telegram_platform.coordination_scope)
+                await add_message_to_context_async(
+                    unified_msg, coordination_scope=telegram_platform.coordination_scope
+                )
         except Exception as e:
             logger.error("Context recorder failed: %s", e)
 

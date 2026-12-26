@@ -62,23 +62,25 @@ def test_reply_chain_follows_ten_buffered_links_with_no_platform_fetch(monkeypat
         "telegram", 11, chat, sender, text="What about the original?", reply_to_message_id=10
     )
 
-    lines = run(replies.get_reply_chain(trigger, platform, included_ids=set()))
-    assert len(lines) == 10
-    assert lines[0].endswith("end 10")
-    assert lines[-1].startswith("(id:1)")
-    assert lines[-1].endswith("end 1")
-    assert len("\n".join(lines)) <= 5_000
+    result = run(replies.resolve_reply_chain(trigger, platform))
+    assert len(result.ancestors) == 10
+    assert result.ancestors[0]["msg_id"] == 10
+    assert result.ancestors[0]["text"].endswith("end 10")
+    assert result.ancestors[-1]["msg_id"] == 1
+    assert result.ancestors[-1]["text"].endswith("end 1")
+    assert result.unavailable_ids == set()
+    assert result.remote_lookups == 0
     platform.get_message.assert_not_awaited()
 
     # A quoted payload can contain text without retaining the quoted message's own link.
     trigger.reply_to_message = UnifiedMessage("telegram", 10, chat, sender, text="Quoted text")
-    lines = run(replies.get_reply_chain(trigger, platform, included_ids=set()))
-    assert len(lines) == 10
-    assert lines[-1].endswith("end 1")
+    result = run(replies.resolve_reply_chain(trigger, platform))
+    assert len(result.ancestors) == 10
+    assert result.ancestors[-1]["text"].endswith("end 1")
     platform.get_message.assert_not_awaited()
 
 
-def test_reply_chain_caps_uncached_fetches(monkeypatch):
+def test_reply_chain_caps_uncached_fetches_and_marks_unavailable_tail(monkeypatch):
     context_manager.reset_context_buffer()
     chat = UnifiedChat(20, "Test", "GROUP")
     sender = UnifiedUser(2, "alex", "Alex", False)
@@ -95,7 +97,10 @@ def test_reply_chain_caps_uncached_fetches(monkeypatch):
 
     platform = SimpleNamespace(coordination_scope="test", get_message=AsyncMock(side_effect=fetch))
     trigger = UnifiedMessage("telegram", 11, chat, sender, reply_to_message_id=10)
-    assert len(run(replies.get_reply_chain(trigger, platform, included_ids=set()))) == 4
+    result = run(replies.resolve_reply_chain(trigger, platform))
+    assert [anc["msg_id"] for anc in result.ancestors] == [10, 9, 8, 7]
+    assert result.remote_lookups == 4
+    assert result.unavailable_ids == {"6"}
     assert platform.get_message.await_count == 4
 
 

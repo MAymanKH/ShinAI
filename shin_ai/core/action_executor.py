@@ -21,7 +21,7 @@ from shin_ai.data.loader import (
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import save_reply
-from shin_ai.utils.context_manager import add_bot_message_to_context
+from shin_ai.utils.context_manager import add_bot_message_to_context_async
 from shin_ai.utils.logger_config import content_preview, logger
 
 # ---------------------------------------------------------------------------
@@ -463,12 +463,14 @@ async def _record_outgoing_context(
     reply_to_id: int | str | None,
     media_type: str | None = None,
 ) -> None:
+    if not getattr(platform, "persists_chat_history", True):
+        return
     try:
         bot_user = await platform.get_bot_user()
         reply_to_user_id = None
         if reply_to_id and msg.from_user and str(reply_to_id) == str(msg.id):
             reply_to_user_id = msg.from_user.id
-        add_bot_message_to_context(
+        await add_bot_message_to_context_async(
             platform=platform.platform_name,
             chat_id=msg.chat.id,
             msg_id=sent_id,

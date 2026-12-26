@@ -62,9 +62,8 @@ def test_exhausted_attempts_send_bilingual_notice(monkeypatch, trigger, should_n
             platform=_Platform(),
             msg=msg,
             prompt="hello",
-            reply_text="",
-            recent_context_section="",
-            message_meta="",
+            conversation="",
+            context_block="",
         )
     )
 
@@ -140,9 +139,8 @@ def test_visible_response_stops_typing_before_memory_persistence(monkeypatch) ->
             platform=_Platform(),
             msg=_message(),
             prompt="hello",
-            reply_text="",
-            recent_context_section="",
-            message_meta="",
+            conversation="",
+            context_block="",
         )
 
         assert events == [
@@ -182,9 +180,8 @@ def test_provider_failure_still_stops_typing(monkeypatch) -> None:
                 platform=_Platform(),
                 msg=_message(),
                 prompt="hello",
-                reply_text="",
-                recent_context_section="",
-                message_meta="",
+                conversation="",
+                context_block="",
             )
 
         assert events == ["typing:start", "typing:stop"]
@@ -210,8 +207,11 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
     provider = AsyncMock(return_value=("[SKIP]", []))
     for fn in ("check_rate_limit_shared", "check_group_rate_limit_shared", "_passes_speculative_preflight"):
         monkeypatch.setattr(handler, fn, AsyncMock(return_value=True))
-    monkeypatch.setattr(handler, "_fetch_reply_chain_safe", AsyncMock(return_value=([], 0)))
-    monkeypatch.setattr(handler, "_get_member_statuses", AsyncMock(return_value=("MEMBER", "N/A")))
+    monkeypatch.setattr(
+        handler,
+        "_resolve_reply_chain_safe",
+        AsyncMock(return_value=handler.ReplyChainResult([], {"8"}, 0)),
+    )
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     monkeypatch.setattr(handler, "start_typing", AsyncMock())
     monkeypatch.setattr(handler, "stop_typing", AsyncMock())
@@ -221,8 +221,11 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
     asyncio.run(handler._process_admitted_interaction(handler._AdmittedInteraction(platform, msg, trace)))
 
     prompt = provider.await_args.kwargs["prompt"]
-    assert f"[User sent a {media}]" in prompt
-    assert "Trigger replies to (id:8)" in prompt
+    assert f"[{media}]" in prompt
+    assert "↳ #8 (unavailable)" in prompt
+    assert "Triggered by: #10" in prompt
+    assert prompt.count("<conversation>") == prompt.count("</conversation>") == 1
+    assert prompt.count("<context>") == prompt.count("</context>") == 1
     platform.download_media.assert_not_awaited()
     platform.get_message.assert_not_awaited()
 
@@ -231,6 +234,7 @@ def test_admitted_media_message_reaches_provider_without_a_download(monkeypatch,
 @pytest.mark.parametrize("text", ["@123 transcripe", "transcribe both", "لا الريكورد اللي تحته"])
 def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypatch, text):
     from shin_ai.platforms.models import UnifiedMedia
+    from shin_ai.utils.context_manager import render_conversation_transcript
 
     note = _message()
     note.id, note.text, note.reply_to_message_id = 9, None, 8
@@ -245,17 +249,24 @@ def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypa
     for name in ("start_typing", "stop_typing", "save_interaction_memory"):
         monkeypatch.setattr(handler, name, AsyncMock())
 
+    note_entry = handler._build_trigger_entry(note)
+    trigger_entry = handler._build_trigger_entry(msg)
+    transcript = render_conversation_transcript([], trigger_entry, ancestors=[note_entry])
+    context_block = handler._build_context_block(
+        _Platform(), msg, ancestors=[note_entry], transcript=transcript
+    )
+
     asyncio.run(
         handler._execute_frozen_message(
             platform=_Platform(),
             msg=msg,
             prompt=text,
-            reply_text="",
-            recent_context_section="",
-            message_meta=handler._build_message_meta(_Platform(), msg),
+            conversation=transcript.rendered,
+            context_block=context_block,
+            transcript_stats=transcript,
         )
     )
     provider.assert_awaited_once()
     prompt = provider.await_args.kwargs["prompt"]
-    assert text in prompt and "Trigger replies to (id:9)" in prompt and "[voice]" in prompt
+    assert text in prompt and "↳ #9 User" in prompt and "[voice]" in prompt and "Triggered by: #10" in prompt
     assert send.await_args.kwargs["messages"] == [(answer, None)]

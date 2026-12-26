@@ -382,7 +382,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
             "Search the bot's long-term conversation memory with flexible filters "
             "(keywords, usernames, chat titles, platform, time range, or surrounding context). "
             "Use this when past conversations, people, or named groups matter and are not "
-            "already visible in <chat_history>."
+            "already visible in <conversation>."
         ),
         "parameters": {
             "type": "object",

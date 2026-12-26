@@ -390,7 +390,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 A single AI answer is split on `---` into multiple sequential messages instead of one long wall of text. Each part is sent independently with a [natural typing delay](#conversational-dynamics) in between, so one turn can naturally answer several points and feel more casual. Each part is also independent for [inline reply targeting](#inline-reply-targeting) one response can reply to multiple people at once.
 
 #### Inline Reply Targeting
-Each `---` separated part of a response can start with a `[REPLY_TO:message_id]` tag to reply to **any** message in the chat by its real platform ID, not just the one that triggered the bot. The AI sees `(id:XXXXX)` markers in the chat history, so one response can address several different people or threads at once, answering an older buried question, replying to someone other than who pinged it, or adding text where it already reacted. Tags are stripped before sending and the bot only uses IDs visible in its history.
+Each `---` separated part of a response can start with a `[REPLY_TO:message_id]` tag to reply to **any** message in the chat by its real platform ID, not just the one that triggered the bot. The AI sees `#XXXXX` markers in `<conversation>` (and `Triggered by: #...` in `<context>` explains why it was invoked without forcing a response target), so one response can address several different people or threads at once, answer an older buried question, reply to someone other than who pinged it, or stay silent with `[SKIP]`. Tags are stripped before sending and the bot uses visible IDs without `#`.
 
 #### Native Moderation System
 The bot features native moderation capabilities mapped across platforms:
@@ -421,18 +421,17 @@ Bot replied: steins gate obviously, are you even asking?
 - **Lookup tool**. The model can search past exchanges by name, topic, chat title, platform, and time range. The tool prefers the current chat first with four newest results, falls back across chats when nothing matches locally, and accepts `all_chats: true`, titles, or platform filters for direct cross-chat recall. The model can request nearby exchanges when it needs more context.
 - **Older records**. Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 
-### Context Awareness & RAG Engine
+### Context Awareness & Prompt Structure
 
-The bot maintains a rich, multi-layered context window to understand the chat state before responding:
+Each AI request sends a static system prompt plus a two-block user prompt (`<conversation>` then `<context>`):
 
-| Context Type | Window / Scope | Purpose |
-|--------------|----------------|---------|
-| **Recent Context** | Up to 12,000 characters in the prompt | Keeps short excerpts from both ends of long turns and gives recent turns more room. |
-| **Reply Chain** | Up to ten ancestors and about 5,000 additional characters | Uses buffered reply links and makes up to four platform lookups for missing messages. |
-| **User Status** | Real-time | Detects usernames, mentions, roles, and platform permissions. |
-| **Long-term Memory** | Semantic database | Automatically retrieves past chat fragments related to the query. |
-| **Style Examples** | Semantic database | Injects matching past chat messages to guide response style. |
-| **Interaction Type** | Per-message | Distinguishes between direct mentions, replies, or speculative interjections. |
+| Block / Capability | Window / Scope | Purpose |
+|--------------------|----------------|---------|
+| **`<conversation>`** | Up to 30 recent messages (including trigger) + up to 10 missing reply ancestors, targeting 24,000 characters after escaping (4,096 chars per historical message) | One chronological transcript with date separators, `#id`, speaker `[u:...]`, bot `[YOU]`, `↳ #id Name` reply links, mentions, and media labels. Prioritizes full trigger, direct parent, older ancestors, then newest. |
+| **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id`, interaction type, and relevant usernames/preferred names when known. |
+| **Chat History Search** | Up to 100 scoped messages per interaction | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
+| **Long-term Memory** | Tool-only (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges save in the background. |
+| **Live Action Authorization** | Action execution only | Moderation and group management check live admin/owner roles before mutating chat state; prompt building makes no status requests. |
 
 #### Group management
 
@@ -447,23 +446,30 @@ change. Each command can apply one change to the current group or channel.
 
 #### Chat history search
 
-`search_chat_history` matches words or phrases in the current chat's recent
-message buffer and returns message IDs, senders, timestamps, and snippets.
-Pass a message ID to read the retained text of a single message, including
-parts omitted from the prompt excerpt.
-By default, the bot saves recent message text, speaker and reply IDs,
-and attachment labels in `data/chat_context.sqlite3`.
-It keeps up to `runtime.context.messages_per_chat` (default 50) messages per
-chat or Telegram forum topic across 2,000 chats, with a seven-day retention
-window (`runtime.context.retention_seconds`) and a two-hour silent-gap cutoff
-(`runtime.context.ttl_seconds`) that prevents unrelated old turns from entering
-`<chat_history>` after a long pause. On cold recovery, Discord prefers live
-authoritative channel history (falling back to SQLite on lookup errors),
-Telegram merges sparse live `get_messages` results with persisted history, and
-WhatsApp relies on persisted history plus local `HistorySyncEv` without letting
-sync overwrite newer live changes. Media bytes stay out of the database. Set
-`runtime.context.database_path` to `null` to keep recent context in RAM only.
-Use `memory_lookup_tool` for older exchanges recorded in long-term memory.
+`search_chat_history` searches the current interaction's scoped recent messages
+(up to `runtime.context.messages_per_chat`, default 100) by phrase or attachment
+type and returns message IDs, senders, timestamps, and snippets. Pass a
+`message_id` (without `#`) to read the full retained text of one message.
+
+History retrieval is platform-specific and shared across prompt assembly, reply
+resolution, history search, and media tools:
+- **Discord** fetches live channel history (up to 100 messages) on each
+  interaction with no ongoing SQLite recording by default, falling back to the
+  trigger and inline reply on lookup failure.
+- **Telegram** fetches up to 100 preceding message IDs on demand per interaction
+  and merges them with `data/chat_context.sqlite3` (fresh fetches win over stale
+  saved duplicates and prune deleted messages in range, while keeping forum
+  topics, older persisted messages, and recent live arrivals), falling back to
+  SQLite on failure.
+- **WhatsApp** uses bounded local SQLite persistence (`data/chat_context.sqlite3`)
+  plus `HistorySyncEv` without letting sync overwrite newer live entries.
+
+SQLite persistence retains up to 100 messages per chat/topic across 2,000 chats
+with a seven-day retention window (`runtime.context.retention_seconds`) enforced
+on both read and prune by local recording time, runs off the asyncio event loop,
+and stores text/metadata only (never media bytes). Set
+`runtime.context.database_path` to `null` to keep local history strictly in
+memory. Use `memory_lookup_tool` for older exchanges recorded in long-term memory.
 
 #### On-demand media
 

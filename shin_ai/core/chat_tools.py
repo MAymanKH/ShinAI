@@ -12,8 +12,8 @@ from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.services.media import ImageBudget, load_chat_images, transcribe_chat_audio
 from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
 from shin_ai.utils.context_manager import (
-    buffered_chat_messages,
     get_chat_history_message,
+    scoped_chat_messages,
     search_chat_history,
 )
 from shin_ai.utils.logger_config import logger
@@ -32,7 +32,7 @@ _HISTORY_MEDIA_TYPES = ("photo", "sticker", "voice", "audio")
 
 _MESSAGE_ID = {
     "type": "string",
-    "description": "Use the ID of the intended attachment from chat history, reply chain, or search_chat_history. Omit only when the intended attachment is unambiguous.",
+    "description": "Use the ID of the intended attachment from <conversation> (without #) or search_chat_history. Omit only when the intended attachment is unambiguous.",
 }
 
 TRANSCRIBE_AUDIO_TOOL_SCHEMA = {
@@ -70,7 +70,7 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "search_chat_history",
-        "description": "Search retained messages in this chat by phrase or attachment type, or read one message by ID.",
+        "description": "Search recent messages in this chat (up to 100) by phrase or attachment type, or read one message by ID (without #).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -288,7 +288,7 @@ async def _dispatch_tool_inner(
         message_id = args.get("message_id")
         media_type = args.get("media_type")
         buffered_count = len(
-            buffered_chat_messages(
+            scoped_chat_messages(
                 msg.platform,
                 msg.chat.id,
                 coordination_scope=platform.coordination_scope,

@@ -4,6 +4,7 @@ import discord
 import httpx
 
 from shin_ai.platforms.base import (
+    HistoryFetchResult,
     HistoryLookupError,
     PlatformAdapter,
     collect_media_bytes,
@@ -55,6 +56,10 @@ class DiscordPlatform(PlatformAdapter):
         # "add" DMs an invite link, but send_message resolves a channel id and
         # cannot address a user directly.
         return frozenset({"kick", "ban", "unban", "mute", "unmute"})
+
+    @property
+    def persists_chat_history(self) -> bool:
+        return False
 
     @property
     def coordination_scope(self) -> str:
@@ -224,15 +229,52 @@ class DiscordPlatform(PlatformAdapter):
             logger.error("Error getting Discord message: %s", e)
             return None
 
+    async def fetch_interaction_history(
+        self, message: UnifiedMessage, *, limit: int = 100
+    ) -> HistoryFetchResult:
+        """Fetch live channel history on each interaction (including recent arrivals, edits, deletions)."""
+        try:
+            chat_id = int(message.chat.id)
+        except (TypeError, ValueError):
+            return HistoryFetchResult([], authoritative=True)
+        count = max(1, min(limit, 100))
+        try:
+            channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
+            if not channel or not hasattr(channel, "history"):
+                raise HistoryLookupError(f"Discord channel {chat_id} history unavailable")
+            raw_messages = [native async for native in channel.history(limit=count)]
+        except HistoryLookupError:
+            raise
+        except Exception as error:
+            logger.warning("Discord live history lookup failed (%s)", type(error).__name__)
+            raise HistoryLookupError(f"Discord live history lookup failed: {error}") from error
+
+        unified = [
+            self.to_unified_message(native)
+            for native in raw_messages
+            if native is not None and getattr(getattr(native, "channel", None), "id", chat_id) == chat_id
+        ]
+        unified.sort(key=lambda target: int(target.id))
+        logger.info(
+            "Discord live history lookup — requested=%d found=%d",
+            count,
+            len(unified),
+            extra={
+                "event_name": "discord.history_lookup",
+                "event_fields": {"requested": count, "found": len(unified)},
+            },
+        )
+        return HistoryFetchResult(unified, authoritative=True)
+
     async def get_recent_messages_before(
-        self, message: UnifiedMessage, *, limit: int = 30
+        self, message: UnifiedMessage, *, limit: int = 100
     ) -> list[UnifiedMessage]:
         try:
             chat_id = int(message.chat.id)
             before_id = int(message.id)
         except (TypeError, ValueError):
             return []
-        count = max(1, min(limit, 50))
+        count = max(1, min(limit, 100))
         try:
             channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
             if not channel or not hasattr(channel, "history"):

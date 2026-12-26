@@ -47,7 +47,9 @@ def _discord_native_message(
 
 
 @pytest.mark.asyncio
-async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monkeypatch) -> None:
+async def test_discord_live_history_loads_multi_image_without_sqlite_or_refetch(monkeypatch) -> None:
+    from shin_ai.core.request_context import set_interaction_history
+
     context_manager.reset_context_buffer()
 
     att1 = SimpleNamespace(id=1, content_type="image/jpeg", filename="a.jpg", size=100, url="https://x/1")
@@ -63,19 +65,21 @@ async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monke
         attachments=[att1, att2, att3, att_pdf],
     )
     chat_msg = _discord_native_message(msg_id=102, content="Can you check them?")
+    trigger_native = _discord_native_message(msg_id=103, content="Read all 3 images")
 
-    async def fake_history(*, limit: int, before):
-        assert limit == 30
-        assert before.id == 103
+    history_calls = 0
+
+    async def fake_history(*, limit: int, before=None):
+        nonlocal history_calls
+        history_calls += 1
+        assert limit == 100
+        assert before is None
         # Discord returns newest first.
-        for item in (chat_msg, photo_msg):
+        for item in (trigger_native, chat_msg, photo_msg):
             yield item
 
-    channel = SimpleNamespace(
-        id=555,
-        history=fake_history,
-        fetch_message=AsyncMock(side_effect=lambda mid: {101: photo_msg, 102: chat_msg}.get(mid)),
-    )
+    fetch_message = AsyncMock(side_effect=AssertionError("should reuse fetched InteractionHistory"))
+    channel = SimpleNamespace(id=555, history=fake_history, fetch_message=fetch_message)
     platform = DiscordPlatform.__new__(DiscordPlatform)
     platform.client = SimpleNamespace(
         user=SimpleNamespace(id=999),
@@ -97,16 +101,19 @@ async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monke
         text="Read all 3 images",
         date=datetime(2026, 12, 3, 20, 0, 43, tzinfo=UTC).timestamp(),
     )
-    context_manager.add_message_to_context(trigger, coordination_scope=platform.coordination_scope)
 
-    await handler._hydrate_cold_context(platform, trigger)
-    rendered, _ = context_manager.get_recent_context(
-        "discord", trigger.chat.id, trigger.id, coordination_scope=platform.coordination_scope
+    history = await handler._acquire_interaction_history(platform, trigger)
+    set_interaction_history(history)
+    # Discord does not record to SQLite.
+    assert (
+        context_manager.buffered_chat_messages("discord", 555, coordination_scope=platform.coordination_scope)
+        == []
     )
-    lines = rendered.splitlines()
-    assert len(lines) == 2
-    assert "(id:101)" in lines[0] and "[photo, document]" in lines[0]
-    assert "(id:102)" in lines[1]
+    transcript = context_manager.render_conversation_transcript(
+        history.entries, handler._build_trigger_entry(trigger)
+    )
+    assert "#101 " in transcript.rendered and "[photo, document]" in transcript.rendered
+    assert "#102 " in transcript.rendered and "#103 " in transcript.rendered
 
     # Converting the multi-image Discord message keeps all 3 photos and sets document size_bytes.
     unified_photo = platform.to_unified_message(photo_msg)
@@ -115,8 +122,10 @@ async def test_discord_hydrates_cold_history_and_loads_multi_image_message(monke
     assert unified_photo.document is not None
     assert unified_photo.document.size_bytes == 500
 
-    # Loading images from the trigger finds all 3 attachments in order.
+    # Loading images from the trigger reuses InteractionHistory with ZERO extra history/fetch_message RPCs!
     images = await load_chat_images(platform, trigger)
+    assert history_calls == 1
+    fetch_message.assert_not_awaited()
     assert [img["bytes"] for img in images] == [b"img-1", b"img-2", b"img-3"]
     assert [img["position"] for img in images] == [
         "Message ID 101 (1/3)",
@@ -210,22 +219,6 @@ async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_docume
     summary = platform.ingest_history_sync(sync_event)
     assert summary == {"mappings": 1, "pushnames": 1, "chats": 1, "messages": 2}
 
-    rendered, _ = context_manager.get_recent_context(
-        "whatsapp",
-        "120363000111@g.us",
-        "WA-LIVE",
-        coordination_scope=platform.coordination_scope,
-    )
-    lines = rendered.splitlines()
-    assert len(lines) == 2
-    assert '(id:SYNC-1) Omar [u:201234567890] [photo] "High-res receipt"' in lines[0]
-    assert (
-        '(id:SYNC-2) Nora [u:201111111111] mentions:201234567890 "@201234567890 check that receipt"'
-        in lines[1]
-    )
-
-    # Even if ContextBuffer is reset, WhatsAppPlatform recovers synced messages & image docs from its cache.
-    context_manager.reset_context_buffer()
     trigger = UnifiedMessage(
         platform="whatsapp",
         id="WA-LIVE",
@@ -234,6 +227,20 @@ async def test_whatsapp_history_sync_warms_ram_context_mentions_and_image_docume
         text="read the receipt",
         date=1700000030.0,
     )
+    scoped = context_manager.buffered_chat_messages(
+        "whatsapp",
+        "120363000111@g.us",
+        coordination_scope=platform.coordination_scope,
+    )
+    transcript = context_manager.render_conversation_transcript(scoped, handler._build_trigger_entry(trigger))
+    assert '#SYNC-1 Omar [u:201234567890] [photo]: "High-res receipt"' in transcript.rendered
+    assert (
+        '#SYNC-2 Nora [u:201111111111] mentions:201234567890: "@201234567890 check that receipt"'
+        in transcript.rendered
+    )
+
+    # Even if ContextBuffer is reset, WhatsAppPlatform recovers synced messages & image docs from its cache.
+    context_manager.reset_context_buffer()
     images = await load_chat_images(platform, trigger)
     assert len(images) == 1
     assert images[0]["position"] == "Message ID SYNC-1"

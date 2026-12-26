@@ -69,37 +69,36 @@ def _discord_native(msg_id: int, text: str, channel_id: int = 555):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_buffered_prior_message_still_backfills_earlier_history() -> None:
-    """Known repro: buffered #2 plus trigger #3 must still fetch #1."""
+async def test_telegram_fresh_fetch_wins_over_stale_saved_duplicate_and_recovers_earlier() -> None:
+    """Fresh Telegram fetch overwrites stale saved duplicate #2 and recovers #1."""
     client = SimpleNamespace(
-        get_messages=AsyncMock(return_value=[_tg_native(1, "first message"), _tg_native(2, "fetched two")])
+        get_messages=AsyncMock(
+            return_value=[_tg_native(1, "first message"), _tg_native(2, "edited fresh two")]
+        )
     )
     platform = TelegramPlatform(client)
     chat = UnifiedChat(-1001, "Group", "SUPERGROUP")
     user = UnifiedUser(10, "alex", "Alex", False)
 
-    msg2 = UnifiedMessage("telegram", 2, chat, user, text="live two", date=1_700_000_002.0)
+    msg2 = UnifiedMessage("telegram", 2, chat, user, text="stale saved two", date=1_700_000_002.0)
     msg3 = UnifiedMessage("telegram", 3, chat, user, text="@shin hi", mentioned=True, date=1_700_000_003.0)
     context_manager.add_message_to_context(msg2, coordination_scope=platform.coordination_scope)
     context_manager.add_message_to_context(msg3, coordination_scope=platform.coordination_scope)
 
-    await handler._hydrate_cold_context(platform, msg3)
-
+    history = await handler._acquire_interaction_history(platform, msg3)
     client.get_messages.assert_awaited_once()
-    rendered, _ = context_manager.get_recent_context(
-        "telegram", chat.id, msg3.id, coordination_scope=platform.coordination_scope
+    transcript = context_manager.render_conversation_transcript(
+        history.entries, handler._build_trigger_entry(msg3)
     )
-    lines = rendered.splitlines()
-    assert len(lines) == 2
-    assert '(id:1) Alex (@alex) [u:10] "first message"' in lines[0]
-    assert '(id:2) Alex (@alex) [u:10] "live two"' in lines[1]
+    assert '#1 Alex [u:10]: "first message"' in transcript.rendered
+    assert '#2 Alex [u:10]: "edited fresh two"' in transcript.rendered
+    assert "stale saved two" not in transcript.rendered
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_telegram_and_discord_transient_failures_allow_retry_while_empty_history_hydrates() -> None:
-    """Known repro: one Telegram timeout must not suppress the next cold backfill fetch."""
-    # Telegram: timeout first -> retry succeeds -> third call does not re-fetch.
+async def test_telegram_and_discord_transient_failures_fall_back_and_recover_on_next_interaction() -> None:
+    """Transient fetch failures fall back safely (SQLite for TG, trigger for Discord) and recover next turn."""
     tg_client = SimpleNamespace(
         get_messages=AsyncMock(
             side_effect=[TimeoutError("tg slow"), [_tg_native(1, "recovered", chat_id=-1002)]]
@@ -108,45 +107,30 @@ async def test_telegram_and_discord_transient_failures_allow_retry_while_empty_h
     tg_platform = TelegramPlatform(tg_client)
     tg_chat = UnifiedChat(-1002, "TG Retry", "SUPERGROUP")
     user = UnifiedUser(10, "alex", "Alex", False)
+    saved_prior = UnifiedMessage("telegram", 4, tg_chat, user, text="persisted four", date=1_700_000_004.0)
     tg_trigger = UnifiedMessage("telegram", 5, tg_chat, user, text="hi", date=1_700_000_005.0)
+    context_manager.add_message_to_context(saved_prior, coordination_scope=tg_platform.coordination_scope)
     context_manager.add_message_to_context(tg_trigger, coordination_scope=tg_platform.coordination_scope)
 
-    await handler._hydrate_cold_context(tg_platform, tg_trigger)
+    fallback = await handler._acquire_interaction_history(tg_platform, tg_trigger)
     assert tg_client.get_messages.await_count == 1
-    assert not context_manager.is_chat_history_hydrated(
-        "telegram", tg_chat.id, coordination_scope=tg_platform.coordination_scope
-    )
+    assert fallback.source == "sqlite_fallback"
+    assert [m["msg_id"] for m in fallback.entries] == [4, 5]
 
-    await handler._hydrate_cold_context(tg_platform, tg_trigger)
+    recovered = await handler._acquire_interaction_history(tg_platform, tg_trigger)
     assert tg_client.get_messages.await_count == 2
-    assert context_manager.is_chat_history_hydrated(
-        "telegram", tg_chat.id, coordination_scope=tg_platform.coordination_scope
-    )
-    rendered, _ = context_manager.get_recent_context(
-        "telegram", tg_chat.id, tg_trigger.id, coordination_scope=tg_platform.coordination_scope
-    )
-    assert "(id:1)" in rendered and "recovered" in rendered
+    assert recovered.source == "live_merged"
+    assert any(m["msg_id"] == 1 and m["text"] == "recovered" for m in recovered.entries)
 
-    await handler._hydrate_cold_context(tg_platform, tg_trigger)
-    assert tg_client.get_messages.await_count == 2
-
-    # Telegram successful empty history marks hydrated and does not re-query.
-    empty_tg_client = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
-    empty_tg = TelegramPlatform(empty_tg_client)
-    new_chat = UnifiedChat(-1003, "Brand New", "SUPERGROUP")
-    first_msg = UnifiedMessage("telegram", 2, new_chat, user, text="hello")
-    await handler._hydrate_cold_context(empty_tg, first_msg)
-    await handler._hydrate_cold_context(empty_tg, first_msg)
-    assert empty_tg_client.get_messages.await_count == 1
-
-    # Discord: transient history failure retries on next call; success hydrates.
+    # Discord: transient history failure falls back to trigger; next call succeeds live.
     attempts = 0
 
-    async def flaky_history(*, limit: int, before):
+    async def flaky_history(*, limit: int, before=None):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise RuntimeError("discord 502")
+        yield _discord_native(11, "yo")
         yield _discord_native(10, "discord prior")
 
     channel = SimpleNamespace(id=555, history=flaky_history)
@@ -159,21 +143,15 @@ async def test_telegram_and_discord_transient_failures_allow_retry_while_empty_h
     dc_platform.token = "dc-retry-token"
     dc_trigger = UnifiedMessage("discord", 11, UnifiedChat(555, "general", "GROUP"), user, text="yo")
 
-    await handler._hydrate_cold_context(dc_platform, dc_trigger)
+    dc_fallback = await handler._acquire_interaction_history(dc_platform, dc_trigger)
     assert attempts == 1
-    assert not context_manager.is_chat_history_hydrated(
-        "discord", 555, coordination_scope=dc_platform.coordination_scope
-    )
+    assert dc_fallback.source == "live_fallback"
+    assert [m["msg_id"] for m in dc_fallback.entries] == [11]
 
-    await handler._hydrate_cold_context(dc_platform, dc_trigger)
+    dc_live = await handler._acquire_interaction_history(dc_platform, dc_trigger)
     assert attempts == 2
-    assert context_manager.is_chat_history_hydrated(
-        "discord", 555, coordination_scope=dc_platform.coordination_scope
-    )
-    dc_rendered, _ = context_manager.get_recent_context(
-        "discord", 555, dc_trigger.id, coordination_scope=dc_platform.coordination_scope
-    )
-    assert "(id:10)" in dc_rendered and "discord prior" in dc_rendered
+    assert dc_live.source == "live"
+    assert [(m["msg_id"], m["text"]) for m in dc_live.entries] == [(10, "discord prior"), (11, "yo")]
 
 
 @pytest.mark.integration
@@ -181,7 +159,7 @@ async def test_telegram_and_discord_transient_failures_allow_retry_while_empty_h
 async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurate_trigger_and_reply(
     monkeypatch, caplog
 ) -> None:
-    """Known repro: a new message arriving during parallel retrieval must appear in the final prompt."""
+    """A new message arriving during reply lookup appears chronologically after the trigger."""
     chat = UnifiedChat(77, "Busy Group", "GROUP")
     alex = UnifiedUser(10, "alex", "Alex", False)
     nora = UnifiedUser(11, "nora", "Nora", False)
@@ -194,27 +172,25 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
         text="secret-trigger-body",
         mentioned=True,
         reply_to_message_id=1,
-        reply_to_message=parent,
         date=1_700_000_002.0,
     )
     scope = "telegram:refresh"
-    context_manager.add_message_to_context(parent, coordination_scope=scope)
     context_manager.add_message_to_context(trigger, coordination_scope=scope)
-    context_manager.mark_chat_history_hydrated("telegram", chat.id, coordination_scope=scope)
 
-    async def slow_member_statuses(_chat_id, _ids):
-        # Simulate another chat message arriving while async lookups are in flight.
+    async def slow_get_message(_chat_id, msg_id):
+        assert msg_id == 1
+        # Simulate another chat message arriving while async reply lookup is in flight.
         mid_flight = UnifiedMessage(
             "telegram", 3, chat, nora, text="Actually wait, check this too!", date=1_700_000_003.0
         )
-        context_manager.add_message_to_context(mid_flight, coordination_scope=scope)
+        await context_manager.add_message_to_context_async(mid_flight, coordination_scope=scope)
         await asyncio.sleep(0)
-        return {"10": "MEMBER", "11": "MEMBER"}
+        return parent
 
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope=scope,
-        get_chat_member_statuses=AsyncMock(side_effect=slow_member_statuses),
+        get_message=AsyncMock(side_effect=slow_get_message),
     )
     provider = AsyncMock(return_value=("[SKIP]", []))
     for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
@@ -228,12 +204,14 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
 
     assert (status, reason) == ("skipped", "model_skipped")
     prompt_sent = provider.await_args.kwargs["prompt"]
-    assert "(id:3)" in prompt_sent
-    assert "Actually wait, check this too!" in prompt_sent
-    # Original trigger remains the trigger and is excluded from <chat_history>, with reply chain intact.
-    assert "Trigger (id:2)" in prompt_sent
-    assert "Trigger replies to (id:1)" in prompt_sent
-    assert "Original question" in prompt_sent
+    assert prompt_sent.count("<conversation>") == prompt_sent.count("</conversation>") == 1
+    assert prompt_sent.count("<context>") == prompt_sent.count("</context>") == 1
+    assert '#1 Nora [u:11]: "Original question"' in prompt_sent
+    assert '#2 Alex [u:10] ↳ #1 Nora: "secret-trigger-body"' in prompt_sent
+    assert '#3 Nora [u:11]: "Actually wait, check this too!"' in prompt_sent
+    # Chronological order: ancestor #1, then trigger #2, then mid-flight arrival #3.
+    assert prompt_sent.index("#1 ") < prompt_sent.index("#2 ") < prompt_sent.index("#3 ")
+    assert "Triggered by: #2" in prompt_sent
 
     retrieved = [r for r in caplog.records if getattr(r, "event_name", None) == "context.retrieved"]
     assert len(retrieved) == 1
@@ -329,14 +307,13 @@ def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_whatsapp_deduplicates_group_info_calls_for_sender_and_reply_target() -> None:
-    """Known repro: two WhatsApp group lookups for different sender/target must make only 1 RPC."""
+async def test_whatsapp_live_action_authorization_bypasses_caches() -> None:
+    """Live action authorization always fetches current WhatsApp group roles."""
     from neonize.proto.Neonize_pb2 import JID, GroupInfo, GroupParticipant
 
     group_info = GroupInfo(
         Participants=[
             GroupParticipant(JID=JID(User="201111111111", Server="s.whatsapp.net"), IsAdmin=True),
-            GroupParticipant(JID=JID(User="202222222222", Server="s.whatsapp.net"), IsSuperAdmin=True),
         ]
     )
     get_group_info = MagicMock(return_value=group_info)
@@ -350,20 +327,11 @@ async def test_whatsapp_deduplicates_group_info_calls_for_sender_and_reply_targe
 
     chat = UnifiedChat("120363000111@g.us", "Friends", "GROUP")
     sender = UnifiedUser("201111111111@s.whatsapp.net", "201111111111", "Nora", False)
-    target = UnifiedUser("202222222222@s.whatsapp.net", "202222222222", "Omar", False)
-    parent = UnifiedMessage("whatsapp", "WA1", chat, target, text="hey")
-    trigger = UnifiedMessage("whatsapp", "WA2", chat, sender, text="hi", reply_to_message=parent)
 
-    user_status, reply_target_status = await handler._get_member_statuses(platform, trigger)
-    assert (user_status, reply_target_status) == ("ADMINISTRATOR", "OWNER")
+    assert await platform.get_chat_member_status(chat.id, sender.id) == "ADMINISTRATOR"
     assert get_group_info.call_count == 1
 
-    # Calling again within TTL reuses cached group info rather than hitting RPC again.
-    again = await handler._get_member_statuses(platform, trigger)
-    assert again == ("ADMINISTRATOR", "OWNER")
-    assert get_group_info.call_count == 1
-
-    # Action authorization must see role changes made by another admin.
+    # Role changes made by another admin are immediately visible on the next live check.
     get_group_info.return_value = GroupInfo(
         Participants=[GroupParticipant(JID=JID(User="201111111111", Server="s.whatsapp.net"))]
     )
@@ -382,31 +350,25 @@ async def test_external_context_lookup_timeouts_fall_back_gracefully(monkeypatch
 
     chat = UnifiedChat(50, "Slow Group", "GROUP")
     user = UnifiedUser(10, "alex", "Alex", False)
-    parent = UnifiedMessage("telegram", 1, chat, UnifiedUser(11, "nora", "Nora", False), text="old")
     trigger = UnifiedMessage("telegram", 2, chat, user, text="hi", reply_to_message_id=1)
 
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope="telegram:timeout",
-        get_recent_messages_before=hang,
+        fetch_interaction_history=hang,
         get_message=hang,
-        get_chat_member_statuses=hang,
     )
 
-    # 1. Cold backfill timeout falls back without marking hydrated.
-    await handler._hydrate_cold_context(platform, trigger)
-    assert not context_manager.is_chat_history_hydrated(
-        "telegram", chat.id, coordination_scope=platform.coordination_scope
-    )
+    # 1. History fetch timeout falls back cleanly to SQLite.
+    fallback = await handler._acquire_interaction_history(platform, trigger)
+    assert fallback.source == "sqlite_fallback"
 
-    # 2. Reply chain remote lookup timeout falls back to empty list.
-    assert await replies.get_reply_chain(trigger, platform, included_ids=set()) == []
+    # 2. Reply chain remote lookup timeout falls back with parent marked unavailable.
+    reply_res = await replies.resolve_reply_chain(trigger, platform)
+    assert reply_res.ancestors == []
+    assert reply_res.unavailable_ids == {"1"}
 
-    # 3. Member status lookup timeout falls back to Unknown.
-    trigger.reply_to_message = parent
-    assert await handler._get_member_statuses(platform, trigger) == ("Unknown", "Unknown")
-
-    # 4. WhatsApp _ensure_group_participants timeout falls back cleanly without raising.
+    # 3. WhatsApp _ensure_group_participants timeout falls back cleanly without raising.
     from shin_ai.platforms import whatsapp as wa_module
     from shin_ai.platforms.whatsapp_runtime import build_jid
 
@@ -463,9 +425,8 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
                 platform=platform,
                 msg=msg1,
                 prompt=msg1.text or "",
-                reply_text="",
-                recent_context_section="",
-                message_meta="",
+                conversation="",
+                context_block="",
             ),
             timeout=0.5,
         )
@@ -478,17 +439,15 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
             platform=platform,
             msg=msg2,
             prompt=msg2.text or "",
-            reply_text="",
-            recent_context_section="",
-            message_meta="",
+            conversation="",
+            context_block="",
         )
         await handler._execute_frozen_message(
             platform=platform,
             msg=msg3,
             prompt=msg3.text or "",
-            reply_text="",
-            recent_context_section="",
-            message_meta="",
+            conversation="",
+            context_block="",
         )
 
         # Graceful drain waits for in-flight + queued saves to finish.
@@ -634,7 +593,7 @@ async def test_failed_background_write_does_not_report_success(monkeypatch, capl
 
 
 @pytest.mark.asyncio
-async def test_member_status_cache_avoids_repeat_rpc_and_preserves_identity(monkeypatch):
+async def test_prompt_makes_no_member_status_requests_while_preserving_preferred_names(monkeypatch):
     monkeypatch.setattr(
         social,
         "MEMBERS",
@@ -648,10 +607,10 @@ async def test_member_status_cache_avoids_repeat_rpc_and_preserves_identity(monk
         monkeypatch.setattr(handler, name, AsyncMock(return_value=None))
     provider = AsyncMock(return_value=("[SKIP]", []))
     monkeypatch.setattr(handler, "call_ai_provider", provider)
-    status_lookup = AsyncMock(return_value="ADMINISTRATOR")
+    status_lookup = AsyncMock(side_effect=AssertionError("prompt building must never query member status"))
     platform = SimpleNamespace(
         platform_name="telegram",
-        coordination_scope="telegram:cached",
+        coordination_scope="telegram:nostatus",
         get_chat_member_status=status_lookup,
     )
     chat = UnifiedChat(1, "Design Group", "GROUP")
@@ -665,8 +624,10 @@ async def test_member_status_cache_avoids_repeat_rpc_and_preserves_identity(monk
     await handler._run_interaction(platform, trigger1)
     await handler._run_interaction(platform, trigger2)
 
-    assert status_lookup.await_count == 1
+    status_lookup.assert_not_awaited()
     prompt = provider.await_args.kwargs["prompt"]
     assert "the previous turn" in prompt
     assert "Ada Preferred" in prompt
-    assert "[status:ADMINISTRATOR]" in prompt
+    assert "@ada" in prompt
+    assert "[status:" not in prompt
+    assert "ADMINISTRATOR" not in prompt

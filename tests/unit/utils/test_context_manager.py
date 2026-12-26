@@ -618,13 +618,16 @@ def test_rendered_group_context_preserves_links_speakers_and_media_within_a_budg
         coordination_scope="test",
     )
 
-    rendered, ids = context_manager.get_recent_context("discord", 1, 22, coordination_scope="test")
-    assert len(rendered) <= 12_000
-    assert "Important suffix." in rendered
-    assert "Alex [u:10]" in rendered
-    assert '(id:21) Alex [u:11] reply:20 mentions:10 [photo, audio] "This one"' in rendered
-    assert {"20", "21"} <= ids
-    assert "19" not in ids
+    scoped = context_manager.buffered_chat_messages("discord", 1, coordination_scope="test")
+    trigger = UnifiedMessage("discord", 22, chat, first_alex, text="Checking now", date=base_ts + 22)
+    stats = context_manager.render_conversation_transcript(
+        scoped, context_manager.build_message_entry(trigger), max_chars=24_000
+    )
+    assert stats.chars <= 24_000
+    assert "Important suffix." in stats.rendered
+    assert "Alex [u:10]" in stats.rendered
+    assert '#21 Alex [u:11] ↳ #20 Alex mentions:10 [photo, audio]: "This one"' in stats.rendered
+    assert {"20", "21", "22"} <= stats.included_ids
     assert (
         context_manager.get_recent_audio_messages("discord", 1, coordination_scope="test")[0]["msg_id"] == 21
     )
@@ -643,83 +646,57 @@ def test_preflight_keeps_six_turns_within_the_smaller_prompt_budget() -> None:
             ),
             coordination_scope="test",
         )
-    rendered, _ = context_manager.get_recent_context(
-        "discord", 1, 10, coordination_scope="test", max_chars=2_000, max_messages=6
+    scoped = context_manager.buffered_chat_messages("discord", 1, coordination_scope="test")
+    trigger = UnifiedMessage("discord", 10, chat, user, text="really?", date=1_700_000_010)
+    stats = context_manager.render_conversation_transcript(
+        scoped,
+        context_manager.build_message_entry(trigger),
+        max_recent_messages=6,
+        max_chars=2_000,
+        historical_max_chars=250,
     )
-    assert len(rendered) <= 2_000
-    assert len(rendered.splitlines()) == 6
-    assert "(id:4)" in rendered.splitlines()[0]
+    assert stats.chars <= 2_000
+    assert stats.included_messages == 6
+    assert {"5", "6", "7", "8", "9", "10"} == stats.included_ids
 
 
-def test_rollover_window_preserves_stable_prefix_and_never_mutates_older_lines(override_settings) -> None:
-    override_settings(context_manager, "runtime", context_messages_per_chat=50)
-    context_manager.reset_context_buffer()
+def test_sliding_window_shows_30_recent_while_retaining_100_for_search() -> None:
     chat = UnifiedChat(1, "Group", "GROUP")
     user = UnifiedUser(10, "alex", "Alex", False)
     base_ts = 1_700_000_000.0
 
-    for message_id in range(1, 51):
+    for message_id in range(1, 105):
         context_manager.add_message_to_context(
             UnifiedMessage(
                 "telegram",
                 message_id,
                 chat,
                 user,
-                text=f"Short message {message_id}",
+                text=f"Short message {message_id}!",
                 date=base_ts + message_id,
             ),
             coordination_scope="test",
         )
 
-    # First render at full 50-message buffer locks start_id=1.
-    before_rollover, _ = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")
-    assert len(before_rollover.splitlines()) == 50
+    scoped = context_manager.buffered_chat_messages("telegram", 1, coordination_scope="test")
+    assert len(scoped) == 100
+    assert scoped[0]["msg_id"] == 5 and scoped[-1]["msg_id"] == 104
 
-    # Message 51 evicts message 1 -> start_id advances once by stride (15) to keep subsequent turns stable.
-    context_manager.add_message_to_context(
-        UnifiedMessage("telegram", 51, chat, user, text="Short message 51", date=base_ts + 51),
-        coordination_scope="test",
+    trigger = UnifiedMessage("telegram", 105, chat, user, text="find old", date=base_ts + 105)
+    stats = context_manager.render_conversation_transcript(
+        scoped, context_manager.build_message_entry(trigger)
     )
-    first, _ = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")
-    assert len(first.splitlines()) == 35
+    # Sliding window shows 30 recent messages including trigger (#76..#105), with no stride/anchor jump.
+    assert stats.included_messages == 30
+    assert "#76 " in stats.rendered and "#105 " in stats.rendered
+    assert "#75 " not in stats.rendered
 
-    context_manager.add_message_to_context(
-        UnifiedMessage("telegram", 52, chat, user, text="Short message 52", date=base_ts + 52),
-        coordination_scope="test",
-    )
-    second, _ = context_manager.get_recent_context("telegram", 1, 999, coordination_scope="test")
-    assert second.startswith(first + "\n")
-    assert len(second.splitlines()) == 36
-
-    # Earlier messages skipped by the chunked window remain searchable in the 50-message store.
-    trigger = UnifiedMessage("telegram", 999, chat, user, text="find old", date=base_ts + 60)
-    matches = context_manager.search_chat_history(trigger, "Short message 8", coordination_scope="test")
+    # Earlier retained messages (#5..#75) remain searchable in the 100-message store.
+    matches = context_manager.search_chat_history(trigger, "Short message 8!", coordination_scope="test")
     assert [m["message_id"] for m in matches] == ["8"]
     assert context_manager.get_chat_history_message(trigger, "8", coordination_scope="test")[0]["text"] == (
-        "Short message 8"
+        "Short message 8!"
     )
-
-    # Flat per-message cap means a long message never shrinks when newer turns arrive.
-    chat2 = UnifiedChat(2, "Long", "GROUP")
-    for message_id in range(1, 10):
-        context_manager.add_message_to_context(
-            UnifiedMessage(
-                "telegram",
-                message_id,
-                chat2,
-                user,
-                text=f"Msg {message_id}: " + "word " * 120,
-                date=base_ts + message_id,
-            ),
-            coordination_scope="test",
-        )
-    turn1 = context_manager.get_recent_context("telegram", 2, 999, coordination_scope="test")[0]
-    context_manager.add_message_to_context(
-        UnifiedMessage("telegram", 10, chat2, user, text="Msg 10: " + "word " * 120, date=base_ts + 10),
-        coordination_scope="test",
-    )
-    turn2 = context_manager.get_recent_context("telegram", 2, 999, coordination_scope="test")[0]
-    assert turn2.startswith(turn1 + "\n")
 
 
 def test_whatsapp_headers_compact_jids_and_keep_phone_searchable() -> None:
@@ -744,13 +721,16 @@ def test_whatsapp_headers_compact_jids_and_keep_phone_searchable() -> None:
     for item in (msg1, msg2, msg3):
         context_manager.add_message_to_context(item, coordination_scope="wa")
 
-    rendered, _ = context_manager.get_recent_context("whatsapp", chat.id, "WA4", coordination_scope="wa")
-    assert "@s.whatsapp.net" not in rendered
-    assert "(@12025550111)" not in rendered
-    assert "(id:WA2) Omar [u:12025550122] reply:WA1 to Nora [u:12025550111] mentions:12025550111" in rendered
-    assert "Sam [u:999888@lid]" in rendered
-
     trigger = UnifiedMessage("whatsapp", "WA4", chat, nora, text="check", date=1_700_000_004.0)
+    scoped = context_manager.buffered_chat_messages("whatsapp", chat.id, coordination_scope="wa")
+    stats = context_manager.render_conversation_transcript(
+        scoped, context_manager.build_message_entry(trigger)
+    )
+    assert "@s.whatsapp.net" not in stats.rendered
+    assert "(@12025550111)" not in stats.rendered
+    assert '#WA2 Omar [u:12025550122] ↳ #WA1 Nora mentions:12025550111: "East gate"' in stats.rendered
+    assert "Sam [u:999888@lid]" in stats.rendered
+
     matches = context_manager.search_chat_history(
         trigger, "East gate", coordination_scope="wa", sender="12025550122"
     )
@@ -773,5 +753,9 @@ def test_telegram_username_mentions_extracted_with_utf16_offsets() -> None:
     context_manager.add_message_to_context(msg, coordination_scope="tg")
     assert context_manager.mentioned_users(msg) == ["@alex"]
 
-    rendered, _ = context_manager.get_recent_context("telegram", 1, 11, coordination_scope="tg")
-    assert "mentions:@alex" in rendered
+    trigger = UnifiedMessage("telegram", 11, chat, nora, text="hi", date=1_700_000_011.0)
+    scoped = context_manager.buffered_chat_messages("telegram", 1, coordination_scope="tg")
+    stats = context_manager.render_conversation_transcript(
+        scoped, context_manager.build_message_entry(trigger)
+    )
+    assert "mentions:@alex" in stats.rendered

@@ -8,7 +8,6 @@ import re
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,7 +27,6 @@ from shin_ai.utils.chat_identity import (
 from shin_ai.utils.logger_config import logger
 
 RECENT_CONTEXT_MAX_CHARS = 24_000
-_LEGACY_HISTORY_MESSAGE_MAX_CHARS = 800
 _SQLITE_TIMEOUT_SECONDS = 5.0
 _SQLITE_BUSY_TIMEOUT_MS = 5_000
 _GLOBAL_PRUNE_INTERVAL_SECONDS = 60.0
@@ -66,16 +64,6 @@ CREATE INDEX IF NOT EXISTS idx_chat_history_messages_order
 CREATE INDEX IF NOT EXISTS idx_chat_history_messages_recorded
     ON chat_history_messages(recorded_at);
 """
-
-
-@dataclass(frozen=True, slots=True)
-class RecentContextStats:
-    rendered: str
-    complete_ids: set[str]
-    included_messages: int
-    buffered_messages: int
-    excerpted_messages: int
-    chars: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,8 +303,6 @@ class ChatHistoryStore:
         self._closed = False
         self._last_global_prune = 0.0
         self._writes_since_prune = 0
-        self._hydrated_chats: OrderedDict[str, bool] = OrderedDict()
-        self._render_start_ids: OrderedDict[str, str] = OrderedDict()
 
     async def run_async(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Execute a store method on the dedicated single-worker thread off the event loop."""
@@ -791,31 +777,6 @@ class ChatHistoryStore:
             conn = self._connect_locked()
             return int(conn.execute("SELECT COUNT(*) FROM chat_history_chats").fetchone()[0])
 
-    def is_hydrated(self, chat_key: str) -> bool:
-        with self._lock:
-            return chat_key in self._hydrated_chats
-
-    def mark_hydrated(self, chat_key: str) -> None:
-        with self._lock:
-            self._hydrated_chats[chat_key] = True
-            self._hydrated_chats.move_to_end(chat_key)
-            while len(self._hydrated_chats) > self.max_chats:
-                self._hydrated_chats.popitem(last=False)
-
-    def get_render_start_id(self, chat_key: str) -> str | None:
-        with self._lock:
-            return self._render_start_ids.get(chat_key)
-
-    def set_render_start_id(self, chat_key: str, msg_id: str | None) -> None:
-        with self._lock:
-            if msg_id is None:
-                self._render_start_ids.pop(chat_key, None)
-                return
-            self._render_start_ids[chat_key] = msg_id
-            self._render_start_ids.move_to_end(chat_key)
-            while len(self._render_start_ids) > self.max_chats:
-                self._render_start_ids.popitem(last=False)
-
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -829,8 +790,6 @@ class ChatHistoryStore:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
-            self._hydrated_chats.clear()
-            self._render_start_ids.clear()
 
 
 _store: ChatHistoryStore | None = None
@@ -937,7 +896,7 @@ def mentioned_user_labels(msg: UnifiedMessage) -> list[str]:
             if entity.user is not None:
                 uid = compact_user_id(entity.user.id)
                 if entity.user.is_self:
-                    labels.append(f"you [u:{uid}]")
+                    labels.append(f"[YOU] [u:{uid}]")
                 else:
                     name = (entity.user.full_name or entity.user.first_name or "").strip()
                     if name and name != uid and name != str(entity.user.id):
@@ -1270,26 +1229,6 @@ async def load_chat_history_async(
             extra={"event_name": "context_store.read_failed"},
         )
         return []
-
-
-def is_chat_history_hydrated(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> bool:
-    return _get_store().is_hydrated(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
-
-
-def mark_chat_history_hydrated(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-) -> None:
-    _get_store().mark_hydrated(_get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id))
 
 
 def buffered_chat_messages(
@@ -1706,205 +1645,6 @@ def render_conversation_transcript(
         chars=len(rendered),
         participants=tuple(participants),
     )
-
-
-def _history_header(message: dict[str, Any], speaker_names: dict[str, str] | None = None) -> str:
-    try:
-        time_string = datetime.fromtimestamp(message["timestamp"]).strftime("%H:%M:%S")
-    except (OSError, OverflowError, TypeError, ValueError):
-        time_string = "?"
-    display_name, username = split_legacy_user_name(
-        str(message.get("user_name") or ""),
-        str(message.get("username") or ""),
-    )
-    if message.get("is_bot"):
-        name = "you"
-    else:
-        name = " ".join(display_name.split())[:80]
-        if username and username != compact_user_id(message["user_id"]):
-            name = f"{name} (@{username})"
-    uid = compact_user_id(message["user_id"])
-    fields = [time_string, f"(id:{message['msg_id']})", f"{name} [u:{uid}]"]
-    if message["reply_to_id"] is not None:
-        fields.append(f"reply:{message['reply_to_id']}")
-    if message.get("reply_to_user_id") is not None:
-        reply_uid = compact_user_id(message["reply_to_user_id"])
-        reply_name = speaker_names.get(reply_uid) if speaker_names else None
-        if reply_name:
-            fields.append(f"to {reply_name} [u:{reply_uid}]")
-        else:
-            fields.append(f"to:u:{reply_uid}")
-    if mentions := message.get("mentioned_users"):
-        fields.append(f"mentions:{','.join(compact_user_id(item) for item in mentions[:8])}")
-    if media := message["media_types"]:
-        fields.append(f"[{', '.join(media)}]")
-    return " ".join(fields)
-
-
-def _history_line(header: str, text: str, limit: int) -> str:
-    return f"{header} {json.dumps(text_excerpt(text, limit), ensure_ascii=False)}" if text else header
-
-
-def get_recent_context_with_stats(
-    platform: str,
-    chat_id: int | str,
-    current_msg_id: int | str | None = None,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-    max_chars: int = 12_000,
-    max_messages: int | None = None,
-    reference_timestamp: float | None = None,
-    max_gap_seconds: float | None = None,
-    max_age_seconds: float | None = None,
-) -> RecentContextStats:
-    """Legacy chronological history renderer (replaced by render_conversation_transcript in handler)."""
-    store = _get_store()
-    runtime = get_settings().runtime
-    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
-    messages = store.load_messages(chat_key)
-    buffered_count = len(messages)
-
-    effective_max_gap = runtime.context_ttl_seconds if max_gap_seconds is None else max_gap_seconds
-    effective_max_age = runtime.context_retention_seconds if max_age_seconds is None else max_age_seconds
-
-    effective_ref_ts: float | None = None
-    if reference_timestamp is not None and reference_timestamp > 0:
-        effective_ref_ts = float(reference_timestamp)
-    elif current_msg_id is not None:
-        current_id_str = str(current_msg_id)
-        for entry in reversed(messages):
-            if str(entry.get("msg_id")) == current_id_str:
-                ts = _entry_timestamp(entry)
-                if ts > 0:
-                    effective_ref_ts = ts
-                break
-
-    eligible_reversed: list[dict[str, Any]] = []
-    seen = {str(current_msg_id)} if current_msg_id is not None else set()
-    gap_anchor_ts: float | None = effective_ref_ts
-    for message in reversed(messages):
-        if max_messages is not None and len(eligible_reversed) >= max_messages:
-            break
-        message_id = str(message["msg_id"])
-        if message_id in seen:
-            continue
-        seen.add(message_id)
-
-        msg_ts = _entry_timestamp(message)
-        if _is_expired_relative(msg_ts, effective_ref_ts, effective_max_age):
-            break
-        if msg_ts > 0 and effective_max_gap > 0:
-            if effective_ref_ts is not None and msg_ts > effective_ref_ts:
-                pass
-            elif gap_anchor_ts is not None:
-                if (gap_anchor_ts - msg_ts) > effective_max_gap:
-                    break
-                gap_anchor_ts = min(gap_anchor_ts, msg_ts)
-            else:
-                gap_anchor_ts = msg_ts
-
-        eligible_reversed.append(message)
-
-    eligible = list(reversed(eligible_reversed))
-    if not eligible:
-        return RecentContextStats(
-            rendered="",
-            complete_ids=set(),
-            included_messages=0,
-            buffered_messages=buffered_count,
-            excerpted_messages=0,
-            chars=0,
-        )
-
-    speaker_names = {
-        compact_user_id(entry["user_id"]): (
-            "you" if entry.get("is_bot") else " ".join(entry["user_name"].split())[:80]
-        )
-        for entry in messages
-        if entry.get("user_id") is not None
-    }
-
-    line_budget = (
-        max(1, (max_chars - max_messages) // max(1, max_messages)) if max_messages is not None else None
-    )
-    formatted: list[tuple[str, str, bool]] = []
-    for message in eligible:
-        msg_id = str(message["msg_id"])
-        header = _history_header(message, speaker_names)
-        text = message["text"]
-        limit = _LEGACY_HISTORY_MESSAGE_MAX_CHARS
-        line = _history_line(header, text, limit)
-        if line_budget is not None and len(line) > line_budget:
-            avail = max(1, line_budget - len(header) - 3)
-            limit = min(len(text), avail)
-            line = _history_line(header, text, limit)
-            while len(line) > line_budget and limit > 1:
-                limit = max(1, limit * avail // max(1, len(line) - len(header) - 3) - 1)
-                line = _history_line(header, text, limit)
-        formatted.append((msg_id, line, len(text) <= limit))
-
-    chosen_reversed: list[tuple[str, str, bool]] = []
-    remaining = max_chars
-    for item in reversed(formatted):
-        cost = len(item[1]) + (1 if chosen_reversed else 0)
-        if cost > remaining:
-            break
-        chosen_reversed.append(item)
-        remaining -= cost
-    chosen = list(reversed(chosen_reversed))
-
-    if max_messages is None and chosen:
-        start_id = store.get_render_start_id(chat_key)
-        start_idx = next((idx for idx, (mid, _, _) in enumerate(chosen) if mid == start_id), None)
-        if start_idx is not None:
-            chosen = chosen[start_idx:]
-        else:
-            rolled = len(chosen) < len(formatted) or buffered_count >= store.messages_per_chat
-            if rolled and len(chosen) > 1:
-                stride = max(1, min(15, store.messages_per_chat // 3))
-                if start_id is not None and stride < len(chosen):
-                    chosen = chosen[stride:]
-            store.set_render_start_id(chat_key, chosen[0][0])
-
-    rendered = "\n".join(line for _, line, _ in chosen)
-    complete_ids = {mid for mid, _, is_complete in chosen if is_complete}
-    return RecentContextStats(
-        rendered=rendered,
-        complete_ids=complete_ids,
-        included_messages=len(chosen),
-        buffered_messages=buffered_count,
-        excerpted_messages=len(chosen) - len(complete_ids),
-        chars=len(rendered),
-    )
-
-
-def get_recent_context(
-    platform: str,
-    chat_id: int | str,
-    current_msg_id: int | str | None = None,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
-    max_chars: int = 12_000,
-    max_messages: int | None = None,
-    reference_timestamp: float | None = None,
-    max_gap_seconds: float | None = None,
-    max_age_seconds: float | None = None,
-) -> tuple[str, set[str]]:
-    stats = get_recent_context_with_stats(
-        platform,
-        chat_id,
-        current_msg_id,
-        coordination_scope=coordination_scope,
-        thread_id=thread_id,
-        max_chars=max_chars,
-        max_messages=max_messages,
-        reference_timestamp=reference_timestamp,
-        max_gap_seconds=max_gap_seconds,
-        max_age_seconds=max_age_seconds,
-    )
-    return stats.rendered, stats.complete_ids
 
 
 def _recent_media(

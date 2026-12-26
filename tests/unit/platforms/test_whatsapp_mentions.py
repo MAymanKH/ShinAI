@@ -11,7 +11,6 @@ import chromadb
 import numpy as np
 import pytest
 
-from shin_ai.core import handler
 from shin_ai.core.action_executor import save_interaction_memory
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
@@ -177,9 +176,9 @@ async def test_incoming_lid_mentions_resolve_names_canonical_ids_and_bot_self() 
     assert msg.reply_to_message.from_user.id == "201234567890@s.whatsapp.net"
     assert msg.reply_to_message.from_user.first_name == "Omar"
 
-    # Target instructions surface human-readable mention labels with canonical compact IDs.
-    target_block = handler._build_target_instructions(msg)
-    assert "Trigger mentions you [u:201000000000], Omar [u:201234567890]" in target_block
+    # Mention labels surface [YOU] and human-readable names with canonical compact IDs.
+    labels = context_manager.mentioned_user_labels(msg)
+    assert labels == ["[YOU] [u:201000000000]", "Omar [u:201234567890]"]
 
 
 @pytest.mark.asyncio
@@ -335,9 +334,7 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     )
 
     mentioned_omar = [
-        entity.user
-        for entity in ask_msg.entities
-        if entity.user is not None and not entity.user.is_self
+        entity.user for entity in ask_msg.entities if entity.user is not None and not entity.user.is_self
     ]
     assert mentioned_omar
     assert social.resolve_member_preferred_name(mentioned_omar[0], "whatsapp") == "عمور"

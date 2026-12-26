@@ -1,6 +1,7 @@
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterable, Awaitable, Sequence
+from collections.abc import AsyncIterable, Awaitable
+from dataclasses import dataclass
 from typing import Any
 
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
@@ -8,6 +9,15 @@ from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedUser
 
 class HistoryLookupError(RuntimeError):
     """Raised when a platform history fetch fails transiently and may be retried."""
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryFetchResult:
+    """Result of an on-demand platform history fetch for one interaction."""
+
+    messages: list[UnifiedMessage]
+    deleted_ids: tuple[int | str, ...] = ()
+    authoritative: bool = False
 
 
 async def collect_media_bytes(chunks: AsyncIterable[bytes], max_bytes: int) -> bytes:
@@ -84,6 +94,11 @@ class PlatformAdapter(ABC):
         it just ingested, rather than by looking the id up in a cache.
         """
         return False
+
+    @property
+    def persists_chat_history(self) -> bool:
+        """Whether incoming and outgoing messages are recorded in local SQLite."""
+        return True
 
     @property
     def coordination_scope(self) -> str:
@@ -169,8 +184,15 @@ class PlatformAdapter(ABC):
         """Download media into memory. Return empty bytes if it exceeds max_bytes."""
         pass
 
+    async def fetch_interaction_history(
+        self, message: UnifiedMessage, *, limit: int = 100
+    ) -> HistoryFetchResult | None:
+        """Fetch scoped recent messages on demand for an interaction, or return None to use local store."""
+        _ = (message, limit)
+        return None
+
     async def get_recent_messages_before(
-        self, message: UnifiedMessage, *, limit: int = 30
+        self, message: UnifiedMessage, *, limit: int = 100
     ) -> list[UnifiedMessage]:
         """Return recent messages preceding `message` in chronological order when supported."""
         _ = (message, limit)
@@ -192,19 +214,8 @@ class PlatformAdapter(ABC):
 
     @abstractmethod
     async def get_chat_member_status(self, chat_id: int | str, user_id: int | str) -> str:
-        """Gets member status (e.g. 'ADMINISTRATOR', 'MEMBER', 'OWNER'). Returns 'Unknown' if unavailable."""
+        """Gets live member status (e.g. 'ADMINISTRATOR', 'MEMBER', 'OWNER') for action authorization."""
         pass
-
-    async def get_chat_member_statuses(
-        self, chat_id: int | str, user_ids: Sequence[int | str]
-    ) -> dict[str, str]:
-        """Resolve member statuses for multiple users in one chat; adapters may batch."""
-        statuses: dict[str, str] = {}
-        for user_id in user_ids:
-            key = str(user_id)
-            if key not in statuses:
-                statuses[key] = await self.get_chat_member_status(chat_id, user_id)
-        return statuses
 
     @abstractmethod
     async def ban_chat_member(self, chat_id: int | str, user_id: int | str) -> None:
