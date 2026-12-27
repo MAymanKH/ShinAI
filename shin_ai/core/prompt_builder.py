@@ -16,6 +16,7 @@ from dateutil.tz import tzlocal
 from shin_ai.core.transcript import (
     escape_conversation_tags,
     sanitize_display_name,
+    sanitize_message_id,
     sanitize_single_line,
 )
 from shin_ai.data.loader import (
@@ -200,7 +201,7 @@ def build_context_block(
     safe_platform = sanitize_single_line(platform_name.upper(), max_chars=32)
     safe_chat_type = sanitize_single_line(chat_type.upper(), max_chars=32)
     safe_chat_id = sanitize_single_line(str(chat_id), max_chars=128)
-    safe_msg_id = sanitize_single_line(str(msg_id), max_chars=128).replace(" ", "_")
+    safe_msg_id = sanitize_message_id(msg_id)
 
     title_parts = []
     if guild_name:

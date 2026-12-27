@@ -1062,3 +1062,94 @@ def test_embedded_reply_parent_validation_blocks_cross_scope_and_wrong_id_and_ke
     )
     assert fresh_item["reply_to_user_id"] is None
     assert "reply_to_user_name" not in fresh_item
+
+
+def test_transcript_preserves_128_char_colliding_message_and_reply_ids_and_tiny_budgets() -> None:
+    from shin_ai.core.prompt_builder import build_context_block
+    from shin_ai.core.response_policy import split_reply_messages
+
+    base_ts = 1_700_000_000.0
+    shared_prefix = "WA_" + ("A" * 115)  # 118 chars (> 80)
+    id_one = f"{shared_prefix}_FIRST_001"  # 128 chars
+    id_two = f"{shared_prefix}_SECND_002"  # 128 chars
+    id_unavail = f"{shared_prefix}_MISSG_003"  # 128 chars
+    assert len(id_one) == 128 and len(id_two) == 128 and len(id_unavail) == 128
+    assert id_one[:80] == id_two[:80] == id_unavail[:80]
+
+    chat = UnifiedChat("120363000@g.us", "LongIDs", "GROUP")
+    nora = UnifiedUser("201111111111@s.whatsapp.net", "201111111111", "Nora", False)
+    omar = UnifiedUser("202222222222@s.whatsapp.net", "202222222222", "Omar", False)
+
+    msg_one = UnifiedMessage("whatsapp", id_one, chat, nora, text="first message", date=base_ts + 1)
+    msg_two = UnifiedMessage(
+        "whatsapp",
+        id_two,
+        chat,
+        omar,
+        text="second replying to first",
+        reply_to_message_id=id_one,
+        reply_to_message=msg_one,
+        date=base_ts + 2,
+    )
+    msg_missing_parent = UnifiedMessage(
+        "whatsapp",
+        f"{shared_prefix}_THIRD_004",
+        chat,
+        nora,
+        text="replying to unavailable long id",
+        reply_to_message_id=id_unavail,
+        date=base_ts + 3,
+    )
+
+    for item in (msg_one, msg_two, msg_missing_parent):
+        context_manager.add_message_to_context(item, coordination_scope="wa-long")
+
+    scoped = context_manager.buffered_chat_messages("whatsapp", chat.id, coordination_scope="wa-long")
+    trigger_entry = context_manager.build_message_entry(msg_two)
+    assert trigger_entry is not None
+    stats = transcript.render_conversation_transcript(
+        scoped,
+        trigger_entry,
+        unavailable_reply_ids={id_unavail},
+        max_chars=24_000,
+    )
+
+    assert f"#{id_one} Nora" in stats.rendered
+    assert f"#{id_two} Omar [u:202222222222] ↳ #{id_one} Nora" in stats.rendered
+    assert f"↳ #{id_unavail} (unavailable)" in stats.rendered
+
+    context_block = build_context_block(
+        platform_name="whatsapp",
+        chat_type="GROUP",
+        chat_title="LongIDs",
+        chat_id=chat.id,
+        msg_id=id_two,
+        interaction_type="DIRECT",
+    )
+    assert f"Triggered by: #{id_two}" in context_block
+
+    parsed = split_reply_messages(f"[REPLY_TO:{id_one}] reply one --- [REPLY_TO:{id_two}] reply two")
+    assert parsed == [("reply one", id_one), ("reply two", id_two)]
+
+    # Distinct history lookups by full 128-char IDs return their respective messages.
+    hit_one = context_manager.get_chat_history_message(msg_two, id_one, coordination_scope="wa-long")
+    hit_two = context_manager.get_chat_history_message(msg_two, id_two, coordination_scope="wa-long")
+    assert [m["message_id"] for m in hit_one] == [id_one]
+    assert [m["message_id"] for m in hit_two] == [id_two]
+
+    # Tiny budgets >= len('#<128>') keep full trigger ID within budget; sub-ID budgets preserve ID without colliding.
+    for tiny_budget in (220, 160, 140, 129):
+        tiny = transcript.render_conversation_transcript(scoped, trigger_entry, max_chars=tiny_budget)
+        assert tiny.chars <= tiny_budget
+        assert f"#{id_two}" in tiny.rendered
+        assert tiny.trigger_truncated is True
+
+    sub_id_one = transcript.render_conversation_transcript(
+        [], context_manager.build_message_entry(msg_one), max_chars=60
+    )
+    sub_id_two = transcript.render_conversation_transcript(scoped, trigger_entry, max_chars=60)
+    assert sub_id_one.rendered == f"#{id_one}"
+    assert sub_id_two.rendered == f"#{id_two}"
+    assert sub_id_one.rendered != sub_id_two.rendered
+    assert sub_id_two.included_messages == 1
+    assert sub_id_two.trigger_truncated is True

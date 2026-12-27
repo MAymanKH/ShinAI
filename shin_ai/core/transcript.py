@@ -116,10 +116,18 @@ def text_excerpt(text: str, limit: int) -> str:
     return f"{text[:head]}…{text[-tail:]}"
 
 
+MAX_MESSAGE_ID_CHARS = 128
+
+
 def _sanitize_token(raw: Any, *, max_chars: int = 80) -> str:
     cleaned = sanitize_single_line(str(raw or ""), max_chars=max_chars)
     cleaned = cleaned.replace(" ", "_")
     return escape_conversation_tags(cleaned)
+
+
+def sanitize_message_id(raw: Any) -> str:
+    """Sanitize a message or reply ID, preserving full IDs up to 128 characters."""
+    return _sanitize_token(raw, max_chars=MAX_MESSAGE_ID_CHARS)
 
 
 def _encode_transcript_text(text: str) -> str:
@@ -151,7 +159,7 @@ def _format_transcript_header(
     unavailable_reply_ids: set[str] | frozenset[str],
 ) -> tuple[str | None, str, str, str, str]:
     date_str, time_str = _format_local_date_time(entry_timestamp(entry))
-    mid = _sanitize_token(entry.get("msg_id"))
+    mid = sanitize_message_id(entry.get("msg_id"))
     is_bot = bool(entry.get("is_bot"))
     speaker = sanitize_display_name(str(entry.get("user_name") or ""), is_bot=is_bot)
     raw_uid = entry.get("user_id")
@@ -162,7 +170,7 @@ def _format_transcript_header(
 
     reply_id = entry.get("reply_to_id")
     if reply_id is not None:
-        pid = _sanitize_token(reply_id)
+        pid = sanitize_message_id(reply_id)
         if str(reply_id) in unavailable_reply_ids:
             parts.append(f"↳ #{pid} (unavailable)")
         else:
