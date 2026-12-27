@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.utils.context_manager import reply_parent_id, valid_reply_parent
 from shin_ai.utils.logger_config import logger
 
 _MESSAGE_ID = {
@@ -64,7 +65,7 @@ class GroupRequest:
 def _group_request(platform: PlatformAdapter, msg: UnifiedMessage) -> GroupRequest | None:
     if msg.chat.type not in {"GROUP", "SUPERGROUP"} or not msg.from_user or msg.from_user.is_self:
         return None
-    reply = msg.reply_to_message
+    reply = valid_reply_parent(msg)
     reply_to_bot = bool(reply and reply.from_user and reply.from_user.is_self)
     text = (msg.text or msg.caption or "").strip()
     if not text or len(text) > 320:
@@ -87,7 +88,7 @@ def _group_request(platform: PlatformAdapter, msg: UnifiedMessage) -> GroupReque
     pin = _PIN_REQUEST.fullmatch(text)
     if pin and platform.uses_integer_message_ids:
         tool = f"{pin['verb'].lower()}_group_message"
-        target = pin["target"] or msg.reply_to_message_id or (reply.id if reply else None)
+        target = pin["target"] or reply_parent_id(msg)
         if tool in platform.supported_group_actions and target is not None:
             target = str(target)
             if target.isascii() and target.isdecimal() and 1 <= len(target) <= 20:

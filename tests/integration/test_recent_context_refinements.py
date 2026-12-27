@@ -1027,3 +1027,160 @@ async def test_history_tool_reads_extra_ancestors_within_scope_discord_100_cap_a
     assert "@stranger_" not in context_section
     # Unrelated strangers still keep stable [u:id] in <conversation>.
     assert "[u:300]" in prompt
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_prompt_or_media(
+    monkeypatch, override_settings
+) -> None:
+    import dataclasses
+
+    from shin_ai.core import handler
+    from shin_ai.core.request_context import get_interaction_history
+    from shin_ai.platforms.models import UnifiedMedia
+    from shin_ai.platforms.telegram import TelegramPlatform
+    from shin_ai.services import media as media_service
+    from shin_ai.services import replies as replies_service
+
+    topic12 = UnifiedChat(1, "Forum", "SUPERGROUP", thread_id=12)
+    topic93 = UnifiedChat(1, "Forum", "SUPERGROUP", thread_id=93)
+    alice = UnifiedUser(10, "alice", "Alice", False)
+    foreign = UnifiedUser(333, "foreign", "Foreign", False)
+    real_user = UnifiedUser(222, "real_user", "Real", False)
+
+    # Embedded parent #11 actually belongs to topic 93 (cross-topic leak attempt).
+    foreign_parent = UnifiedMessage(
+        "telegram",
+        11,
+        topic93,
+        foreign,
+        text="secret topic 93 message",
+        photo=UnifiedMedia("PHOTO", "topic93-photo"),
+        date=_BASE_TS + 1,
+    )
+    trigger = UnifiedMessage(
+        "telegram",
+        12,
+        topic12,
+        alice,
+        text="replying to #11",
+        mentioned=True,
+        reply_to_message_id=11,
+        reply_to_message=foreign_parent,
+        date=_BASE_TS + 2,
+    )
+
+    tg_client = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
+    platform = TelegramPlatform(tg_client)
+    platform.get_message = AsyncMock(return_value=foreign_parent)
+    platform.download_media = AsyncMock(return_value=b"bytes")
+    scope = platform.coordination_scope
+    context_manager.add_message_to_context(trigger, coordination_scope=scope)
+
+    # 1. Preflight must not leak Foreign in <conversation> or <context> People.
+    preflight_captured: dict[str, str] = {}
+    speculative_trigger = UnifiedMessage(
+        "telegram",
+        12,
+        topic12,
+        alice,
+        text="replying to #11",
+        is_speculative_reply=True,
+        reply_to_message_id=11,
+        reply_to_message=foreign_parent,
+        date=_BASE_TS + 2,
+    )
+
+    async def fake_preflight_provider(*, prompt: str, **_kwargs):
+        preflight_captured["prompt"] = prompt
+        return "NO", []
+
+    base_settings = handler.get_settings()
+    override_settings(
+        handler,
+        "ai",
+        preflight=dataclasses.replace(base_settings.ai.preflight, enabled=True, backend="provider"),
+    )
+    monkeypatch.setattr(handler, "call_ai_provider", fake_preflight_provider)
+    assert await handler._passes_speculative_preflight(platform, speculative_trigger, None) is False
+    assert "Foreign" not in preflight_captured["prompt"]
+    assert "@foreign" not in preflight_captured["prompt"]
+    assert "333" not in preflight_captured["prompt"]
+
+    # 2. Full interaction must mark #11 unavailable without disclosing Foreign anywhere or loading topic 93 media.
+    observed: dict[str, object] = {}
+
+    async def fake_main_provider(*, prompt: str, platform=None, msg=None, **_kwargs):
+        active = get_interaction_history()
+        assert active is not None
+        observed["prompt"] = prompt
+        observed["cached_11"] = active.messages_by_id.get("11")
+        observed["explicit_media"] = await media_service.load_chat_images(platform, msg, "11")
+        observed["implicit_media"] = await media_service.load_chat_images(platform, msg)
+        return "[SKIP]", []
+
+    for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
+        monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "call_ai_provider", fake_main_provider)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
+
+    status, reason = await handler._run_interaction(platform, trigger)
+    assert (status, reason) == ("skipped", "model_skipped")
+    prompt = str(observed["prompt"])
+    assert "↳ #11 (unavailable)" in prompt
+    assert "Foreign" not in prompt
+    assert "@foreign" not in prompt
+    assert "333" not in prompt
+    assert observed["cached_11"] is None
+    assert observed["explicit_media"] == []
+    assert observed["implicit_media"] == []
+    platform.download_media.assert_not_awaited()
+
+    stored = context_manager.buffered_chat_messages("telegram", 1, coordination_scope=scope, thread_id=12)
+    assert len(stored) == 1
+    assert stored[0]["reply_to_user_id"] is None
+    assert "reply_to_user_name" not in stored[0]
+
+    # 3. Wrong-ID embedded parent in same topic is ignored so reply & media resolution fetch the real #11.
+    wrong_id_embedded = UnifiedMessage(
+        "telegram",
+        99,
+        topic12,
+        foreign,
+        text="wrong embedded #99",
+        photo=UnifiedMedia("PHOTO", "wrong-99-photo"),
+        date=_BASE_TS + 1,
+    )
+    real_parent = UnifiedMessage(
+        "telegram",
+        11,
+        topic12,
+        real_user,
+        text="real #11 in topic 12",
+        photo=UnifiedMedia("PHOTO", "real-11-photo"),
+        date=_BASE_TS + 1,
+    )
+    wrong_id_trigger = UnifiedMessage(
+        "telegram",
+        15,
+        topic12,
+        alice,
+        text="check real #11",
+        reply_to_message_id=11,
+        reply_to_message=wrong_id_embedded,
+        date=_BASE_TS + 5,
+    )
+    platform.get_message = AsyncMock(side_effect=lambda _cid, mid: real_parent if mid == 11 else None)
+    platform.download_media = AsyncMock(return_value=b"real-bytes")
+
+    chain = await replies_service.resolve_reply_chain(wrong_id_trigger, platform)
+    assert [anc["msg_id"] for anc in chain.ancestors] == [11]
+    assert chain.ancestors[0]["user_name"] == "Real"
+    assert chain.unavailable_ids == set()
+
+    images = await media_service.load_chat_images(platform, wrong_id_trigger)
+    assert len(images) == 1
+    assert images[0]["position"] == "Message ID 11"
+    assert images[0]["bytes"] == b"real-bytes"

@@ -163,23 +163,25 @@ def _format_transcript_header(
     reply_id = entry.get("reply_to_id")
     if reply_id is not None:
         pid = _sanitize_token(reply_id)
-        parent = all_by_id.get(str(reply_id))
-        if parent is not None:
-            pname = sanitize_display_name(
-                str(parent.get("user_name") or ""),
-                is_bot=bool(parent.get("is_bot")),
-            )
-        elif entry.get("reply_to_is_bot"):
-            pname = "[YOU]"
-        elif entry.get("reply_to_user_name"):
-            pname = sanitize_display_name(str(entry["reply_to_user_name"]), is_bot=False)
-        elif entry.get("reply_to_user_id") not in (None, ""):
-            puid = compact_user_id(entry["reply_to_user_id"])
-            pname = speaker_names.get(puid) or f"[u:{_sanitize_token(puid)}]"
+        if str(reply_id) in unavailable_reply_ids:
+            parts.append(f"↳ #{pid} (unavailable)")
         else:
-            pname = ""
-        suffix = " (unavailable)" if str(reply_id) in unavailable_reply_ids else ""
-        parts.append(f"↳ #{pid} {pname}{suffix}" if pname else f"↳ #{pid}{suffix}")
+            parent = all_by_id.get(str(reply_id))
+            if parent is not None:
+                pname = sanitize_display_name(
+                    str(parent.get("user_name") or ""),
+                    is_bot=bool(parent.get("is_bot")),
+                )
+            elif entry.get("reply_to_is_bot"):
+                pname = "[YOU]"
+            elif entry.get("reply_to_user_name"):
+                pname = sanitize_display_name(str(entry["reply_to_user_name"]), is_bot=False)
+            elif entry.get("reply_to_user_id") not in (None, ""):
+                puid = compact_user_id(entry["reply_to_user_id"])
+                pname = speaker_names.get(puid) or f"[u:{_sanitize_token(puid)}]"
+            else:
+                pname = ""
+            parts.append(f"↳ #{pid} {pname}" if pname else f"↳ #{pid}")
 
     mentions = entry.get("mentioned_users") or ()
     if mentions:

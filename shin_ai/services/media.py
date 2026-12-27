@@ -10,8 +10,13 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage
 from shin_ai.services.audio_transcriber import transcribe_audio_source
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import normalize_chat_id, normalize_thread_id
-from shin_ai.utils.context_manager import get_recent_audio_messages, get_recent_media_messages
+from shin_ai.utils.context_manager import (
+    get_recent_audio_messages,
+    get_recent_media_messages,
+    reply_parent_id,
+    same_message_scope,
+    valid_reply_parent,
+)
 from shin_ai.utils.logger_config import logger
 
 
@@ -31,14 +36,6 @@ def extract_prompt(msg: UnifiedMessage) -> str:
         if getattr(msg, attribute):
             parts.append(f"[User sent {label}]")
     return "\n".join(filter(None, parts)) or " "
-
-
-def _same_chat(msg: UnifiedMessage, chat: UnifiedMessage) -> bool:
-    return (
-        msg.platform == chat.platform
-        and normalize_chat_id(chat.platform, msg.chat.id) == normalize_chat_id(chat.platform, chat.chat.id)
-        and normalize_thread_id(msg.chat.thread_id) == normalize_thread_id(chat.chat.thread_id)
-    )
 
 
 def _scoped_interaction_history(platform: PlatformAdapter, msg: UnifiedMessage) -> InteractionHistory | None:
@@ -70,21 +67,22 @@ async def _explicit_message(
     history = _scoped_interaction_history(platform, msg)
     if history is not None and str(target_id) in history.deleted_ids:
         return None
-    candidate = msg
+    deleted_ids = history.deleted_ids if history is not None else frozenset()
+    candidate: UnifiedMessage | None = msg
     for _ in range(11):
-        if candidate is None or not _same_chat(candidate, msg):
+        if candidate is None or not same_message_scope(candidate, msg):
             break
-        if history is not None and str(candidate.id) in history.deleted_ids:
+        if str(candidate.id) in deleted_ids:
             break
         if str(candidate.id) == str(target_id):
             return candidate
-        candidate = candidate.reply_to_message
+        candidate = valid_reply_parent(candidate, deleted_ids=deleted_ids)
     if history is not None:
         cached = history.messages_by_id.get(str(target_id))
-        if cached is not None and str(cached.id) == str(target_id) and _same_chat(cached, msg):
+        if cached is not None and str(cached.id) == str(target_id) and same_message_scope(cached, msg):
             return cached
     target = await platform.get_message(msg.chat.id, target_id)
-    if target and str(target.id) == str(target_id) and _same_chat(target, msg):
+    if target and str(target.id) == str(target_id) and same_message_scope(target, msg):
         if history is not None:
             history.messages_by_id[str(target_id)] = target
         return target
@@ -99,28 +97,35 @@ async def _reply_chain(
     current = start
     for depth in range(11):
         key = str(current.id)
-        if key in seen or key in deleted_ids or not _same_chat(current, start):
+        if key in seen or key in deleted_ids or not same_message_scope(current, start):
             break
         seen.add(key)
         yield current
         if depth == 10:
             break
-        reply = current.reply_to_message
-        if reply is not None and str(reply.id) in deleted_ids:
+        parent_id = reply_parent_id(current)
+        if parent_id is None:
             break
-        if reply is None and current.reply_to_message_id is not None:
-            parent_key = str(current.reply_to_message_id)
-            if parent_key in deleted_ids:
-                break
+        parent_key = str(parent_id)
+        if parent_key in deleted_ids:
+            break
+        reply = valid_reply_parent(current, deleted_ids=deleted_ids)
+        if reply is None:
             if history is not None:
                 cached = history.messages_by_id.get(parent_key)
-                if cached is not None and _same_chat(cached, start):
+                if cached is not None and str(cached.id) == parent_key and same_message_scope(cached, start):
                     reply = cached
             if reply is None:
-                reply = await platform.get_message(start.chat.id, current.reply_to_message_id)
-                if reply is not None and _same_chat(reply, start) and history is not None:
-                    history.messages_by_id[parent_key] = reply
-        if not reply:
+                fetched = await platform.get_message(start.chat.id, parent_id)
+                if (
+                    fetched is not None
+                    and str(fetched.id) == parent_key
+                    and same_message_scope(fetched, start)
+                ):
+                    reply = fetched
+                    if history is not None:
+                        history.messages_by_id[parent_key] = fetched
+        if reply is None:
             break
         current = reply
 
@@ -143,11 +148,16 @@ async def _recent_candidates(
         if target_key in seen or target_key in deleted_ids:
             continue
         target = history.messages_by_id.get(target_key) if history is not None else None
-        if target is None or not _same_chat(target, msg):
+        if target is None or str(target.id) != target_key or not same_message_scope(target, msg):
             target = await platform.get_message(msg.chat.id, target_id)
-            if target and str(target.id) == target_key and _same_chat(target, msg) and history is not None:
+            if (
+                target
+                and str(target.id) == target_key
+                and same_message_scope(target, msg)
+                and history is not None
+            ):
                 history.messages_by_id[target_key] = target
-        if target and str(target.id) == target_key and _same_chat(target, msg):
+        if target and str(target.id) == target_key and same_message_scope(target, msg):
             seen.add(target_key)
             yield target
 
@@ -158,7 +168,7 @@ async def _recent_candidates(
     fetcher = getattr(platform, "get_recent_media_before", None)
     if callable(fetcher):
         for target in await fetcher(msg):
-            if str(target.id) not in seen and _same_chat(target, msg):
+            if str(target.id) not in seen and same_message_scope(target, msg):
                 seen.add(str(target.id))
                 yield target
 

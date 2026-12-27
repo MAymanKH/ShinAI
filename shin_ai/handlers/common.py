@@ -5,6 +5,7 @@ from collections.abc import Callable
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import check_and_clear_next_message_watch, check_reply_chain
 from shin_ai.settings import get_settings
+from shin_ai.utils.context_manager import reply_parent_id
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 
 SUPPORTED_CHAT_TYPES = {"PRIVATE", "GROUP", "SUPERGROUP"}
@@ -105,7 +106,7 @@ async def should_respond_to_message(
     )
     msg.replies_to_bot = is_bot_reply
 
-    if is_next and not (msg.reply_to_message_id or msg.reply_to_message or msg.mentioned):
+    if is_next and not (reply_parent_id(msg) is not None or msg.mentioned):
         msg.is_speculative_reply = True
         _debug("pass:speculative_next_message")
         return True

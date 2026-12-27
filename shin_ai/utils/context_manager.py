@@ -80,11 +80,17 @@ def is_expired_relative(
     return (reference_timestamp - msg_timestamp) > max_age_seconds
 
 
-def preserve_reply_hints(item: dict[str, Any], prev: dict[str, Any] | None) -> None:
+def preserve_reply_hints(
+    item: dict[str, Any],
+    prev: dict[str, Any] | None,
+    *,
+    deleted_ids: set[str] | frozenset[str] = frozenset(),
+) -> None:
     """Keep saved reply author hints when a fresh ID-only fetch lacks them for the same parent."""
     if (
         prev is None
         or item.get("reply_to_id") is None
+        or str(item["reply_to_id"]) in deleted_ids
         or str(prev.get("reply_to_id")) != str(item["reply_to_id"])
     ):
         return
@@ -516,6 +522,7 @@ class ChatHistoryStore:
             if clean is not None:
                 deduped[str(clean["msg_id"])] = clean
         del_id_strs = [str(mid) for mid in delete_ids if mid is not None and not isinstance(mid, bool)]
+        del_id_set = frozenset(del_id_strs)
         if not deduped and not del_id_strs:
             return 0
 
@@ -544,7 +551,9 @@ class ChatHistoryStore:
                         if cutoff > 0 and prev_recorded_at < cutoff:
                             continue
                         if mode == "reconcile":
-                            preserve_reply_hints(item, _deserialize_entry(prev_payload_json))
+                            preserve_reply_hints(
+                                item, _deserialize_entry(prev_payload_json), deleted_ids=del_id_set
+                            )
                         new_payload_json = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
                         if (
                             new_num_id == prev_num_id
@@ -830,10 +839,67 @@ def mentioned_users(msg: UnifiedMessage) -> list[str]:
     return list(dict.fromkeys(extracted))
 
 
+def _matches_chat_scope(
+    msg: UnifiedMessage,
+    *,
+    platform: str,
+    chat_id: int | str,
+    thread_id: int | str | None,
+) -> bool:
+    norm_platform = str(platform or "").strip().lower()
+    if not norm_platform or str(msg.platform or "").strip().lower() != norm_platform or not msg.chat:
+        return False
+    if normalize_chat_id(norm_platform, msg.chat.id) != normalize_chat_id(norm_platform, chat_id):
+        return False
+    return normalize_thread_id(msg.chat.thread_id) == normalize_thread_id(thread_id)
+
+
+def same_message_scope(candidate: UnifiedMessage, target: UnifiedMessage) -> bool:
+    """Return True when `candidate` shares `target`'s normalized platform, chat, and topic/thread."""
+    if not target.chat:
+        return False
+    return _matches_chat_scope(
+        candidate,
+        platform=target.platform,
+        chat_id=target.chat.id,
+        thread_id=target.chat.thread_id,
+    )
+
+
+def _declared_reply_id(msg: UnifiedMessage) -> int | str | None:
+    raw = msg.reply_to_message_id
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        return None
+    return raw
+
+
+def valid_reply_parent(
+    msg: UnifiedMessage,
+    *,
+    deleted_ids: set[str] | frozenset[str] = frozenset(),
+) -> UnifiedMessage | None:
+    """Return `msg.reply_to_message` only when scope, declared reply ID (if any), and deletion state match."""
+    parent = msg.reply_to_message
+    if parent is None or parent.id is None or isinstance(parent.id, bool):
+        return None
+    declared_id = _declared_reply_id(msg)
+    if declared_id is not None and str(parent.id) != str(declared_id):
+        return None
+    if not same_message_scope(parent, msg):
+        return None
+    if str(parent.id) in deleted_ids:
+        return None
+    return parent
+
+
 def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
-    if msg.reply_to_message_id is not None:
-        return msg.reply_to_message_id
-    return msg.reply_to_message.id if msg.reply_to_message else None
+    declared_id = _declared_reply_id(msg)
+    if declared_id is not None:
+        return declared_id
+    parent = valid_reply_parent(msg)
+    return parent.id if parent is not None else None
 
 
 def build_message_entry(
@@ -867,10 +933,9 @@ def build_message_entry(
         )
         if present
     )
-    parent = msg.reply_to_message
+    parent = valid_reply_parent(msg, deleted_ids=deleted_ids)
     parent_id = reply_parent_id(msg)
-    parent_deleted = parent_id is not None and str(parent_id) in deleted_ids
-    parent_author = (parent.from_user if parent else None) if not parent_deleted else None
+    parent_author = parent.from_user if parent is not None else None
 
     text = msg.text or msg.caption or ""
     if max_text_chars is not None and len(text) > max_text_chars:
@@ -902,25 +967,13 @@ def build_message_entry(
     return entry
 
 
-def _build_timestamped_entry(msg: UnifiedMessage) -> dict[str, Any] | None:
-    entry = build_message_entry(msg)
+def _build_timestamped_entry(
+    msg: UnifiedMessage, *, deleted_ids: set[str] | frozenset[str] = frozenset()
+) -> dict[str, Any] | None:
+    entry = build_message_entry(msg, deleted_ids=deleted_ids)
     if entry is not None and entry["timestamp"] <= 0:
         entry["timestamp"] = time.time()
     return entry
-
-
-def _matches_chat_scope(
-    msg: UnifiedMessage,
-    *,
-    platform: str,
-    chat_id: int | str,
-    thread_id: int | str | None,
-) -> bool:
-    if msg.platform != platform or not msg.chat:
-        return False
-    if normalize_chat_id(platform, msg.chat.id) != normalize_chat_id(platform, chat_id):
-        return False
-    return normalize_thread_id(msg.chat.thread_id) == normalize_thread_id(thread_id)
 
 
 def _write_entries_sync(
@@ -1065,11 +1118,12 @@ async def reconcile_and_load_history_async(
     reference_timestamp: float | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Reconcile fresh entries + confirmed deletions and load scoped snapshot in one worker call."""
+    deleted_set = frozenset(str(mid) for mid in delete_ids if mid is not None and not isinstance(mid, bool))
     entries: list[dict[str, Any]] = []
     for item in messages:
         if not _matches_chat_scope(item, platform=platform, chat_id=chat_id, thread_id=thread_id):
             continue
-        entry = _build_timestamped_entry(item)
+        entry = _build_timestamped_entry(item, deleted_ids=deleted_set)
         if entry is not None:
             entries.append(entry)
     chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)

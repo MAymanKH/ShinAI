@@ -27,18 +27,10 @@ from shin_ai.utils.context_manager import (
     preserve_reply_hints,
     reconcile_and_load_history_async,
     reply_parent_id,
+    same_message_scope,
+    valid_reply_parent,
 )
 from shin_ai.utils.logger_config import logger
-
-
-def same_message_scope(candidate: UnifiedMessage, target: UnifiedMessage) -> bool:
-    return (
-        candidate.platform == target.platform
-        and candidate.chat is not None
-        and normalize_chat_id(target.platform, candidate.chat.id)
-        == normalize_chat_id(target.platform, target.chat.id)
-        and normalize_thread_id(candidate.chat.thread_id) == normalize_thread_id(target.chat.thread_id)
-    )
 
 
 def merge_scoped_entries(
@@ -67,7 +59,7 @@ def merge_scoped_entries(
         if mid_str in deleted_ids:
             continue
         fresh = dict(raw)
-        preserve_reply_hints(fresh, merged.get(mid_str))
+        preserve_reply_hints(fresh, merged.get(mid_str), deleted_ids=deleted_ids)
         merged[mid_str] = fresh
 
     ordered = sorted(merged.values(), key=chronological_sort_key)
@@ -110,8 +102,8 @@ def _seed_inline_messages(
     deleted_ids: frozenset[str] = frozenset(),
 ) -> None:
     messages_by_id.setdefault(str(msg.id), msg)
-    parent = msg.reply_to_message
-    if parent is not None and same_message_scope(parent, msg) and str(parent.id) not in deleted_ids:
+    parent = valid_reply_parent(msg, deleted_ids=deleted_ids)
+    if parent is not None:
         messages_by_id.setdefault(str(parent.id), parent)
 
 
@@ -301,6 +293,7 @@ def collect_context_participants(
     ancestors: Sequence[dict[str, Any]] = (),
     rendered_entries: Sequence[dict[str, Any]] = (),
     deleted_ids: set[str] | frozenset[str] = frozenset(),
+    unavailable_ids: set[str] | frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Select only relevant <context> participants: trigger, reply target, mentioned, and known members."""
     people: list[dict[str, Any]] = []
@@ -353,10 +346,11 @@ def collect_context_participants(
     # 1. Trigger sender.
     _add_user(msg.from_user)
 
-    # 2. Direct reply target (unless confirmed deleted).
+    # 2. Direct reply target (unless confirmed deleted or unavailable).
+    excluded_ids = frozenset(deleted_ids) | frozenset(unavailable_ids)
     direct_parent_id = reply_parent_id(msg)
-    parent_deleted = direct_parent_id is not None and str(direct_parent_id) in deleted_ids
-    if not parent_deleted:
+    parent_excluded = direct_parent_id is not None and str(direct_parent_id) in excluded_ids
+    if not parent_excluded:
         if ancestors:
             direct = ancestors[0]
             _add_record(
@@ -366,8 +360,10 @@ def collect_context_participants(
                 is_bot=bool(direct.get("is_bot")),
                 require_known=False,
             )
-        elif msg.reply_to_message is not None:
-            _add_user(msg.reply_to_message.from_user)
+        else:
+            inline_parent = valid_reply_parent(msg, deleted_ids=excluded_ids)
+            if inline_parent is not None:
+                _add_user(inline_parent.from_user)
 
     # 3. Users directly mentioned in the triggering message.
     for ent in msg.entities + msg.caption_entities:

@@ -56,6 +56,7 @@ from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key
+from shin_ai.utils.context_manager import valid_reply_parent
 from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
@@ -513,12 +514,14 @@ def _build_context_block(
     ancestors: Sequence[dict[str, Any]] = (),
     transcript: ConversationTranscriptStats | None = None,
     deleted_ids: set[str] | frozenset[str] = frozenset(),
+    unavailable_ids: set[str] | frozenset[str] = frozenset(),
 ) -> str:
     participants = collect_context_participants(
         msg,
         ancestors=ancestors,
         rendered_entries=transcript.included_entries if transcript is not None else (),
         deleted_ids=deleted_ids,
+        unavailable_ids=unavailable_ids,
     )
     block = build_context_block(
         platform_name=platform.platform_name,
@@ -623,6 +626,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             ancestors=reply_result.ancestors,
             transcript=transcript,
             deleted_ids=history.deleted_ids,
+            unavailable_ids=reply_result.unavailable_ids,
         )
         reply_summary = format_reply_summary(reply_result.ancestors)
 
@@ -935,14 +939,11 @@ async def _execute_frozen_message(
                 msg.chat.id,
                 msg.from_user.id if msg.from_user else "?",
             )
+            inline_parent = valid_reply_parent(msg)
             if (
                 "يالبوت" not in (msg.text or msg.caption or "")
                 and not msg.is_speculative_reply
-                and not (
-                    msg.reply_to_message
-                    and msg.reply_to_message.from_user
-                    and msg.reply_to_message.from_user.is_self
-                )
+                and not (inline_parent and inline_parent.from_user and inline_parent.from_user.is_self)
                 and (msg.chat.type == "PRIVATE" or msg.mentioned)
             ):
                 await execute_text_messages(
@@ -1055,9 +1056,8 @@ def _direct_trigger(msg: UnifiedMessage) -> str | None:
     if msg.mentioned or text.count("يالبوت") > text.count("يالبوتة"):
         return "mention"
 
-    if msg.replies_to_bot or (
-        msg.reply_to_message and msg.reply_to_message.from_user and msg.reply_to_message.from_user.is_self
-    ):
+    inline_parent = valid_reply_parent(msg)
+    if msg.replies_to_bot or (inline_parent and inline_parent.from_user and inline_parent.from_user.is_self):
         return "reply"
     return None
 

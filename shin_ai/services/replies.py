@@ -22,11 +22,13 @@ from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import chat_scope_key, normalize_chat_id, normalize_thread_id
+from shin_ai.utils.chat_identity import chat_scope_key, normalize_thread_id
 from shin_ai.utils.context_manager import (
     build_message_entry,
     reply_parent_id,
+    same_message_scope,
     scoped_chat_messages,
+    valid_reply_parent,
 )
 from shin_ai.utils.logger_config import logger
 
@@ -274,7 +276,8 @@ async def check_reply_chain(
     coordination_scope: str | None = None,
     store: "CoordinationStore | None" = None,
 ) -> bool:
-    if msg.reply_to_message and msg.reply_to_message.from_user and msg.reply_to_message.from_user.is_self:
+    inline_parent = valid_reply_parent(msg)
+    if inline_parent and inline_parent.from_user and inline_parent.from_user.is_self:
         return True
 
     if msg.reply_to_message_id:
@@ -320,9 +323,13 @@ class ReplyChainResult:
     remote_lookups: int = 0
 
 
-def _entry_from_unified_parent(parent: UnifiedMessage) -> dict[str, Any]:
+def _entry_from_unified_parent(
+    parent: UnifiedMessage,
+    *,
+    deleted_ids: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     max_chars = get_settings().runtime.context_message_chars
-    entry = build_message_entry(parent, max_text_chars=max_chars)
+    entry = build_message_entry(parent, max_text_chars=max_chars, deleted_ids=deleted_ids)
     if entry is not None:
         return entry
     return {
@@ -388,9 +395,7 @@ async def resolve_reply_chain(
         if entry.get("msg_id") is not None and str(entry["msg_id"]) not in confirmed_deleted
     }
     visited = {str(msg.id)}
-    chat_id = normalize_chat_id(msg.platform, msg.chat.id)
-    thread_id = normalize_thread_id(msg.chat.thread_id)
-    inline_parent = msg.reply_to_message
+    inline_parent = valid_reply_parent(msg, deleted_ids=confirmed_deleted)
     remote_lookups = 0
     ancestors: list[dict[str, Any]] = []
     unavailable_ids: set[str] = set()
@@ -414,9 +419,13 @@ async def resolve_reply_chain(
             inline_parent = None
             continue
 
-        candidate = inline_parent
-        if candidate is None or str(candidate.id) != parent_key:
-            candidate = messages_by_id.get(parent_key)
+        candidate = (
+            inline_parent if inline_parent is not None and str(inline_parent.id) == parent_key else None
+        )
+        if candidate is None:
+            cached = messages_by_id.get(parent_key)
+            if cached is not None and str(cached.id) == parent_key and same_message_scope(cached, msg):
+                candidate = cached
 
         if candidate is None and platform is not None and remote_lookups < 4:
             remote_lookups += 1
@@ -441,24 +450,18 @@ async def resolve_reply_chain(
                 unavailable_ids.add(parent_key)
                 break
 
-        if (
-            candidate is None
-            or str(candidate.id) != parent_key
-            or candidate.platform != msg.platform
-            or normalize_chat_id(msg.platform, candidate.chat.id) != chat_id
-            or normalize_thread_id(candidate.chat.thread_id) != thread_id
-        ):
+        if candidate is None or str(candidate.id) != parent_key or not same_message_scope(candidate, msg):
             unavailable_ids.add(parent_key)
             break
 
-        resolved_entry = _entry_from_unified_parent(candidate)
+        resolved_entry = _entry_from_unified_parent(candidate, deleted_ids=confirmed_deleted)
         if active_history is not None:
             active_history.messages_by_id.setdefault(parent_key, candidate)
             active_history.extra_entries_by_id.setdefault(parent_key, resolved_entry)
 
         ancestors.append(resolved_entry)
         parent_id = resolved_entry.get("reply_to_id")
-        inline_parent = candidate.reply_to_message
+        inline_parent = valid_reply_parent(candidate, deleted_ids=confirmed_deleted)
 
     if parent_id is not None:
         tail_key = str(parent_id)

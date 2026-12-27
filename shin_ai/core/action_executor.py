@@ -21,7 +21,7 @@ from shin_ai.data.loader import (
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import save_reply
-from shin_ai.utils.context_manager import add_bot_message_to_context_async
+from shin_ai.utils.context_manager import add_bot_message_to_context_async, valid_reply_parent
 from shin_ai.utils.logger_config import content_preview, logger
 
 # ---------------------------------------------------------------------------
@@ -416,9 +416,9 @@ async def _resolve_mod_target(
             if ent.user and not ent.user.is_self:
                 return ent.user
 
-    if msg.reply_to_message and msg.reply_to_message.from_user:
-        if not msg.reply_to_message.from_user.is_self:
-            return msg.reply_to_message.from_user
+    reply_parent = valid_reply_parent(msg)
+    if reply_parent and reply_parent.from_user and not reply_parent.from_user.is_self:
+        return reply_parent.from_user
 
     if msg.from_user:
         return msg.from_user

@@ -897,3 +897,168 @@ def test_transcript_sanitizes_parent_you_spoof_u0085_tiny_budgets_and_full_origi
     full_stats = transcript.render_conversation_transcript([truncated_copy], full_trigger, max_chars=24_000)
     assert full_stats.trigger_truncated is False
     assert "OPEN-" in full_stats.rendered and "-CLOSE" in full_stats.rendered
+
+
+def test_embedded_reply_parent_validation_blocks_cross_scope_and_wrong_id_and_keeps_valid_replies() -> None:
+    from shin_ai.core.interaction_history import collect_context_participants
+
+    base_ts = 1_700_000_000.0
+    topic12 = UnifiedChat(1, "Forum", "SUPERGROUP", thread_id=12)
+    topic93 = UnifiedChat(1, "Forum", "SUPERGROUP", thread_id=93)
+    other_chat = UnifiedChat(2, "Other", "SUPERGROUP", thread_id=12)
+    alice = UnifiedUser(10, "alice", "Alice", False)
+    foreign = UnifiedUser(333, "foreign", "Foreign", False)
+    real_author = UnifiedUser(222, "real_user", "Real", False)
+
+    # 1. Cross-topic embedded parent (#11 in topic 93 attached to trigger #12 in topic 12).
+    cross_topic_parent = UnifiedMessage(
+        "telegram", 11, topic93, foreign, text="topic 93 secret", date=base_ts + 1
+    )
+    cross_topic_trigger = UnifiedMessage(
+        "telegram",
+        12,
+        topic12,
+        alice,
+        text="reply in topic 12",
+        reply_to_message_id=11,
+        reply_to_message=cross_topic_parent,
+        date=base_ts + 2,
+    )
+    assert context_manager.valid_reply_parent(cross_topic_trigger) is None
+    assert context_manager.reply_parent_id(cross_topic_trigger) == 11
+    entry = context_manager.build_message_entry(cross_topic_trigger)
+    assert entry is not None
+    assert entry["reply_to_id"] == 11
+    assert entry["reply_to_user_id"] is None
+    assert "reply_to_user_name" not in entry
+    assert "reply_to_is_bot" not in entry
+
+    context_manager.add_message_to_context(cross_topic_trigger, coordination_scope="tg")
+    stored = context_manager.buffered_chat_messages("telegram", 1, coordination_scope="tg", thread_id=12)
+    assert len(stored) == 1
+    assert stored[0]["reply_to_user_id"] is None
+    assert "reply_to_user_name" not in stored[0]
+
+    people = collect_context_participants(cross_topic_trigger)
+    assert [p["user_id"] for p in people] == ["10"]
+
+    # 2. Stale stored author hints must not be disclosed when the parent is unavailable.
+    stale_entry = {
+        **entry,
+        "reply_to_user_id": 333,
+        "reply_to_user_name": "Foreign",
+    }
+    unavailable_stats = transcript.render_conversation_transcript(
+        [], stale_entry, unavailable_reply_ids={"11"}
+    )
+    assert "↳ #11 (unavailable)" in unavailable_stats.rendered
+    assert "Foreign" not in unavailable_stats.rendered
+    assert "333" not in unavailable_stats.rendered
+
+    # 3. Cross-chat, cross-platform, wrong-ID, and inline-only cross-topic parents are all rejected.
+    cross_chat_parent = UnifiedMessage(
+        "telegram", 11, other_chat, foreign, text="other chat", date=base_ts + 1
+    )
+    cross_platform_parent = UnifiedMessage("discord", 11, topic12, foreign, text="discord", date=base_ts + 1)
+    wrong_id_parent = UnifiedMessage("telegram", 99, topic12, foreign, text="wrong id", date=base_ts + 1)
+
+    for bad_parent in (cross_chat_parent, cross_platform_parent, wrong_id_parent):
+        bad_trigger = UnifiedMessage(
+            "telegram",
+            13,
+            topic12,
+            alice,
+            text="check",
+            reply_to_message_id=11,
+            reply_to_message=bad_parent,
+            date=base_ts + 3,
+        )
+        assert context_manager.valid_reply_parent(bad_trigger) is None
+        bad_entry = context_manager.build_message_entry(bad_trigger)
+        assert bad_entry is not None
+        assert bad_entry["reply_to_id"] == 11
+        assert bad_entry["reply_to_user_id"] is None
+        assert "reply_to_user_name" not in bad_entry
+        assert [p["user_id"] for p in collect_context_participants(bad_trigger)] == ["10"]
+
+    inline_only_cross_topic = UnifiedMessage(
+        "telegram",
+        14,
+        topic12,
+        alice,
+        text="inline only wrong topic",
+        reply_to_message_id=None,
+        reply_to_message=cross_topic_parent,
+        date=base_ts + 4,
+    )
+    assert context_manager.valid_reply_parent(inline_only_cross_topic) is None
+    assert context_manager.reply_parent_id(inline_only_cross_topic) is None
+    inline_bad_entry = context_manager.build_message_entry(inline_only_cross_topic)
+    assert inline_bad_entry is not None and inline_bad_entry["reply_to_id"] is None
+
+    # 4. Valid inline reply with normalized chat/topic IDs and valid inline-only reply both work.
+    wa_chat = UnifiedChat("120363000@g.us", "WA", "GROUP")
+    wa_chat_device = UnifiedChat("120363000:7@g.us", "WA", "GROUP")
+    wa_parent = UnifiedMessage(
+        "whatsapp", "WA1", wa_chat_device, real_author, text="parent", date=base_ts + 5
+    )
+    wa_reply = UnifiedMessage(
+        "whatsapp",
+        "WA2",
+        wa_chat,
+        alice,
+        text="valid inline",
+        reply_to_message_id="WA1",
+        reply_to_message=wa_parent,
+        date=base_ts + 6,
+    )
+    assert context_manager.valid_reply_parent(wa_reply) is wa_parent
+    wa_entry = context_manager.build_message_entry(wa_reply)
+    assert wa_entry is not None
+    assert wa_entry["reply_to_user_id"] == 222
+    assert wa_entry["reply_to_user_name"] == "Real"
+    assert [p["user_id"] for p in collect_context_participants(wa_reply)] == ["10", "222"]
+
+    str_topic12 = UnifiedChat("1", "Forum", "SUPERGROUP", thread_id="12")
+    inline_only_valid_parent = UnifiedMessage(
+        "telegram", 20, str_topic12, real_author, text="ok", date=base_ts + 7
+    )
+    inline_only_valid = UnifiedMessage(
+        "telegram",
+        21,
+        topic12,
+        alice,
+        text="inline valid",
+        reply_to_message_id=None,
+        reply_to_message=inline_only_valid_parent,
+        date=base_ts + 8,
+    )
+    assert context_manager.valid_reply_parent(inline_only_valid) is inline_only_valid_parent
+    assert context_manager.reply_parent_id(inline_only_valid) == 20
+    inline_ok_entry = context_manager.build_message_entry(inline_only_valid)
+    assert inline_ok_entry is not None and inline_ok_entry["reply_to_user_name"] == "Real"
+
+    # 5. Valid ID-only reply resolves parent author from scoped entries and respects preserve_reply_hints deletion guard.
+    id_only_reply = UnifiedMessage(
+        "telegram",
+        22,
+        topic12,
+        alice,
+        text="id only",
+        reply_to_message_id=20,
+        date=base_ts + 9,
+    )
+    id_only_entry = context_manager.build_message_entry(id_only_reply)
+    parent_entry = context_manager.build_message_entry(inline_only_valid_parent)
+    assert id_only_entry is not None and parent_entry is not None
+    stats = transcript.render_conversation_transcript([parent_entry], id_only_entry)
+    assert "↳ #20 Real" in stats.rendered
+
+    fresh_item = {"reply_to_id": 20, "reply_to_user_id": None}
+    context_manager.preserve_reply_hints(
+        fresh_item,
+        {"reply_to_id": 20, "reply_to_user_id": 222, "reply_to_user_name": "Real"},
+        deleted_ids={"20"},
+    )
+    assert fresh_item["reply_to_user_id"] is None
+    assert "reply_to_user_name" not in fresh_item
