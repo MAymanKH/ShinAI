@@ -332,9 +332,22 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
         },
     )
 
+    from shin_ai.core.interaction_history import collect_context_participants
+
     mentioned_omar = [
         entity.user for entity in ask_msg.entities if entity.user is not None and not entity.user.is_self
     ]
     assert mentioned_omar
-    assert social.resolve_member_preferred_name(mentioned_omar[0], "whatsapp") == "عمور"
+    assert (
+        social.resolve_preferred_name(
+            username=mentioned_omar[0].username,
+            first_name=mentioned_omar[0].first_name,
+            platform="whatsapp",
+        )
+        == "عمور"
+    )
+    participants = collect_context_participants(ask_msg)
+    omar_entry = next(p for p in participants if p["user_id"] == "201234567890")
+    assert omar_entry["preferred_name"] == "عمور"
+    assert omar_entry["username"] == ""
     assert context_manager.mentioned_users(ask_msg) == ["201000000000", "201234567890"]

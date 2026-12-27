@@ -14,6 +14,7 @@ from shin_ai.platforms.models import (
     UnifiedMedia,
     UnifiedMessage,
     UnifiedUser,
+    is_inline_image,
 )
 from shin_ai.platforms.whatsapp_helpers import (
     collect_mentioned_identity_tokens,
@@ -57,12 +58,7 @@ from shin_ai.utils.context_manager import seed_chat_history
 from shin_ai.utils.logger_config import logger
 
 WHATSAPP_STICKERS_DIR = DATA_DIR / "whatsapp_stickers"
-_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _GROUP_INFO_CACHE_TTL_SECONDS = 30.0
-
-
-def _is_image_document(media: UnifiedMedia | None) -> bool:
-    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
 
 
 class WhatsAppPlatform(PlatformAdapter):
@@ -421,13 +417,15 @@ class WhatsAppPlatform(PlatformAdapter):
         self._cache_message(unified, event_msg)
         return unified
 
-    def ingest_history_sync(self, event: Any, *, max_per_chat: int = 100) -> dict[str, int]:
+    def ingest_history_sync(self, event: Any, *, max_per_chat: int | None = None) -> dict[str, int]:
         """Warm in-memory participant mappings and recent chat buffers from WhatsApp HistorySyncEv."""
         data = getattr(event, "Data", None)
         if data is None:
             return {"mappings": 0, "pushnames": 0, "chats": 0, "messages": 0}
 
-        max_per_chat = max(1, min(max_per_chat, get_settings().runtime.context_messages_per_chat))
+        configured_limit = get_settings().runtime.context_messages_per_chat
+        effective_limit = configured_limit if max_per_chat is None else min(max_per_chat, configured_limit)
+        max_per_chat = max(1, effective_limit)
         directory = self._participants()
         self._record_bot_identity()
         mappings_count = 0
@@ -582,7 +580,13 @@ class WhatsAppPlatform(PlatformAdapter):
                     self._unified_message_cache.move_to_end(cache_key)
             self._trim_cache_if_needed()
 
-            seeded = seed_chat_history(self.platform_name, chat_id, recent_msgs, coordination_scope=scope)
+            seeded = seed_chat_history(
+                self.platform_name,
+                chat_id,
+                recent_msgs,
+                coordination_scope=scope,
+                uses_integer_message_ids=self.uses_integer_message_ids,
+            )
             if seeded:
                 chats_seeded += 1
                 messages_seeded += seeded
@@ -1190,7 +1194,7 @@ class WhatsAppPlatform(PlatformAdapter):
             or target.sticker
             or target.voice
             or target.audio
-            or _is_image_document(target.document)
+            or is_inline_image(target.document)
         ]
         return list(reversed(matches))
 

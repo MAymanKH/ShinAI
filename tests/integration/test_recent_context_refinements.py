@@ -1316,3 +1316,83 @@ async def test_telegram_live_fetch_keeps_old_messages_in_memory_without_persisti
     # SQLite disk retention still excludes the >7d message!
     persisted = context_manager.buffered_chat_messages("telegram", -10095, coordination_scope=scope)
     assert [m["msg_id"] for m in persisted] == [2, 3]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_fetch_sizing_honors_messages_per_chat_above_100_across_platforms(
+    override_settings,
+) -> None:
+    from shin_ai.platforms import whatsapp as wa_module
+    from shin_ai.services import history_store
+
+    override_settings(interaction_history, "runtime", context_messages_per_chat=150)
+    override_settings(context_manager, "runtime", context_messages_per_chat=150)
+    override_settings(history_store, "runtime", context_messages_per_chat=150)
+    override_settings(wa_module, "runtime", context_messages_per_chat=150)
+    history_store.reset_context_buffer()
+
+    # 1. Discord honors limit=150 without clamping to 100.
+    discord_limits: list[int] = []
+
+    async def dc_history(*, limit: int, before=None):
+        discord_limits.append(limit)
+        yield _dc_native(200, "dc msg", channel_id=602, ts=_BASE_TS)
+
+    dc_platform = _make_discord_platform(SimpleNamespace(id=602, history=dc_history), token="dc-150")
+    dc_trigger = UnifiedMessage(
+        "discord", 200, UnifiedChat(602, "big", "GROUP"), UnifiedUser(42, "a", "A", False), text="dc msg"
+    )
+    await interaction_history.acquire_interaction_history(dc_platform, dc_trigger)
+    assert discord_limits == [150]
+
+    # 2. Telegram honors limit=150 and caps at Telegram's 200-ID single-call ceiling for limit=250.
+    tg_client = SimpleNamespace(get_messages=AsyncMock(return_value=[]))
+    tg_platform = TelegramPlatform(tg_client)
+    tg_trigger = UnifiedMessage(
+        "telegram",
+        500,
+        UnifiedChat(-10099, "Big TG", "SUPERGROUP"),
+        UnifiedUser(10, "a", "A", False),
+        text="tg msg",
+    )
+    await tg_platform.fetch_interaction_history(tg_trigger, limit=150)
+    assert len(tg_client.get_messages.await_args.args[1]) == 150
+    await tg_platform.fetch_interaction_history(tg_trigger, limit=250)
+    assert len(tg_client.get_messages.await_args.args[1]) == 200
+
+    # 3. WhatsApp ingest_history_sync honors messages_per_chat=150 instead of clamping to 100.
+    wa_platform = _make_whatsapp_platform("wa-150")
+    group_jid = "120363000888@g.us"
+    sender_jid = "201111111111@s.whatsapp.net"
+    raw_items = []
+    for i in range(1, 161):
+        wa_msg = WaMessage()
+        wa_msg.conversation = f"wa msg {i}"
+        raw_items.append(
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    key=SimpleNamespace(
+                        remoteJID=group_jid, fromMe=False, ID=f"W{i}", participant=sender_jid
+                    ),
+                    participant="",
+                    pushName="Nora",
+                    messageTimestamp=int(_BASE_TS + i),
+                    message=wa_msg,
+                )
+            )
+        )
+    sync_event = SimpleNamespace(
+        Data=SimpleNamespace(
+            phoneNumberToLidMappings=[],
+            pushnames=[],
+            conversations=[SimpleNamespace(ID=group_jid, name="Big WA", messages=raw_items)],
+        )
+    )
+    summary = wa_platform.ingest_history_sync(sync_event)
+    assert summary["messages"] == 150
+    buffered = context_manager.buffered_chat_messages(
+        "whatsapp", group_jid, coordination_scope=wa_platform.coordination_scope
+    )
+    assert len(buffered) == 150
+    await wa_platform._media_downloads.close()

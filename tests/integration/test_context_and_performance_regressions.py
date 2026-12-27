@@ -190,6 +190,9 @@ async def test_new_message_during_retrieval_reaches_provider_prompt_with_accurat
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope=scope,
+        persists_chat_history=True,
+        uses_integer_message_ids=True,
+        fetch_interaction_history=AsyncMock(return_value=None),
         get_message=AsyncMock(side_effect=slow_get_message),
     )
     provider = AsyncMock(return_value=("[SKIP]", []))
@@ -301,8 +304,16 @@ def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
     )
     omar = UnifiedUser(20, "omar_tg", "Omar", False)
     stranger = UnifiedUser(10, "stranger", "Stranger", False)
-    assert social.resolve_member_preferred_name(omar, "telegram") == "عمور"
-    assert social.resolve_member_preferred_name(stranger, "telegram") is None
+    assert (
+        social.resolve_preferred_name(username=omar.username, first_name=omar.first_name, platform="telegram")
+        == "عمور"
+    )
+    assert (
+        social.resolve_preferred_name(
+            username=stranger.username, first_name=stranger.first_name, platform="telegram"
+        )
+        is None
+    )
 
 
 @pytest.mark.integration
@@ -355,6 +366,8 @@ async def test_external_context_lookup_timeouts_fall_back_gracefully(monkeypatch
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope="telegram:timeout",
+        persists_chat_history=True,
+        uses_integer_message_ids=True,
         fetch_interaction_history=hang,
         get_message=hang,
     )
@@ -611,6 +624,9 @@ async def test_prompt_makes_no_member_status_requests_while_preserving_preferred
     platform = SimpleNamespace(
         platform_name="telegram",
         coordination_scope="telegram:nostatus",
+        persists_chat_history=True,
+        uses_integer_message_ids=True,
+        fetch_interaction_history=AsyncMock(return_value=None),
         get_chat_member_status=status_lookup,
     )
     chat = UnifiedChat(1, "Design Group", "GROUP")

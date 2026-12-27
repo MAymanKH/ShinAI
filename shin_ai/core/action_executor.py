@@ -483,7 +483,7 @@ async def _record_outgoing_context(
     reply_to_id: int | str | None,
     media_type: str | None = None,
 ) -> None:
-    if not getattr(platform, "persists_chat_history", True):
+    if not platform.persists_chat_history:
         return
     try:
         bot_user = await platform.get_bot_user()
@@ -501,6 +501,7 @@ async def _record_outgoing_context(
             media_type=media_type,
             coordination_scope=platform.coordination_scope,
             thread_id=msg.chat.thread_id,
+            uses_integer_message_ids=platform.uses_integer_message_ids,
         )
     except Exception as e:
         logger.debug("Failed to record outgoing context: %s", e)

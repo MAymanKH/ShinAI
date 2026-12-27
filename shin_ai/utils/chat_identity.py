@@ -50,3 +50,19 @@ def chat_scope_key(
     if norm_thread is not None:
         return f"{base}{_THREAD_MARKER}{norm_thread}"
     return base
+
+
+def compact_user_id(user_id: int | str) -> str:
+    """Shorten standard WhatsApp JIDs while preserving unique user identity."""
+    raw = str(user_id)
+    if raw.endswith("@s.whatsapp.net"):
+        return raw.removesuffix("@s.whatsapp.net")
+    return raw
+
+
+def user_id_local_part(user_id: int | str) -> str:
+    """Return the bare local identifier before any JID server (@s.whatsapp.net, @lid) or device suffix."""
+    raw = str(user_id or "").strip()
+    if "@" in raw:
+        raw = raw.split("@", 1)[0]
+    return raw.split(":", 1)[0]

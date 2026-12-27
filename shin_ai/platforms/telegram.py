@@ -16,16 +16,13 @@ from shin_ai.platforms.models import (
     UnifiedMessage,
     UnifiedMessageEntity,
     UnifiedUser,
+    is_inline_image,
 )
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import normalize_thread_id
 from shin_ai.utils.logger_config import logger
 
-_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
-
-
-def _is_image_document(media: UnifiedMedia | None) -> bool:
-    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
+_TELEGRAM_MAX_GET_MESSAGES_IDS = 200
 
 
 class TelegramPlatform(PlatformAdapter):
@@ -200,7 +197,7 @@ class TelegramPlatform(PlatformAdapter):
             before_id = int(message.id)
         except (TypeError, ValueError):
             return HistoryFetchResult([])
-        count = max(1, min(limit, 100))
+        count = max(1, min(limit, _TELEGRAM_MAX_GET_MESSAGES_IDS))
         ids = list(range(before_id - 1, max(0, before_id - 1 - count), -1))
         if not ids:
             return HistoryFetchResult([])
@@ -279,7 +276,7 @@ class TelegramPlatform(PlatformAdapter):
             or target.sticker
             or target.voice
             or target.audio
-            or _is_image_document(target.document)
+            or is_inline_image(target.document)
         ]
         logger.info(
             "Telegram recent media lookup — checked=%d attachments=%d",

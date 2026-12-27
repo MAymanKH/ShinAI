@@ -15,16 +15,12 @@ from shin_ai.platforms.models import (
     UnifiedMessage,
     UnifiedMessageEntity,
     UnifiedUser,
+    is_inline_image,
 )
 from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
-_IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _IMAGE_FILENAME_EXTS = (".png", ".jpg", ".jpeg", ".webp")
-
-
-def _is_image_document(media: UnifiedMedia | None) -> bool:
-    return bool(media and (media.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
 
 
 class DiscordPlatform(PlatformAdapter):
@@ -229,6 +225,49 @@ class DiscordPlatform(PlatformAdapter):
             logger.error("Error getting Discord message: %s", e)
             return None
 
+    async def _fetch_history(
+        self,
+        chat_id: int,
+        *,
+        limit: int,
+        before_id: int | None = None,
+        label: str,
+    ) -> list[UnifiedMessage]:
+        count = max(1, limit)
+        try:
+            channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
+            if not channel or not hasattr(channel, "history"):
+                raise HistoryLookupError(f"Discord channel {chat_id} history unavailable")
+            history_kwargs: dict[str, object] = {"limit": count}
+            if before_id is not None:
+                history_kwargs["before"] = discord.Object(id=before_id)
+            raw_messages = [native async for native in channel.history(**history_kwargs)]
+        except HistoryLookupError:
+            raise
+        except Exception as error:
+            logger.warning("Discord %s history lookup failed (%s)", label, type(error).__name__)
+            raise HistoryLookupError(f"Discord {label} history lookup failed: {error}") from error
+
+        unified = [
+            self.to_unified_message(native)
+            for native in raw_messages
+            if native is not None
+            and getattr(getattr(native, "channel", None), "id", chat_id) == chat_id
+            and (before_id is None or int(native.id) < before_id)
+        ]
+        unified.sort(key=lambda target: int(target.id))
+        logger.info(
+            "Discord %s history lookup — requested=%d found=%d",
+            label,
+            count,
+            len(unified),
+            extra={
+                "event_name": "discord.history_lookup",
+                "event_fields": {"requested": count, "found": len(unified)},
+            },
+        )
+        return unified
+
     async def fetch_interaction_history(
         self, message: UnifiedMessage, *, limit: int = 100
     ) -> HistoryFetchResult:
@@ -237,33 +276,7 @@ class DiscordPlatform(PlatformAdapter):
             chat_id = int(message.chat.id)
         except (TypeError, ValueError):
             return HistoryFetchResult([])
-        count = max(1, min(limit, 100))
-        try:
-            channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
-            if not channel or not hasattr(channel, "history"):
-                raise HistoryLookupError(f"Discord channel {chat_id} history unavailable")
-            raw_messages = [native async for native in channel.history(limit=count)]
-        except HistoryLookupError:
-            raise
-        except Exception as error:
-            logger.warning("Discord live history lookup failed (%s)", type(error).__name__)
-            raise HistoryLookupError(f"Discord live history lookup failed: {error}") from error
-
-        unified = [
-            self.to_unified_message(native)
-            for native in raw_messages
-            if native is not None and getattr(getattr(native, "channel", None), "id", chat_id) == chat_id
-        ]
-        unified.sort(key=lambda target: int(target.id))
-        logger.info(
-            "Discord live history lookup — requested=%d found=%d",
-            count,
-            len(unified),
-            extra={
-                "event_name": "discord.history_lookup",
-                "event_fields": {"requested": count, "found": len(unified)},
-            },
-        )
+        unified = await self._fetch_history(chat_id, limit=limit, label="live")
         return HistoryFetchResult(unified)
 
     async def get_recent_messages_before(
@@ -274,38 +287,7 @@ class DiscordPlatform(PlatformAdapter):
             before_id = int(message.id)
         except (TypeError, ValueError):
             return []
-        count = max(1, min(limit, 100))
-        try:
-            channel = self.client.get_channel(chat_id) or await self.client.fetch_channel(chat_id)
-            if not channel or not hasattr(channel, "history"):
-                raise HistoryLookupError(f"Discord channel {chat_id} history unavailable")
-            raw_messages = [
-                native async for native in channel.history(limit=count, before=discord.Object(id=before_id))
-            ]
-        except HistoryLookupError:
-            raise
-        except Exception as error:
-            logger.warning("Discord recent history lookup failed (%s)", type(error).__name__)
-            raise HistoryLookupError(f"Discord recent history lookup failed: {error}") from error
-
-        unified = [
-            self.to_unified_message(native)
-            for native in raw_messages
-            if native is not None
-            and getattr(getattr(native, "channel", None), "id", chat_id) == chat_id
-            and int(native.id) < before_id
-        ]
-        unified.sort(key=lambda target: int(target.id))
-        logger.info(
-            "Discord recent history lookup — requested=%d found=%d",
-            count,
-            len(unified),
-            extra={
-                "event_name": "discord.history_lookup",
-                "event_fields": {"requested": count, "found": len(unified)},
-            },
-        )
-        return unified
+        return await self._fetch_history(chat_id, limit=limit, before_id=before_id, label="recent")
 
     async def get_recent_media_before(self, message: UnifiedMessage) -> list[UnifiedMessage]:
         try:
@@ -319,7 +301,7 @@ class DiscordPlatform(PlatformAdapter):
             or target.sticker
             or target.voice
             or target.audio
-            or _is_image_document(target.document)
+            or is_inline_image(target.document)
         ]
         logger.info(
             "Discord recent media lookup — checked=%d attachments=%d",

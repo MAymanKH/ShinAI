@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from shin_ai.data.loader import MEMBERS
-from shin_ai.platforms.models import UnifiedUser
 
 
 def _username_field_for_platform(platform: str) -> str:
@@ -76,14 +75,3 @@ def resolve_preferred_name(
         return None
     preferred = MEMBERS[key].get("preferred_name")
     return str(preferred) if preferred else None
-
-
-def resolve_member_preferred_name(user: UnifiedUser | None, platform: str = "") -> str | None:
-    """Return the static preferred_name for a known member, or None if unknown."""
-    if user is None:
-        return None
-    return resolve_preferred_name(
-        username=user.username,
-        first_name=user.first_name,
-        platform=platform,
-    )

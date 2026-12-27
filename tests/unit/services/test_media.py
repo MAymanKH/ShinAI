@@ -417,6 +417,7 @@ def test_discord_static_sticker_reaches_the_image_loader(monkeypatch):
         state=None, data={"id": "5", "name": "wave", "format_type": discord.StickerFormatType.png.value}
     )
     platform = DiscordPlatform.__new__(DiscordPlatform)
+    platform.token = "test-token"
     platform.client = SimpleNamespace(user=None)
     msg = platform.to_unified_message(
         SimpleNamespace(

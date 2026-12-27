@@ -25,7 +25,7 @@ from shin_ai.core.chat_tools import (
     log_tool_failed,
     tools_for_context,
 )
-from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.platforms.models import INLINE_IMAGE_TYPES, UnifiedMessage
 from shin_ai.providers.budget import ProviderBudget, bind_budget, current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
     GeminiFailure,
@@ -42,7 +42,7 @@ from shin_ai.providers.usage import (
     log_generation_usage,
     record_provider_execution,
 )
-from shin_ai.services.media import INLINE_IMAGE_TYPES, ImageBudget
+from shin_ai.services.media import ImageBudget
 from shin_ai.settings import ProviderSettings, get_settings
 from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger

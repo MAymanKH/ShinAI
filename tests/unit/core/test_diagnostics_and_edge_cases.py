@@ -52,6 +52,7 @@ async def test_acquire_interaction_history_isolates_store_and_fetch_errors(monke
         platform_name="discord",
         coordination_scope="dc:1",
         persists_chat_history=False,
+        uses_integer_message_ids=True,
         fetch_interaction_history=broken_fetch,
     )
     msg = UnifiedMessage(
@@ -71,7 +72,9 @@ async def test_preflight_logs_structured_decisions_and_rejects_ambiguous_answers
     from shin_ai.core.request_context import InteractionHistory
 
     chat = UnifiedChat(1, "Group", "GROUP")
-    platform = SimpleNamespace(platform_name="telegram", coordination_scope="tg:1")
+    platform = SimpleNamespace(
+        platform_name="telegram", coordination_scope="tg:1", uses_integer_message_ids=True
+    )
     msg = UnifiedMessage(
         "telegram",
         10,
@@ -149,7 +152,9 @@ async def test_preflight_can_be_disabled_by_config(monkeypatch, override_setting
     from dataclasses import replace
 
     chat = UnifiedChat(1, "Group", "GROUP")
-    platform = SimpleNamespace(platform_name="telegram", coordination_scope="tg:1")
+    platform = SimpleNamespace(
+        platform_name="telegram", coordination_scope="tg:1", uses_integer_message_ids=True
+    )
     msg = UnifiedMessage(
         "telegram",
         10,
@@ -181,7 +186,9 @@ async def test_preflight_gemini_decision_backend_threshold_and_fallback(
     from shin_ai.settings import PreflightSettings
 
     chat = UnifiedChat(1, "Group", "GROUP")
-    platform = SimpleNamespace(platform_name="telegram", coordination_scope="tg:1")
+    platform = SimpleNamespace(
+        platform_name="telegram", coordination_scope="tg:1", uses_integer_message_ids=True
+    )
     msg = UnifiedMessage(
         "telegram",
         10,
@@ -286,7 +293,9 @@ async def test_context_built_logs_prompt_and_history_metrics(monkeypatch, caplog
     chat = UnifiedChat(1, "Group", "GROUP")
     user = UnifiedUser(2, "alex", "Alex", False, last_name="Stone")
     msg = UnifiedMessage("telegram", 10, chat, user, text="@shin hi", mentioned=True)
-    platform = SimpleNamespace(platform_name="telegram", coordination_scope="tg:1")
+    platform = SimpleNamespace(
+        platform_name="telegram", coordination_scope="tg:1", uses_integer_message_ids=True
+    )
     stats = transcript.ConversationTranscriptStats(
         rendered='[2026-12-25]\n19:10:00 #9 Alex Stone [u:2]: "hello"\n19:10:05 #10 Alex Stone [u:2]: "@shin hi"',
         included_ids={"9", "10"},

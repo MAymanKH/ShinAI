@@ -616,6 +616,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             trigger_entry,
             ancestors=reply_result.ancestors,
             unavailable_reply_ids=reply_result.unavailable_ids | history.deleted_ids,
+            uses_integer_message_ids=platform.uses_integer_message_ids,
         )
         context_block = _build_context_block(
             platform,
@@ -699,6 +700,7 @@ async def _passes_speculative_preflight(
         scoped_entries,
         effective_trigger,
         unavailable_reply_ids=deleted_ids,
+        uses_integer_message_ids=platform.uses_integer_message_ids,
         max_recent_messages=6,
         max_chars=2_000,
         historical_max_chars=300,

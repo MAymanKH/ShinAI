@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from shin_ai.coordination.runtime import get_coordination_store
-from shin_ai.core.request_context import get_interaction_history
+from shin_ai.core.request_context import get_matching_interaction_history
 from shin_ai.core.transcript import sanitize_display_name, text_excerpt
 from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
@@ -360,14 +360,12 @@ async def resolve_reply_chain(
         return ReplyChainResult([], set(), 0)
 
     scope = platform.coordination_scope if platform else None
-    active_history = get_interaction_history()
-    if active_history is not None and not active_history.matches(
+    active_history = get_matching_interaction_history(
         platform=msg.platform,
         chat_id=msg.chat.id,
         coordination_scope=scope,
         thread_id=msg.chat.thread_id,
-    ):
-        active_history = None
+    )
 
     if scoped_entries is None:
         if active_history is not None:

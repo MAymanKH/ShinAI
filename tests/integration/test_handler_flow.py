@@ -11,6 +11,12 @@ from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 class _Platform:
     platform_name = "telegram"
     coordination_scope = "telegram:test"
+    persists_chat_history = True
+    uses_integer_message_ids = True
+
+    async def fetch_interaction_history(self, _message, *, limit: int = 100):
+        _ = limit
+        return None
 
 
 @pytest.mark.integration

@@ -5,9 +5,15 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from functools import partial
 
-from shin_ai.core.request_context import InteractionHistory, get_interaction_history
+from shin_ai.core.request_context import InteractionHistory, get_matching_interaction_history
 from shin_ai.platforms.base import PlatformAdapter
-from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage
+from shin_ai.platforms.models import (
+    INLINE_IMAGE_TYPES,
+    UnifiedMedia,
+    UnifiedMessage,
+    is_inline_image,
+    normalize_image_mime_type,
+)
 from shin_ai.services.audio_transcriber import transcribe_audio_source
 from shin_ai.settings import get_settings
 from shin_ai.utils.context_manager import (
@@ -39,18 +45,12 @@ def extract_prompt(msg: UnifiedMessage) -> str:
 
 
 def _scoped_interaction_history(platform: PlatformAdapter, msg: UnifiedMessage) -> InteractionHistory | None:
-    history = get_interaction_history()
-    if history is None:
-        return None
-    scope = getattr(platform, "coordination_scope", platform.platform_name)
-    if history.matches(
+    return get_matching_interaction_history(
         platform=msg.platform,
         chat_id=msg.chat.id,
-        coordination_scope=scope,
+        coordination_scope=platform.coordination_scope,
         thread_id=msg.chat.thread_id,
-    ):
-        return history
-    return None
+    )
 
 
 async def _explicit_message(
@@ -165,25 +165,15 @@ async def _recent_candidates(
     if history is not None:
         return
 
-    fetcher = getattr(platform, "get_recent_media_before", None)
-    if callable(fetcher):
-        for target in await fetcher(msg):
-            if str(target.id) not in seen and same_message_scope(target, msg):
-                seen.add(str(target.id))
-                yield target
+    for target in await platform.get_recent_media_before(msg):
+        if str(target.id) not in seen and same_message_scope(target, msg):
+            seen.add(str(target.id))
+            yield target
 
 
 async def _download(platform: PlatformAdapter, media: UnifiedMedia, limit: int) -> bytes:
     async with asyncio.timeout(get_settings().runtime.media_download_timeout_seconds):
         return await platform.download_media(media, max_bytes=limit)
-
-
-INLINE_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
-
-
-def _image_mime_type(value: str | None) -> str:
-    mime = (value or "").partition(";")[0].strip().lower()
-    return "image/jpeg" if mime == "image/jpg" else mime
 
 
 @dataclass(slots=True)
@@ -204,7 +194,8 @@ def _image_handles(msg: UnifiedMessage) -> list[UnifiedMedia]:
         return [msg.photo, *msg.extra_photos]
     if msg.sticker and not msg.sticker.is_animated and not msg.sticker.is_video:
         return [msg.sticker]
-    if msg.document and _image_mime_type(msg.document.mime_type) in INLINE_IMAGE_TYPES:
+    if is_inline_image(msg.document):
+        assert msg.document is not None
         return [msg.document]
     return []
 
@@ -253,7 +244,7 @@ async def load_chat_images(
         for index, handle in enumerate(handles, start=1):
             if len(images) >= limits.media_max_items or retained_bytes >= limits.media_max_total_bytes:
                 break
-            mime = _image_mime_type(handle.mime_type) or ("image/jpeg" if is_photo else "image/webp")
+            mime = normalize_image_mime_type(handle.mime_type) or ("image/jpeg" if is_photo else "image/webp")
             if budget and budget.inline_only and mime not in INLINE_IMAGE_TYPES:
                 budget.skipped_unsupported = True
                 continue

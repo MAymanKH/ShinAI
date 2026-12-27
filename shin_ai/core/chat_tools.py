@@ -70,7 +70,7 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "search_chat_history",
-        "description": "Search recent messages in this chat (up to 100) by phrase or attachment type, or read one message by ID (without #).",
+        "description": "Search recent messages in this chat by phrase or attachment type, or read one message by ID (without #).",
         "parameters": {
             "type": "object",
             "properties": {

@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 from shin_ai.settings import get_settings
+from shin_ai.utils.chat_identity import compact_user_id
 
 _RESERVED_PROMPT_TAG = re.compile(
     r"<(?=\s*/?\s*(?:conversation|context)\b)",
@@ -34,24 +35,8 @@ class ConversationTranscriptStats:
     included_entries: tuple[dict[str, Any], ...] = ()
 
 
-def compact_user_id(user_id: int | str) -> str:
-    """Shorten standard WhatsApp JIDs while preserving unique user identity."""
-    raw = str(user_id)
-    if raw.endswith("@s.whatsapp.net"):
-        return raw.removesuffix("@s.whatsapp.net")
-    return raw
-
-
-def user_id_local_part(user_id: int | str) -> str:
-    """Return the bare local identifier before any JID server or device suffix."""
-    raw = str(user_id or "").strip()
-    if "@" in raw:
-        raw = raw.split("@", 1)[0]
-    return raw.split(":", 1)[0]
-
-
-def numeric_msg_id(platform: str, msg_id: Any) -> int | None:
-    if platform == "whatsapp" or isinstance(msg_id, bool) or msg_id is None:
+def numeric_msg_id(msg_id: Any, *, uses_integer_message_ids: bool = True) -> int | None:
+    if not uses_integer_message_ids or isinstance(msg_id, bool) or msg_id is None:
         return None
     if isinstance(msg_id, int):
         return msg_id
@@ -68,8 +53,10 @@ def entry_timestamp(entry: dict[str, Any]) -> float:
         return 0.0
 
 
-def chronological_sort_key(entry: dict[str, Any]) -> tuple[int, int, float]:
-    num_id = numeric_msg_id(str(entry.get("platform") or ""), entry.get("msg_id"))
+def chronological_sort_key(
+    entry: dict[str, Any], *, uses_integer_message_ids: bool = True
+) -> tuple[int, int, float]:
+    num_id = numeric_msg_id(entry.get("msg_id"), uses_integer_message_ids=uses_integer_message_ids)
     ts = entry_timestamp(entry)
     if num_id is not None:
         return (0, num_id, ts)
@@ -393,6 +380,7 @@ def render_conversation_transcript(
     *,
     ancestors: Sequence[dict[str, Any]] = (),
     unavailable_reply_ids: set[str] | frozenset[str] = frozenset(),
+    uses_integer_message_ids: bool = True,
     max_recent_messages: int | None = None,
     max_chars: int | None = None,
     historical_max_chars: int | None = None,
@@ -435,7 +423,10 @@ def render_conversation_transcript(
             recent_map[str(entry["msg_id"])] = entry
     recent_map[trigger_id] = trigger_entry
 
-    recent_sorted = sorted(recent_map.values(), key=chronological_sort_key)
+    def _sort_key(entry: dict[str, Any]) -> tuple[int, int, float]:
+        return chronological_sort_key(entry, uses_integer_message_ids=uses_integer_message_ids)
+
+    recent_sorted = sorted(recent_map.values(), key=_sort_key)
     if len(recent_sorted) > window_limit:
         window = recent_sorted[-window_limit:]
         if not any(str(e["msg_id"]) == trigger_id for e in window):
@@ -443,7 +434,7 @@ def render_conversation_transcript(
                 window = [trigger_entry]
             else:
                 others = [e for e in recent_sorted if str(e["msg_id"]) != trigger_id]
-                window = sorted([*others[-(window_limit - 1) :], trigger_entry], key=chronological_sort_key)
+                window = sorted([*others[-(window_limit - 1) :], trigger_entry], key=_sort_key)
     else:
         window = recent_sorted
 
@@ -459,7 +450,7 @@ def render_conversation_transcript(
 
     # Put ancestors (oldest-first) before window before stable-sorting chronologically.
     combined = [*reversed(missing_ancestors), *window]
-    combined.sort(key=chronological_sort_key)
+    combined.sort(key=_sort_key)
 
     rendered_by_id: dict[str, _RenderedEntry] = {}
     for order, entry in enumerate(combined):

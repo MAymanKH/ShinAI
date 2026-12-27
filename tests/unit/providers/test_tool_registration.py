@@ -403,6 +403,7 @@ async def test_native_vision_mixed_formats_share_one_byte_limit_across_rounds(ov
 
     override_settings(media, "runtime", media_max_file_bytes=5, media_max_total_bytes=6)
     platform = SimpleNamespace(
+        coordination_scope="discord:test",
         supports_stickers=False,
         supported_moderation_actions=frozenset(),
         uses_integer_message_ids=True,

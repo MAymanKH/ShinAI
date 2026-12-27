@@ -33,7 +33,9 @@ def register():
         try:
             if should_record_context(unified_msg):
                 await add_message_to_context_async(
-                    unified_msg, coordination_scope=whatsapp_platform.coordination_scope
+                    unified_msg,
+                    coordination_scope=whatsapp_platform.coordination_scope,
+                    uses_integer_message_ids=whatsapp_platform.uses_integer_message_ids,
                 )
         except Exception as e:
             logger.error("WhatsApp context recorder failed: %s", e)

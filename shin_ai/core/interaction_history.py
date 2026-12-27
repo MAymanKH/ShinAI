@@ -9,17 +9,17 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from shin_ai.core.request_context import InteractionHistory
-from shin_ai.core.transcript import (
-    chronological_sort_key,
-    compact_user_id,
-    entry_timestamp,
-    user_id_local_part,
-)
+from shin_ai.core.transcript import chronological_sort_key, entry_timestamp
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
 from shin_ai.services.social import resolve_preferred_name
 from shin_ai.settings import get_settings
-from shin_ai.utils.chat_identity import normalize_chat_id, normalize_thread_id
+from shin_ai.utils.chat_identity import (
+    compact_user_id,
+    normalize_chat_id,
+    normalize_thread_id,
+    user_id_local_part,
+)
 from shin_ai.utils.context_manager import (
     build_message_entry,
     is_expired_relative,
@@ -40,6 +40,7 @@ def merge_scoped_entries(
     *,
     deleted_ids: set[str] | frozenset[str] = frozenset(),
     limit: int | None = None,
+    uses_integer_message_ids: bool = True,
 ) -> list[dict[str, Any]]:
     """Merge fresh entries over stale local entries, honoring confirmed deletions and bounds."""
     merged: dict[str, dict[str, Any]] = {}
@@ -63,7 +64,10 @@ def merge_scoped_entries(
         preserve_reply_hints(fresh, merged.get(mid_str), deleted_ids=deleted_ids)
         merged[mid_str] = fresh
 
-    ordered = sorted(merged.values(), key=chronological_sort_key)
+    ordered = sorted(
+        merged.values(),
+        key=lambda item: chronological_sort_key(item, uses_integer_message_ids=uses_integer_message_ids),
+    )
     if limit is not None and limit > 0 and len(ordered) > limit:
         return ordered[-limit:]
     return ordered
@@ -115,40 +119,39 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
     max_text_chars = runtime.context_message_chars
     retention_seconds = runtime.context_retention_seconds
     timeout = runtime.context_lookup_timeout_seconds
-    scope = getattr(platform, "coordination_scope", platform.platform_name)
-    persists = bool(getattr(platform, "persists_chat_history", True))
+    scope = platform.coordination_scope
+    persists = platform.persists_chat_history
+    uses_int_ids = platform.uses_integer_message_ids
     norm_chat = normalize_chat_id(msg.platform, msg.chat.id)
     norm_thread = normalize_thread_id(msg.chat.thread_id)
     ref_ts = msg.date if msg.date > 0 else None
 
-    fetcher = getattr(platform, "fetch_interaction_history", None)
     fetched_result = None
     fetch_failed = False
 
-    if callable(fetcher):
-        try:
-            async with asyncio.timeout(timeout):
-                fetched_result = await fetcher(msg, limit=fetch_limit)
-        except TimeoutError:
-            fetch_failed = True
-            logger.warning(
-                "History fetch timed out after %.1fs; using fallback",
-                timeout,
-                extra={
-                    "event_name": "context.history_fetch_timeout",
-                    "event_fields": {"timeout_seconds": timeout},
-                },
-            )
-        except Exception as error:
-            fetch_failed = True
-            logger.warning(
-                "History fetch failed (%s); using fallback",
-                type(error).__name__,
-                extra={
-                    "event_name": "context.history_fetch_failed",
-                    "event_fields": {"error_type": type(error).__name__},
-                },
-            )
+    try:
+        async with asyncio.timeout(timeout):
+            fetched_result = await platform.fetch_interaction_history(msg, limit=fetch_limit)
+    except TimeoutError:
+        fetch_failed = True
+        logger.warning(
+            "History fetch timed out after %.1fs; using fallback",
+            timeout,
+            extra={
+                "event_name": "context.history_fetch_timeout",
+                "event_fields": {"timeout_seconds": timeout},
+            },
+        )
+    except Exception as error:
+        fetch_failed = True
+        logger.warning(
+            "History fetch failed (%s); using fallback",
+            type(error).__name__,
+            extra={
+                "event_name": "context.history_fetch_failed",
+                "event_fields": {"error_type": type(error).__name__},
+            },
+        )
 
     deleted_ids = (
         frozenset(
@@ -188,7 +191,13 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
             )
             if trig_entry is not None and not any(str(e["msg_id"]) == str(msg.id) for e in entries):
                 entries.append(trig_entry)
-            entries = merge_scoped_entries(entries, (), deleted_ids=deleted_ids, limit=fetch_limit)
+            entries = merge_scoped_entries(
+                entries,
+                (),
+                deleted_ids=deleted_ids,
+                limit=fetch_limit,
+                uses_integer_message_ids=uses_int_ids,
+            )
             if trig_entry is not None and not any(str(e["msg_id"]) == str(msg.id) for e in entries):
                 extra_entries_by_id[str(msg.id)] = trig_entry
             source = "live"
@@ -235,6 +244,7 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
             delete_ids=fetched_result.deleted_ids,
             limit=fetch_limit,
             reference_timestamp=ref_ts,
+            uses_integer_message_ids=uses_int_ids,
         )
         if not persisted:
             # SQLite write failed: merge all fresh results over stale local rows in memory.
@@ -244,6 +254,7 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
                 fresh_entries,
                 deleted_ids=deleted_ids,
                 limit=fetch_limit,
+                uses_integer_message_ids=uses_int_ids,
             )
         else:
             # Keep freshly fetched >retention messages visible in-memory while SQLite stays bounded.
@@ -261,6 +272,7 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
                     ephemeral_fresh,
                     deleted_ids=deleted_ids,
                     limit=fetch_limit,
+                    uses_integer_message_ids=uses_int_ids,
                 )
         source = "live_merged"
     else:
@@ -292,7 +304,7 @@ async def refresh_persisted_history(
     platform: PlatformAdapter, msg: UnifiedMessage, history: InteractionHistory
 ) -> None:
     """Reload SQLite snapshot after intervening async work while preserving fresh overrides & deletions."""
-    if not getattr(platform, "persists_chat_history", True):
+    if not platform.persists_chat_history:
         return
     fetch_limit = get_settings().runtime.context_messages_per_chat
     refreshed = await load_chat_history_async(
@@ -309,6 +321,7 @@ async def refresh_persisted_history(
             history.fresh_overrides.values(),
             deleted_ids=history.deleted_ids,
             limit=fetch_limit,
+            uses_integer_message_ids=platform.uses_integer_message_ids,
         )
     elif refreshed:
         history.entries = refreshed

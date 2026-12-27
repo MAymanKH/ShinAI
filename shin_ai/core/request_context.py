@@ -58,6 +58,27 @@ def get_interaction_history() -> InteractionHistory | None:
     return _interaction_history.get()
 
 
+def get_matching_interaction_history(
+    *,
+    platform: str,
+    chat_id: int | str,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> InteractionHistory | None:
+    """Return the active InteractionHistory only when platform, chat, scope, and thread match."""
+    active = _interaction_history.get()
+    if active is None:
+        return None
+    if active.matches(
+        platform=platform,
+        chat_id=chat_id,
+        coordination_scope=coordination_scope,
+        thread_id=thread_id,
+    ):
+        return active
+    return None
+
+
 def set_interaction_history(history: InteractionHistory | None) -> None:
     _interaction_history.set(history)
 

@@ -86,3 +86,17 @@ class UnifiedMessage:
 
     # Native message object for any platform-specific functions
     native_msg: Any = None
+
+
+INLINE_IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+
+
+def normalize_image_mime_type(value: str | None) -> str:
+    """Return a normalized image MIME type, stripping parameters and mapping image/jpg."""
+    mime = (value or "").partition(";")[0].strip().lower()
+    return "image/jpeg" if mime == "image/jpg" else mime
+
+
+def is_inline_image(media: UnifiedMedia | None) -> bool:
+    """Return True when a media attachment carries an inline-supported image MIME type."""
+    return bool(media and normalize_image_mime_type(media.mime_type) in INLINE_IMAGE_TYPES)

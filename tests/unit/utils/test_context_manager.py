@@ -1263,9 +1263,10 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
 def test_transcript_blocks_zero_width_and_non_display_you_spoofing_and_unicode_digits() -> None:
     from shin_ai.core.prompt_builder import build_context_block
 
-    assert transcript.numeric_msg_id("telegram", "²") is None
-    assert transcript.numeric_msg_id("telegram", "١٢٣") is None
-    assert transcript.numeric_msg_id("telegram", "123") == 123
+    assert transcript.numeric_msg_id("²") is None
+    assert transcript.numeric_msg_id("١٢٣") is None
+    assert transcript.numeric_msg_id("123") == 123
+    assert transcript.numeric_msg_id("123", uses_integer_message_ids=False) is None
 
     base_ts = 1_700_000_000.0
     zw_names = ["[\u200bYOU]", "[Y\u200cO\u200dU]", "[\ufeffYOU\u2060]"]
