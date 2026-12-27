@@ -154,3 +154,31 @@ def test_group_tool_cannot_redirect_or_repeat_explicit_pin():
         assert outcome.completed_actions == [action]
 
     asyncio.run(run())
+
+
+def test_group_pin_rejects_cross_topic_reply_parent():
+    platform = SimpleNamespace(
+        supported_group_actions={"pin_group_message"},
+        uses_integer_message_ids=True,
+    )
+    topic_a = UnifiedChat(-1001, "Forum", "SUPERGROUP", thread_id=10)
+    topic_b = UnifiedChat(-1001, "Forum", "SUPERGROUP", thread_id=20)
+    parent_b = UnifiedMessage(
+        "telegram",
+        55,
+        topic_b,
+        UnifiedUser(99, "other", "Other", False),
+        text="topic B message",
+    )
+    msg_a = UnifiedMessage(
+        "telegram",
+        56,
+        topic_a,
+        UnifiedUser(40, "admin", "Admin", False),
+        text="@shin pin",
+        mentioned=True,
+        reply_to_message_id=55,
+        reply_to_message=parent_b,
+    )
+    _, action = asyncio.run(dispatch_tool("Gemini", "pin_group_message", {}, (platform, msg_a)))
+    assert action is None

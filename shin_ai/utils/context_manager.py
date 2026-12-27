@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -21,7 +22,7 @@ from shin_ai.core.transcript import (
     numeric_msg_id,
     sanitize_display_name,
     sanitize_single_line,
-    split_legacy_user_name,
+    user_id_local_part,
 )
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
 from shin_ai.settings import get_settings
@@ -39,6 +40,7 @@ _SQLITE_IN_CHUNK_SIZE = 500
 
 _IMAGE_DOCUMENT_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 _KNOWN_PLATFORMS = frozenset({"telegram", "discord", "whatsapp"})
+_LEGACY_TRAILING_USERNAME = re.compile(r"^(?P<name>.+?)\s+\(@(?P<username>[^)\s]+)\)$")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chat_history_chats (
@@ -147,10 +149,8 @@ def _sanitize_entry(
         else None
     )
 
-    display_name, username = split_legacy_user_name(
-        str(entry.get("user_name") or ""),
-        str(entry.get("username") or ""),
-    )
+    display_name = str(entry.get("user_name") or "").strip()
+    username = str(entry.get("username") or "").strip().lstrip("@")
     safe_username = sanitize_single_line(username, max_chars=64).lstrip("@") if username else ""
 
     media_types = [
@@ -203,6 +203,18 @@ def _deserialize_entry(payload_json: str) -> dict[str, Any] | None:
         str(item) for item in (data.get("mentioned_users") or ()) if isinstance(item, (str, int))
     ]
     return data
+
+
+def _split_legacy_user_name(raw_name: str, explicit_username: str = "") -> tuple[str, str]:
+    """Separate display name and username strictly for legacy 78f1c91 SQLite rows."""
+    name = (raw_name or "").strip()
+    username = (explicit_username or "").strip().lstrip("@")
+    if not username and name:
+        match = _LEGACY_TRAILING_USERNAME.match(name)
+        if match:
+            name = match.group("name").strip()
+            username = match.group("username").strip()
+    return name, username
 
 
 def _migrate_legacy_storage_key(storage_key: str, payload_platform: str) -> tuple[str | None, str]:
@@ -336,6 +348,13 @@ class ChatHistoryStore:
                         continue
                     if resolved_platform and not entry.get("platform"):
                         entry["platform"] = resolved_platform
+                    legacy_name, legacy_username = _split_legacy_user_name(
+                        str(entry.get("user_name") or ""),
+                        str(entry.get("username") or ""),
+                    )
+                    entry["user_name"] = legacy_name
+                    if legacy_username:
+                        entry["username"] = legacy_username
                     clean = _sanitize_entry(
                         entry,
                         max_text_chars=self.max_text_chars,
@@ -895,11 +914,16 @@ def valid_reply_parent(
 
 
 def reply_parent_id(msg: UnifiedMessage) -> int | str | None:
-    declared_id = _declared_reply_id(msg)
-    if declared_id is not None:
-        return declared_id
-    parent = valid_reply_parent(msg)
-    return parent.id if parent is not None else None
+    if msg.reply_to_message is not None:
+        parent = valid_reply_parent(msg)
+        return parent.id if parent is not None else None
+    return _declared_reply_id(msg)
+
+
+def _is_redundant_handle(username: str, user_id: int | str) -> bool:
+    if not username:
+        return False
+    return username in {compact_user_id(user_id), user_id_local_part(user_id)}
 
 
 def build_message_entry(
@@ -912,10 +936,9 @@ def build_message_entry(
     if not msg.chat or not msg.from_user:
         return None
 
-    compact_uid = compact_user_id(msg.from_user.id)
     user_name = (msg.from_user.full_name or msg.from_user.first_name or "").strip()
     username = (msg.from_user.username or "").strip().lstrip("@")
-    if username == compact_uid:
+    if _is_redundant_handle(username, msg.from_user.id):
         username = ""
 
     is_image_doc = bool(msg.document and (msg.document.mime_type or "").lower() in _IMAGE_DOCUMENT_MIME_TYPES)
@@ -1054,10 +1077,9 @@ async def add_bot_message_to_context_async(
     """Persist an outgoing bot message off the asyncio event loop."""
     if not bot_user:
         return
-    compact_uid = compact_user_id(bot_user.id)
     user_name = (bot_user.full_name or bot_user.first_name or "Bot").strip()
     username = (bot_user.username or "").strip().lstrip("@")
-    if username == compact_uid:
+    if _is_redundant_handle(username, bot_user.id):
         username = ""
     entry: dict[str, Any] = {
         "platform": platform,
@@ -1279,10 +1301,8 @@ def get_recent_audio_messages(
 
 
 def _history_match(entry: dict[str, Any], text: str) -> dict[str, Any]:
-    display_name, username = split_legacy_user_name(
-        str(entry.get("user_name") or ""),
-        str(entry.get("username") or ""),
-    )
+    display_name = str(entry.get("user_name") or "").strip()
+    username = str(entry.get("username") or "").strip().lstrip("@")
     sender = f"{display_name} (@{username})" if username else display_name
     ts = entry_timestamp(entry)
     ts_str = datetime.fromtimestamp(ts).astimezone().isoformat() if ts > 0 else "unknown"

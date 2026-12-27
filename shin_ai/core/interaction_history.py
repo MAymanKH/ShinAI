@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -12,7 +13,7 @@ from shin_ai.core.transcript import (
     chronological_sort_key,
     compact_user_id,
     entry_timestamp,
-    split_legacy_user_name,
+    user_id_local_part,
 )
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
@@ -162,6 +163,7 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
     if not persists:
         # Live-only platform (Discord): no SQLite recording or reads; enforce fetch_limit strictly.
         entries: list[dict[str, Any]] = []
+        live_trigger: UnifiedMessage | None = None
         if fetched_result is not None:
             for item in fetched_result.messages:
                 if not same_message_scope(item, msg) or str(item.id) in deleted_ids:
@@ -170,8 +172,20 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
                 entry = build_message_entry(item, max_text_chars=max_text_chars, deleted_ids=deleted_ids)
                 if entry is not None:
                     entries.append(entry)
-            _seed_inline_messages(msg, messages_by_id, deleted_ids=deleted_ids)
-            trig_entry = build_message_entry(msg, max_text_chars=max_text_chars, deleted_ids=deleted_ids)
+            raw_live_trigger = messages_by_id.get(str(msg.id))
+            if raw_live_trigger is not None:
+                live_trigger = dataclasses.replace(
+                    raw_live_trigger,
+                    mentioned=raw_live_trigger.mentioned or msg.mentioned,
+                    is_speculative_reply=msg.is_speculative_reply,
+                    replies_to_bot=raw_live_trigger.replies_to_bot or msg.replies_to_bot,
+                )
+                messages_by_id[str(msg.id)] = live_trigger
+            effective_trigger = live_trigger if live_trigger is not None else msg
+            _seed_inline_messages(effective_trigger, messages_by_id, deleted_ids=deleted_ids)
+            trig_entry = build_message_entry(
+                effective_trigger, max_text_chars=max_text_chars, deleted_ids=deleted_ids
+            )
             if trig_entry is not None and not any(str(e["msg_id"]) == str(msg.id) for e in entries):
                 entries.append(trig_entry)
             entries = merge_scoped_entries(entries, (), deleted_ids=deleted_ids, limit=fetch_limit)
@@ -193,6 +207,7 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
             messages_by_id=messages_by_id,
             deleted_ids=deleted_ids,
             extra_entries_by_id=extra_entries_by_id,
+            live_trigger=live_trigger,
             source=source,
         )
 
@@ -222,19 +237,31 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
             reference_timestamp=ref_ts,
         )
         if not persisted:
-            # SQLite write failed: merge non-expired fresh results over stale local rows in memory.
-            retainable_fresh = [
-                entry
-                for entry in fresh_entries
-                if not is_expired_relative(entry_timestamp(entry), ref_ts, retention_seconds)
-            ]
-            fresh_overrides = {str(entry["msg_id"]): entry for entry in retainable_fresh}
+            # SQLite write failed: merge all fresh results over stale local rows in memory.
+            fresh_overrides = {str(entry["msg_id"]): entry for entry in fresh_entries}
             entries = merge_scoped_entries(
                 entries,
-                retainable_fresh,
+                fresh_entries,
                 deleted_ids=deleted_ids,
                 limit=fetch_limit,
             )
+        else:
+            # Keep freshly fetched >retention messages visible in-memory while SQLite stays bounded.
+            loaded_ids = {str(entry["msg_id"]) for entry in entries if entry.get("msg_id") is not None}
+            ephemeral_fresh = [
+                entry
+                for entry in fresh_entries
+                if str(entry["msg_id"]) not in loaded_ids
+                and is_expired_relative(entry_timestamp(entry), ref_ts, retention_seconds)
+            ]
+            if ephemeral_fresh:
+                fresh_overrides = {str(entry["msg_id"]): entry for entry in ephemeral_fresh}
+                entries = merge_scoped_entries(
+                    entries,
+                    ephemeral_fresh,
+                    deleted_ids=deleted_ids,
+                    limit=fetch_limit,
+                )
         source = "live_merged"
     else:
         _seed_inline_messages(msg, messages_by_id, deleted_ids=deleted_ids)
@@ -312,11 +339,14 @@ def collect_context_participants(
         uid = compact_user_id(raw_uid)
         if not uid or uid in seen:
             return
-        clean_name, parsed_username = split_legacy_user_name(display_name, username)
-        clean_username = "" if parsed_username == uid else parsed_username
+        uid_local = user_id_local_part(raw_uid)
+        clean_name = (display_name or "").strip()
+        raw_username = (username or "").strip().lstrip("@")
+        lookup_username = raw_username or (uid_local if msg.platform == "whatsapp" else "")
+        clean_username = "" if raw_username in {uid, uid_local} else raw_username
         first_name = clean_name.split()[0] if clean_name else None
         preferred = resolve_preferred_name(
-            username=clean_username or None,
+            username=lookup_username or None,
             first_name=first_name,
             platform=msg.platform,
         )
@@ -346,13 +376,24 @@ def collect_context_participants(
     # 1. Trigger sender.
     _add_user(msg.from_user)
 
-    # 2. Direct reply target (unless confirmed deleted or unavailable).
+    rendered_ids = {str(entry["msg_id"]) for entry in rendered_entries if entry.get("msg_id") is not None}
+    visible_ancestors = (
+        [anc for anc in ancestors if anc.get("msg_id") is not None and str(anc["msg_id"]) in rendered_ids]
+        if rendered_ids
+        else list(ancestors)
+    )
+
+    # 2. Direct reply target (unless confirmed deleted, unavailable, or dropped from transcript).
     excluded_ids = frozenset(deleted_ids) | frozenset(unavailable_ids)
     direct_parent_id = reply_parent_id(msg)
-    parent_excluded = direct_parent_id is not None and str(direct_parent_id) in excluded_ids
-    if not parent_excluded:
-        if ancestors:
-            direct = ancestors[0]
+    direct_parent_key = str(direct_parent_id) if direct_parent_id is not None else None
+    parent_excluded = direct_parent_key is not None and direct_parent_key in excluded_ids
+    parent_visible = not rendered_ids or (direct_parent_key is not None and direct_parent_key in rendered_ids)
+    if not parent_excluded and parent_visible:
+        if visible_ancestors and (
+            direct_parent_key is None or str(visible_ancestors[0].get("msg_id")) == direct_parent_key
+        ):
+            direct = visible_ancestors[0]
             _add_record(
                 direct.get("user_id"),
                 display_name=str(direct.get("user_name") or ""),
@@ -373,13 +414,13 @@ def collect_context_participants(
         token.lstrip("@").casefold() for token in mentioned_users(msg) if token.startswith("@")
     }
 
-    # 4. Handle-mentioned speakers or known core-relationship members in ancestors / transcript.
-    for entry in (*ancestors[1:], *rendered_entries):
-        _, entry_uname = split_legacy_user_name(
-            str(entry.get("user_name") or ""),
-            str(entry.get("username") or ""),
+    # 4. Handle-mentioned speakers or known core-relationship members in visible ancestors / transcript.
+    for entry in (*visible_ancestors, *rendered_entries):
+        entry_uname = str(entry.get("username") or "").strip().lstrip("@")
+        entry_lookup = entry_uname or (
+            user_id_local_part(entry.get("user_id") or "") if msg.platform == "whatsapp" else ""
         )
-        is_mentioned_handle = bool(entry_uname and entry_uname.casefold() in mentioned_handles)
+        is_mentioned_handle = bool(entry_lookup and entry_lookup.casefold() in mentioned_handles)
         _add_record(
             entry.get("user_id"),
             display_name=str(entry.get("user_name") or ""),

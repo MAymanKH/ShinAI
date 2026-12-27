@@ -584,35 +584,32 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         history, history_ms = await _timed(acquire_interaction_history(platform, msg))
         set_interaction_history(history)
 
-        live_trigger = (
-            history.messages_by_id.get(str(msg.id))
-            if not getattr(platform, "persists_chat_history", True) and history.source == "live"
-            else None
-        )
-        if live_trigger is not None:
-            prompt = extract_prompt(live_trigger)
+        effective_msg = history.live_trigger if history.live_trigger is not None else msg
+        if history.live_trigger is not None:
+            prompt = extract_prompt(effective_msg)
         trigger_entry = build_trigger_entry(
-            msg,
-            live_override=live_trigger,
+            effective_msg,
             deleted_ids=history.deleted_ids,
         )
 
         intervened_async = False
-        if _should_use_speculative_reply(msg):
+        if _should_use_speculative_reply(effective_msg):
             preflight_enabled = get_settings().ai.preflight.enabled
-            if not await _passes_speculative_preflight(platform, msg, history, trigger_entry):
+            if not await _passes_speculative_preflight(platform, effective_msg, history, trigger_entry):
                 return "skipped", "speculative_preflight"
             if preflight_enabled:
                 intervened_async = True
 
-        reply_result, reply_chain_ms = await _timed(_resolve_reply_chain_safe(platform, msg, history))
+        reply_result, reply_chain_ms = await _timed(
+            _resolve_reply_chain_safe(platform, effective_msg, history)
+        )
         for anc in reply_result.ancestors:
             if anc.get("msg_id") is not None:
                 history.extra_entries_by_id.setdefault(str(anc["msg_id"]), anc)
         if reply_result.remote_lookups > 0:
             intervened_async = True
         if intervened_async:
-            await refresh_persisted_history(platform, msg, history)
+            await refresh_persisted_history(platform, effective_msg, history)
 
         transcript = render_conversation_transcript(
             history.entries,
@@ -622,7 +619,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
         context_block = _build_context_block(
             platform,
-            msg,
+            effective_msg,
             ancestors=reply_result.ancestors,
             transcript=transcript,
             deleted_ids=history.deleted_ids,
@@ -651,7 +648,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
         )
         return await _execute_frozen_message(
             platform=platform,
-            msg=msg,
+            msg=effective_msg,
             prompt=prompt,
             conversation=transcript.rendered,
             context_block=context_block,

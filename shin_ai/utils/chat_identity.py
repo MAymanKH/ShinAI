@@ -23,7 +23,10 @@ def normalize_chat_id(platform: str, chat_id: int | str) -> str:
         user, server = lowered.split("@", 1)
         user = user.split(":", 1)[0]
         return f"{user}@{server}"
-    return lowered.split(":", 1)[0]
+    bare = lowered.split(":", 1)[0]
+    if bare and bare.isascii() and bare.isdecimal():
+        return f"{bare}@s.whatsapp.net"
+    return bare
 
 
 def normalize_thread_id(thread_id: int | str | None) -> str | None:

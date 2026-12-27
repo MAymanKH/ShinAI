@@ -16,8 +16,8 @@ _RESERVED_PROMPT_TAG = re.compile(
     re.IGNORECASE,
 )
 _CONTROL_OR_BREAK_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_ZERO_WIDTH_CHARS = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff]+")
 _SPOOFED_YOU_TAG = re.compile(r"\[\s*you\s*\]", re.IGNORECASE)
-_LEGACY_TRAILING_USERNAME = re.compile(r"^(?P<name>.+?)\s+\(@(?P<username>[^)\s]+)\)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,12 +42,20 @@ def compact_user_id(user_id: int | str) -> str:
     return raw
 
 
+def user_id_local_part(user_id: int | str) -> str:
+    """Return the bare local identifier before any JID server or device suffix."""
+    raw = str(user_id or "").strip()
+    if "@" in raw:
+        raw = raw.split("@", 1)[0]
+    return raw.split(":", 1)[0]
+
+
 def numeric_msg_id(platform: str, msg_id: Any) -> int | None:
     if platform == "whatsapp" or isinstance(msg_id, bool) or msg_id is None:
         return None
     if isinstance(msg_id, int):
         return msg_id
-    if isinstance(msg_id, str) and msg_id.isdigit():
+    if isinstance(msg_id, str) and msg_id.isascii() and msg_id.isdecimal():
         return int(msg_id)
     return None
 
@@ -82,24 +90,15 @@ def sanitize_single_line(text: str, *, max_chars: int = 80) -> str:
     return collapsed
 
 
-def split_legacy_user_name(raw_name: str, explicit_username: str = "") -> tuple[str, str]:
-    """Separate display name and username, supporting legacy 'Name (@user)' strings."""
-    name = (raw_name or "").strip()
-    username = (explicit_username or "").strip().lstrip("@")
-    if not username and name:
-        match = _LEGACY_TRAILING_USERNAME.match(name)
-        if match:
-            name = match.group("name").strip()
-            username = match.group("username").strip()
-    return name, username
+def _neutralize_you_tag(text: str) -> str:
+    return _SPOOFED_YOU_TAG.sub("(YOU)", _ZERO_WIDTH_CHARS.sub("", text))
 
 
 def sanitize_display_name(raw_name: str, *, is_bot: bool = False, max_chars: int = 80) -> str:
     """Render a safe single-line speaker name that cannot spoof [YOU] or prompt tags."""
     if is_bot:
         return "[YOU]"
-    name, _ = split_legacy_user_name(raw_name)
-    cleaned = sanitize_single_line(name, max_chars=max_chars)
+    cleaned = sanitize_single_line(_ZERO_WIDTH_CHARS.sub("", raw_name or ""), max_chars=max_chars)
     cleaned = _SPOOFED_YOU_TAG.sub("(YOU)", cleaned)
     cleaned = escape_conversation_tags(cleaned)
     return cleaned or "User"
@@ -117,10 +116,12 @@ def text_excerpt(text: str, limit: int) -> str:
 
 
 MAX_MESSAGE_ID_CHARS = 128
+MAX_USER_ID_CHARS = 80
 
 
-def _sanitize_token(raw: Any, *, max_chars: int = 80) -> str:
-    cleaned = sanitize_single_line(str(raw or ""), max_chars=max_chars)
+def _sanitize_token(raw: Any, *, max_chars: int = MAX_USER_ID_CHARS) -> str:
+    cleaned = sanitize_single_line(_ZERO_WIDTH_CHARS.sub("", str(raw or "")), max_chars=max_chars)
+    cleaned = _SPOOFED_YOU_TAG.sub("(YOU)", cleaned)
     cleaned = cleaned.replace(" ", "_")
     return escape_conversation_tags(cleaned)
 
@@ -128,6 +129,11 @@ def _sanitize_token(raw: Any, *, max_chars: int = 80) -> str:
 def sanitize_message_id(raw: Any) -> str:
     """Sanitize a message or reply ID, preserving full IDs up to 128 characters."""
     return _sanitize_token(raw, max_chars=MAX_MESSAGE_ID_CHARS)
+
+
+def sanitize_user_id(raw: Any) -> str:
+    """Sanitize a speaker user ID consistently for both <conversation> and <context>."""
+    return _sanitize_token(raw, max_chars=MAX_USER_ID_CHARS)
 
 
 def _encode_transcript_text(text: str) -> str:
@@ -163,7 +169,7 @@ def _format_transcript_header(
     is_bot = bool(entry.get("is_bot"))
     speaker = sanitize_display_name(str(entry.get("user_name") or ""), is_bot=is_bot)
     raw_uid = entry.get("user_id")
-    uid = _sanitize_token(compact_user_id(raw_uid)) if raw_uid not in (None, "") else ""
+    uid = sanitize_user_id(compact_user_id(raw_uid)) if raw_uid not in (None, "") else ""
     speaker_part = f"{speaker} [u:{uid}]" if uid else speaker
 
     parts = [time_str, f"#{mid}", speaker_part]
@@ -186,7 +192,7 @@ def _format_transcript_header(
                 pname = sanitize_display_name(str(entry["reply_to_user_name"]), is_bot=False)
             elif entry.get("reply_to_user_id") not in (None, ""):
                 puid = compact_user_id(entry["reply_to_user_id"])
-                pname = speaker_names.get(puid) or f"[u:{_sanitize_token(puid)}]"
+                pname = speaker_names.get(puid) or f"[u:{sanitize_user_id(puid)}]"
             else:
                 pname = ""
             parts.append(f"↳ #{pid} {pname}" if pname else f"↳ #{pid}")
@@ -201,9 +207,16 @@ def _format_transcript_header(
 
     media = entry.get("media_types") or ()
     if media:
-        clean_media = [sanitize_single_line(str(m), max_chars=40) for m in media if str(m).strip()]
+        clean_media = [
+            escape_conversation_tags(
+                _neutralize_you_tag(sanitize_single_line(_ZERO_WIDTH_CHARS.sub("", str(m)), max_chars=40))
+            )
+            for m in media
+            if str(m).strip()
+        ]
+        clean_media = [m for m in clean_media if m]
         if clean_media:
-            parts.append(f"[{', '.join(escape_conversation_tags(m) for m in clean_media)}]")
+            parts.append(_neutralize_you_tag(f"[{', '.join(clean_media)}]"))
 
     return date_str, time_str, mid, speaker_part, " ".join(parts)
 

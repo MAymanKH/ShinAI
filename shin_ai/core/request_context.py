@@ -29,6 +29,7 @@ class InteractionHistory:
     deleted_ids: frozenset[str] = frozenset()
     extra_entries_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
     fresh_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    live_trigger: UnifiedMessage | None = None
     source: str = "sqlite"
 
     def matches(

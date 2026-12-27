@@ -21,7 +21,11 @@ from shin_ai.data.loader import (
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.services.replies import save_reply
-from shin_ai.utils.context_manager import add_bot_message_to_context_async, valid_reply_parent
+from shin_ai.utils.context_manager import (
+    add_bot_message_to_context_async,
+    same_message_scope,
+    valid_reply_parent,
+)
 from shin_ai.utils.logger_config import content_preview, logger
 
 # ---------------------------------------------------------------------------
@@ -89,7 +93,12 @@ async def execute_text_messages(
         if tag_target is not None:
             target_source = "model"
             candidate = tag_target
-            if platform.uses_integer_message_ids and isinstance(candidate, str) and candidate.isdigit():
+            if (
+                platform.uses_integer_message_ids
+                and isinstance(candidate, str)
+                and candidate.isascii()
+                and candidate.isdecimal()
+            ):
                 candidate = int(candidate)
             reply_to_id = _normalize_reply_target(platform, candidate)
             if reply_to_id is None:
@@ -227,7 +236,8 @@ async def _execute_reaction(
     # otherwise fall back to the triggering message.
     raw_id = action.get("message_id")
     if raw_id is not None:
-        message_id = int(raw_id) if str(raw_id).isdigit() else raw_id
+        raw_id_str = str(raw_id)
+        message_id = int(raw_id_str) if raw_id_str.isascii() and raw_id_str.isdecimal() else raw_id
     else:
         message_id = msg.id
 
@@ -270,10 +280,14 @@ async def _execute_sticker(
         sticker_id = f"{prefix}{sticker_id}"
 
     raw_reply = action.get("reply_to_message_id")
-    reply_to_id = _normalize_reply_target(
-        platform,
-        (int(raw_reply) if str(raw_reply).isdigit() else raw_reply) if raw_reply else default_reply_to_id,
-    )
+    if raw_reply:
+        raw_reply_str = str(raw_reply)
+        reply_candidate = (
+            int(raw_reply_str) if raw_reply_str.isascii() and raw_reply_str.isdecimal() else raw_reply
+        )
+    else:
+        reply_candidate = default_reply_to_id
+    reply_to_id = _normalize_reply_target(platform, reply_candidate)
 
     try:
         sent_id = await platform.send_sticker(msg.chat.id, sticker_id, reply_to_id)
@@ -402,7 +416,13 @@ async def _resolve_mod_target(
     if target_message_id:
         try:
             t_msg = await platform.get_message(msg.chat.id, target_message_id)
-            if t_msg and t_msg.from_user and not t_msg.from_user.is_self:
+            if (
+                t_msg
+                and str(t_msg.id) == str(target_message_id)
+                and same_message_scope(t_msg, msg)
+                and t_msg.from_user
+                and not t_msg.from_user.is_self
+            ):
                 return t_msg.from_user
         except Exception as error:
             logger.debug(
@@ -571,9 +591,9 @@ def _normalize_reply_target(
         return None
 
     if platform.uses_integer_message_ids:
-        if isinstance(reply_to_id, int):
+        if isinstance(reply_to_id, int) and not isinstance(reply_to_id, bool):
             return reply_to_id
-        if isinstance(reply_to_id, str) and reply_to_id.isdigit():
+        if isinstance(reply_to_id, str) and reply_to_id.isascii() and reply_to_id.isdecimal():
             return int(reply_to_id)
         logger.warning(
             "Ignoring non-numeric target id '%s' for platform %s",

@@ -1108,7 +1108,7 @@ async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_
     assert "@foreign" not in preflight_captured["prompt"]
     assert "333" not in preflight_captured["prompt"]
 
-    # 2. Full interaction must mark #11 unavailable without disclosing Foreign anywhere or loading topic 93 media.
+    # 2. Full interaction drops invalid cross-topic embedded parent without disclosing Foreign or loading media.
     observed: dict[str, object] = {}
 
     async def fake_main_provider(*, prompt: str, platform=None, msg=None, **_kwargs):
@@ -1129,7 +1129,6 @@ async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_
     status, reason = await handler._run_interaction(platform, trigger)
     assert (status, reason) == ("skipped", "model_skipped")
     prompt = str(observed["prompt"])
-    assert "↳ #11 (unavailable)" in prompt
     assert "Foreign" not in prompt
     assert "@foreign" not in prompt
     assert "333" not in prompt
@@ -1140,10 +1139,29 @@ async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_
 
     stored = context_manager.buffered_chat_messages("telegram", 1, coordination_scope=scope, thread_id=12)
     assert len(stored) == 1
+    assert stored[0]["reply_to_id"] is None
     assert stored[0]["reply_to_user_id"] is None
     assert "reply_to_user_name" not in stored[0]
 
-    # 3. Wrong-ID embedded parent in same topic is ignored so reply & media resolution fetch the real #11.
+    # 2b. ID-only reply whose remote get_message returns another topic marks #11 unavailable without leaking.
+    id_only_cross_topic = UnifiedMessage(
+        "telegram",
+        13,
+        topic12,
+        alice,
+        text="replying by id to #11",
+        mentioned=True,
+        reply_to_message_id=11,
+        date=_BASE_TS + 3,
+    )
+    status_id_only, reason_id_only = await handler._run_interaction(platform, id_only_cross_topic)
+    assert (status_id_only, reason_id_only) == ("skipped", "model_skipped")
+    id_only_prompt = str(observed["prompt"])
+    assert "↳ #11 (unavailable)" in id_only_prompt
+    assert "Foreign" not in id_only_prompt
+    assert "@foreign" not in id_only_prompt
+
+    # 3. Wrong-ID embedded parent is rejected completely (reply_parent_id returns None); ID-only fetches real #11.
     wrong_id_embedded = UnifiedMessage(
         "telegram",
         99,
@@ -1175,12 +1193,126 @@ async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_
     platform.get_message = AsyncMock(side_effect=lambda _cid, mid: real_parent if mid == 11 else None)
     platform.download_media = AsyncMock(return_value=b"real-bytes")
 
-    chain = await replies_service.resolve_reply_chain(wrong_id_trigger, platform)
+    wrong_chain = await replies_service.resolve_reply_chain(wrong_id_trigger, platform)
+    assert wrong_chain.ancestors == []
+    assert await media_service.load_chat_images(platform, wrong_id_trigger) == []
+
+    id_only_valid_trigger = UnifiedMessage(
+        "telegram",
+        16,
+        topic12,
+        alice,
+        text="check real #11 by id",
+        reply_to_message_id=11,
+        date=_BASE_TS + 6,
+    )
+    chain = await replies_service.resolve_reply_chain(id_only_valid_trigger, platform)
     assert [anc["msg_id"] for anc in chain.ancestors] == [11]
     assert chain.ancestors[0]["user_name"] == "Real"
     assert chain.unavailable_ids == set()
 
-    images = await media_service.load_chat_images(platform, wrong_id_trigger)
+    images = await media_service.load_chat_images(platform, id_only_valid_trigger)
     assert len(images) == 1
     assert images[0]["position"] == "Message ID 11"
     assert images[0]["bytes"] == b"real-bytes"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_discord_live_fetch_does_not_resurrect_deleted_parent_and_uses_live_trigger(
+    monkeypatch,
+) -> None:
+    from shin_ai.platforms.models import UnifiedMedia
+    from shin_ai.services import media as media_service
+
+    chat = UnifiedChat(559, "general", "GROUP")
+    alice = UnifiedUser(42, "alex", "Alex", False)
+    ghost = UnifiedUser(99, "ghost", "Ghost", False)
+
+    # Stale queued trigger carries an inline deleted parent (with photo) and old text.
+    stale_deleted_parent = UnifiedMessage(
+        "discord",
+        10,
+        chat,
+        ghost,
+        text="secret deleted parent",
+        photo=UnifiedMedia("PHOTO", "stale-deleted-photo"),
+        date=_BASE_TS + 10,
+    )
+    stale_queued_trigger = UnifiedMessage(
+        "discord",
+        11,
+        chat,
+        alice,
+        text="stale queued text",
+        mentioned=True,
+        reply_to_message_id=10,
+        reply_to_message=stale_deleted_parent,
+        date=_BASE_TS + 11,
+    )
+
+    # Live fetch sees edited trigger #11 with reference to #10 (resolved=None) and NO #10 in channel history.
+    live_trigger_native = _dc_native(11, "edited live text", channel_id=559, ts=_BASE_TS + 11)
+    live_trigger_native.reference = SimpleNamespace(message_id=10, resolved=None)
+
+    async def live_history(*, limit: int, before=None):
+        yield live_trigger_native
+
+    platform = _make_discord_platform(SimpleNamespace(id=559, history=live_history), token="dc-stale-token")
+    platform.get_message = AsyncMock(return_value=None)
+    platform.download_media = AsyncMock(side_effect=AssertionError("must not download deleted parent media"))
+
+    observed: dict[str, object] = {}
+
+    async def fake_provider(*, prompt: str, platform=None, msg=None, **_kwargs):
+        observed["prompt"] = prompt
+        observed["msg_text"] = msg.text
+        observed["images"] = await media_service.load_chat_images(platform, msg)
+        return "[SKIP]", []
+
+    for name in ("check_rate_limit_shared", "check_group_rate_limit_shared"):
+        monkeypatch.setattr(handler, name, AsyncMock(return_value=True))
+    monkeypatch.setattr(handler, "call_ai_provider", fake_provider)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
+
+    status, reason = await handler._run_interaction(platform, stale_queued_trigger)
+    assert (status, reason) == ("skipped", "model_skipped")
+    prompt = str(observed["prompt"])
+    assert "edited live text" in prompt
+    assert "stale queued text" not in prompt
+    assert observed["msg_text"] == "edited live text"
+    assert "↳ #10 (unavailable)" in prompt
+    assert "secret deleted parent" not in prompt
+    assert "@ghost" not in prompt
+    assert observed["images"] == []
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_telegram_live_fetch_keeps_old_messages_in_memory_without_persisting_to_sqlite() -> None:
+    chat = UnifiedChat(-10095, "Quiet Group", "SUPERGROUP")
+    alex = UnifiedUser(10, "alex", "Alex", False)
+    ten_days = 10 * 24 * 3600
+
+    old_native = _tg_native(1, "ten days ago message", chat_id=-10095, ts=_BASE_TS - ten_days)
+    recent_native = _tg_native(2, "recent message", chat_id=-10095, ts=_BASE_TS - 60)
+
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[old_native, recent_native]))
+    platform = TelegramPlatform(client)
+    scope = platform.coordination_scope
+
+    trigger = UnifiedMessage("telegram", 3, chat, alex, text="wake up", date=_BASE_TS)
+    await context_manager.add_message_to_context_async(trigger, coordination_scope=scope)
+
+    history = await interaction_history.acquire_interaction_history(platform, trigger)
+    assert [m["msg_id"] for m in history.entries] == [1, 2, 3]
+    assert history.entries[0]["text"] == "ten days ago message"
+
+    # Refreshing SQLite mid-interaction preserves the in-memory >7d live message.
+    await interaction_history.refresh_persisted_history(platform, trigger, history)
+    assert [m["msg_id"] for m in history.entries] == [1, 2, 3]
+
+    # SQLite disk retention still excludes the >7d message!
+    persisted = context_manager.buffered_chat_messages("telegram", -10095, coordination_scope=scope)
+    assert [m["msg_id"] for m in persisted] == [2, 3]

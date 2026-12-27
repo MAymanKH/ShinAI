@@ -18,6 +18,8 @@ from shin_ai.core.transcript import (
     sanitize_display_name,
     sanitize_message_id,
     sanitize_single_line,
+    sanitize_user_id,
+    user_id_local_part,
 )
 from shin_ai.data.loader import (
     PERSONALITY,
@@ -238,11 +240,11 @@ def build_context_block(
     known_people: list[str] = []
     seen_uids: set[str] = set()
     for person in participants:
-        uid = sanitize_single_line(str(person.get("user_id") or ""), max_chars=64).replace(" ", "_")
+        uid = sanitize_user_id(person.get("user_id") or "")
         if not uid or uid in seen_uids:
             continue
         username = sanitize_single_line(str(person.get("username") or ""), max_chars=64).lstrip("@")
-        if username == uid:
+        if username in {uid, user_id_local_part(uid)}:
             username = ""
         preferred = sanitize_single_line(str(person.get("preferred_name") or ""), max_chars=64)
         if not username and not preferred:

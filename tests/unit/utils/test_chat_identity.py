@@ -23,10 +23,12 @@ class TestNormalizeChatId:
             ("201234567890@s.whatsapp.net", "201234567890@s.whatsapp.net"),
             # Device suffixes address the same conversation.
             ("201234567890:12@s.whatsapp.net", "201234567890@s.whatsapp.net"),
-            ("201234567890:3", "201234567890"),
-            ("201234567890", "201234567890"),
+            ("201234567890:3", "201234567890@s.whatsapp.net"),
+            ("201234567890", "201234567890@s.whatsapp.net"),
+            (201234567890, "201234567890@s.whatsapp.net"),
             ("120363000000000000@G.US", "120363000000000000@g.us"),
             ("  201234567890:5@s.whatsapp.net  ", "201234567890@s.whatsapp.net"),
+            ("non-numeric-id", "non-numeric-id"),
         ],
     )
     def test_whatsapp_ids_are_canonicalised(self, chat_id, expected) -> None:
@@ -35,6 +37,8 @@ class TestNormalizeChatId:
     def test_device_variants_collapse_to_one_identity(self) -> None:
         """The bug this module prevents: one chat split across two buckets."""
         variants = [
+            "201234567890",
+            "201234567890:3",
             "201234567890@s.whatsapp.net",
             "201234567890:12@s.whatsapp.net",
             "201234567890:99@S.WHATSAPP.NET",
