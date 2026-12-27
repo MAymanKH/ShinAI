@@ -64,7 +64,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Media | `services/media.py` | Tools load attachments from the current chat and cap the bytes they retain |
 | Embeddings | `services/embeddings.py` | One lazy model per process with bounded priority concurrency, per-interaction query dedup, and optional CPU thread cap |
 | Audio | `services/audio_transcriber.py`, `services/transcription_backends.py` | Downloads are bounded and cached; Gemini -> Groq -> local Whisper fallback; local Whisper runs in a reclaimable child process |
-| Short context store | `utils/context_manager.py` | Bounded credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store offloaded to a single worker thread, plus scoped history search |
+| Short context store | `services/history_store.py` | Bounded credential-, chat-, and topic-scoped SQLite WAL (or `:memory:`) store offloaded to a single worker thread and closed by `core/lifecycle.py` (`utils/context_manager.py` owns entry helpers and scoped history search) |
 | Interaction history | `core/interaction_history.py` | Single-snapshot history acquisition per interaction, fresh-over-stale merging, conditional refresh, and relevant `<context>` participant selection |
 | Transcript rendering | `core/transcript.py` | Pure chronological `<conversation>` selection, budget fitting, tag/newline escaping, and `[YOU]` spoofing protection |
 | Cross-instance state | `coordination/` | Atomic, namespaced, expiring state; no platform secret is stored |
@@ -94,19 +94,22 @@ Recent history retrieval is platform-specific and shared across the interaction
 (transcript, reply resolution, `search_chat_history`, and media tools) without
 refetching per tool:
 
-- **Discord** fetches live channel history (up to 100 messages) on each
-  interaction with no ongoing SQLite recording by default, keeping the normal
-  history snapshot capped at 100 entries and gracefully falling back to the
-  trigger and inline reply on failure.
-- **Telegram** fetches up to 100 preceding IDs on demand per interaction and
-  reconciles them against the bounded SQLite WAL store in one step (fresh
-  fetches overwrite stale saved duplicates without resetting `recorded_at` or
-  reviving expired rows, and prune only explicit matching empty/tombstone IDs
+- **Discord** fetches live channel history (up to `runtime.context.messages_per_chat`,
+  default 100) on each interaction without recording ongoing history to SQLite,
+  keeping the normal history snapshot bounded to `messages_per_chat` entries and
+  gracefully falling back to the trigger and inline reply on failure.
+- **Telegram** fetches preceding IDs on demand per interaction (up to
+  `runtime.context.messages_per_chat`, capped at Telegram's 200-ID single-call
+  limit) and reconciles them against the bounded SQLite WAL store in one step
+  (fresh fetches overwrite stale saved duplicates without resetting `recorded_at`
+  or reviving expired rows, and prune only explicit matching empty/tombstone IDs
   while preserving forum topics, valid fallback history, and newer live
-  arrivals). Confirmed deletions stay unavailable across inline quotes, reply
-  resolution, history search, and media tools. If SQLite is unwritable, fresh
-  results still merge over stale local rows in memory; on fetch failure, the
-  handler falls back to SQLite.
+  arrivals; freshly fetched messages older than `retention_seconds` stay visible
+  in the in-memory interaction snapshot without being persisted to SQLite).
+  Confirmed deletions stay unavailable across inline quotes, reply resolution,
+  history search, and media tools. If SQLite is unwritable, fresh results still
+  merge over stale local rows in memory; on fetch failure, the handler falls
+  back to SQLite.
 - **WhatsApp** uses the bounded local SQLite WAL store plus `HistorySyncEv`.
 
 Persisted history reloads after initial acquisition only when intervening async

@@ -93,7 +93,7 @@ def test_parse_config_reads_runtime_coordination_and_logging(tmp_path) -> None:
             "logging": {"debug": True, "file": None, "content_preview_chars": 80},
             "runtime": {
                 "max_concurrent_interactions": 12,
-                "context": {"max_chats": 250, "ttl_seconds": 60},
+                "context": {"max_chats": 250},
             },
             "coordination": {
                 "backend": "sqlite",

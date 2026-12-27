@@ -311,11 +311,11 @@ The bot responds when:
  
   ## Capabilities & Technical Deep Dive
 
-ShinAI combines conversational intelligence, platform integrations, RAG (Retrieval-Augmented Generation), and real-time execution tools into a unified agent. Below is a detailed view of its core capabilities and inner architecture.
+ShinAI combines conversational intelligence, platform integrations, on-demand memory/history tools, and real-time execution tools into a unified agent. Below is a detailed view of its core capabilities and inner architecture.
 
 ### Architecture Overview
 
-ShinAI uses a **Retrieval-Augmented Generation (RAG)** architecture to create contextually-aware responses. Rather than relying solely on the AI model's training data, the bot retrieves relevant information from multiple sources before generating a response.
+ShinAI builds a compact recent-conversation prompt (`<conversation>` and `<context>`) for each interaction and exposes tools for on-demand long-term memory lookup, recent chat history search, web search, media inspection, and platform actions during generation.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -366,7 +366,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `moderate_user` | `action`, `target_username`, `target_message_id` | Restricts or manages group members | kick (all ✅), ban/unban/mute/unmute (Telegram & Discord ✅), add (Telegram ✅) |
 | `pin_group_message`, `unpin_group_message` | `message_id` | Pins or unpins a message in the current group or channel | Telegram, Discord |
 | `rename_group` | `title` | Renames the current group or Discord channel | Telegram, Discord, WhatsApp |
-| `search_chat_history` | `query` or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or reads a retained message by ID | All platforms |
+| `search_chat_history` | `query`, `media_type`, or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or attachments, or reads a retained message by ID | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with native vision or an eligible Gemini provider |
 | `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
@@ -441,12 +441,13 @@ type and returns message IDs, senders, timestamps, and snippets. Pass a
 
 History retrieval is platform-specific and shared across prompt assembly, reply
 resolution, history search, and media tools:
-- **Discord** fetches live channel history (up to 100 messages) on each
-  interaction with no ongoing SQLite recording by default, falling back to the
-  trigger and inline reply on lookup failure.
-- **Telegram** fetches up to 100 preceding message IDs on demand per interaction
-  and reconciles them with `data/chat_context.sqlite3` (fresh fetches win over
-  stale saved duplicates without resetting `recorded_at`, and prune only
+- **Discord** fetches live channel history (up to `runtime.context.messages_per_chat`,
+  default 100) on each interaction without recording ongoing history to SQLite,
+  falling back to the trigger and inline reply on lookup failure.
+- **Telegram** fetches preceding message IDs on demand per interaction (up to
+  `runtime.context.messages_per_chat`, capped at Telegram's 200-ID single-call
+  limit) and reconciles them with `data/chat_context.sqlite3` (fresh fetches win
+  over stale saved duplicates without resetting `recorded_at`, and prune only
   explicit empty/tombstone IDs while keeping forum topics, valid fallback
   history, and recent live arrivals), falling back to SQLite on failure.
 - **WhatsApp** uses bounded local SQLite persistence (`data/chat_context.sqlite3`)

@@ -519,7 +519,7 @@ async def test_telegram_multipart_response_stays_in_original_topic(monkeypatch) 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_discord_interaction_shares_100_live_messages_across_tools_with_strict_scoping(
-    monkeypatch,
+    monkeypatch, override_settings
 ) -> None:
     import json
 
@@ -634,13 +634,7 @@ async def test_discord_interaction_shares_100_live_messages_across_tools_with_st
             return platform.to_unified_message(native)
 
     monkeypatch.setattr(discord_chat, "DiscordPlatform", _FakeDiscordPlatform)
-    monkeypatch.setattr(
-        discord_chat,
-        "get_settings",
-        lambda: SimpleNamespace(
-            platform=SimpleNamespace(discord_enabled=True, discord_configured=True, discord_bot_token="tok")
-        ),
-    )
+    override_settings(discord_chat, "platform", discord_enabled=True, discord_bot_token="tok")
     monkeypatch.setattr(discord_chat, "should_respond_to_message", AsyncMock(return_value=False))
     assert discord_chat.register() is not None
     await events["on_message"](_dc_native(101, "ambient chatter", channel_id=888, ts=_BASE_TS + 101))

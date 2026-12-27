@@ -170,7 +170,7 @@ runtime:
   shutdown_grace_seconds: 30
   # Never let a stuck platform presence request hold response cleanup forever.
   typing_action_timeout_seconds: 2
-  # Seconds per platform lookup or automatic style, social, or memory retrieval stage.
+  # Seconds per on-demand platform history or reply-chain lookup.
   context_lookup_timeout_seconds: 5
   # Bounded background queue for post-response long-term memory persistence.
   memory_save_queue_size: 256
@@ -183,7 +183,7 @@ runtime:
   media_download_timeout_seconds: 15
   context:
     max_chats: 2000
-    # Max recent messages retained and searchable per chat/topic (also caps on-demand fetch size).
+    # Max recent messages retained and searchable per chat/topic (sets on-demand fetch size; Telegram single-call lookups cap at 200 IDs).
     messages_per_chat: 100
     # Max recent messages shown automatically in <conversation> (including trigger, plus missing reply ancestors).
     prompt_messages: 30
