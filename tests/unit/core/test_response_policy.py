@@ -211,3 +211,29 @@ def test_normal_chat_text_and_brackets_are_not_falsely_stripped() -> None:
         decision = parse_model_response(text, has_actions=False)
         assert decision.messages == ((text, None),), text
         assert decision.stripped_leaked_tags == 0, text
+
+
+def test_backticked_mentions_are_unwrapped_without_touching_code_blocks() -> None:
+    tg = parse_model_response(
+        "من ساعة ما اتولدنا يا برعي، الأجهزة بتهتم بصحتها برضه ولا إيه يا بابا `@MAymanKH`",
+        has_actions=False,
+    )
+    assert tg.messages == (
+        ("من ساعة ما اتولدنا يا برعي، الأجهزة بتهتم بصحتها برضه ولا إيه يا بابا @MAymanKH", None),
+    )
+
+    for raw, expected in (
+        ("hey ``@MAymanKH``", "hey @MAymanKH"),
+        ("ping `<@1081351186>` and `<@!1081351186>`", "ping <@1081351186> and <@!1081351186>"),
+        ("ping `@201234567890` and `@Nora`", "ping @201234567890 and @Nora"),
+        ("ping `@45776516415716@lid`", "ping @45776516415716@lid"),
+        ("ping `@أحمد`", "ping @أحمد"),
+        ('use `@app.route("/")` here', 'use `@app.route("/")` here'),
+        ("mail `user@example.com`", "mail `user@example.com`"),
+        (
+            "```python\n@dataclass\nclass A:\n    pass\n```\nhey `@MAymanKH`",
+            "```python\n@dataclass\nclass A:\n    pass\n```\nhey @MAymanKH",
+        ),
+    ):
+        decision = parse_model_response(raw, has_actions=False)
+        assert decision.messages == ((expected, None),), raw

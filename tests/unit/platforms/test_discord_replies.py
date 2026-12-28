@@ -101,3 +101,43 @@ async def test_moderation_lookup_ignores_display_name_collisions(discord_sender)
     assert user and user.id == real.id
     guild.query_members.return_value = [impostor]
     assert await platform.get_user_by_username("alex") is None
+
+
+@pytest.mark.asyncio
+async def test_discord_unwraps_backticked_and_uid_prefixed_mentions_on_send(discord_sender):
+    platform, send = discord_sender
+    send.return_value = SimpleNamespace(id=101, reference=None)
+
+    await platform.send_message(
+        5,
+        "hey `<@1081351186>` and `<@u:987654321>`\n```\n<@u:111111111>\n```",
+    )
+    assert send.await_args.kwargs["content"] == (
+        "hey <@1081351186> and <@987654321>\n```\n<@u:111111111>\n```"
+    )
+
+
+def test_discord_recognizes_bot_mentions_even_when_backticked_or_unpopulated():
+    from datetime import UTC, datetime
+
+    platform = DiscordPlatform.__new__(DiscordPlatform)
+    platform.client = SimpleNamespace(user=SimpleNamespace(id=999))
+    platform.token = "test"
+
+    def make_msg(content: str, mentions: list | None = None):
+        return SimpleNamespace(
+            id=10,
+            channel=SimpleNamespace(id=5, name="general"),
+            guild=SimpleNamespace(id=1, name="Server"),
+            author=SimpleNamespace(id=42, name="alex", display_name="Alex"),
+            content=content,
+            created_at=datetime(2026, 12, 28, 12, 0, tzinfo=UTC),
+            mentions=mentions or [],
+            reference=None,
+            attachments=[],
+            stickers=[],
+        )
+
+    assert platform.to_unified_message(make_msg("hey `<@999>`")).mentioned is True
+    assert platform.to_unified_message(make_msg("hey <@!999>")).mentioned is True
+    assert platform.to_unified_message(make_msg("hey <@12345>")).mentioned is False

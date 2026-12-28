@@ -7,16 +7,17 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import RLock
 
+from shin_ai.core.response_policy import unwrap_backticked_mentions
 from shin_ai.platforms.models import UnifiedUser
 from shin_ai.platforms.whatsapp_helpers import extract_local_user_id, normalize_jid_identity
 
-# Matches @+201234567890, @201234567890, @201234567890@s.whatsapp.net, @45776516415716@lid,
+# Matches @+201234567890, @201234567890, @u:201234567890, @201234567890@s.whatsapp.net, @45776516415716@lid,
 # or @DisplayName (without matching inside emails like foo@example.com or foo@123456.com).
 _NUMERIC_MENTION_RE = re.compile(
-    r"(?<![\w.])@\+?(\d{5,20})(?:@(s\.whatsapp\.net|lid))?(?![\w.])",
+    r"(?<![\w.])@(?:u:)?\+?(\d{5,20})(?:@(s\.whatsapp\.net|lid))?(?![\w.])",
     re.IGNORECASE,
 )
-_NAME_MENTION_RE = re.compile(r"(?<![\w.])@([^\s@.,!?;:()\[\]{}\"'«»]+)")
+_NAME_MENTION_RE = re.compile(r"(?<![\w.])@([^\s@`.,!?;:()\[\]{}\"'«»]+)")
 
 
 def _is_digits_only(value: str | None) -> bool:
@@ -321,10 +322,11 @@ def contains_bot_text_mention(text: str, bot_tokens: set[str]) -> bool:
         return False
     lowered = text.lower()
     for token in bot_tokens:
-        clean = token.strip().lstrip("@").lower()
+        clean = token.strip().lstrip("@").lstrip("+").lower()
         if not clean:
             continue
-        if re.search(rf"(?<![\w.])@{re.escape(clean)}(?![\w.])", lowered):
+        prefix = r"@\+?" if clean.isdigit() else r"@"
+        if re.search(rf"(?<![\w.]){prefix}{re.escape(clean)}(?![\w.])", lowered):
             return True
     return False
 
@@ -347,6 +349,7 @@ def prepare_outgoing_mentions(
     if not text or "@" not in text:
         return text, []
 
+    text = unwrap_backticked_mentions(text)
     group_mode = directory.get_chat_mode(chat_id)
     mentioned_jids: list[str] = []
 

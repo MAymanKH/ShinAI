@@ -277,9 +277,30 @@ def test_outgoing_mentions_ignore_emails_short_numbers_and_ambiguous_names() -> 
 def test_bot_text_mention_uses_token_boundaries() -> None:
     bot_tokens = {"201000000000", "98765432101234"}
     assert contains_bot_text_mention("hey @201000000000!", bot_tokens) is True
+    assert contains_bot_text_mention("hey `@201000000000`!", bot_tokens) is True
+    assert contains_bot_text_mention("hey @+201000000000!", bot_tokens) is True
     assert contains_bot_text_mention("hey @98765432101234?", bot_tokens) is True
     assert contains_bot_text_mention("hey @201000000000999", bot_tokens) is False
     assert contains_bot_text_mention("contact a@201000000000.com", bot_tokens) is False
+
+
+@pytest.mark.asyncio
+async def test_outgoing_backticked_and_uid_prefixed_mentions_resolve_cleanly() -> None:
+    platform, sent = _make_platform(group_info=_lid_group_info())
+    incoming = _group_event(msg_id="WA-30", text="ping")
+    unified = await platform.ingest_event_message(incoming)
+
+    await platform.send_message(
+        unified.chat.id,
+        "hey `@201234567890`, `@Nora`, and `@u:201234567890`",
+    )
+    _, outgoing = sent[-1]
+    assert isinstance(outgoing, WaMessage)
+    assert outgoing.extendedTextMessage.text == "hey @45776516415716, @11223344556677, and @45776516415716"
+    assert list(outgoing.extendedTextMessage.contextInfo.mentionedJID) == [
+        "45776516415716@lid",
+        "11223344556677@lid",
+    ]
 
 
 @pytest.mark.asyncio

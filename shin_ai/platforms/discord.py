@@ -1,8 +1,10 @@
 import asyncio
+import re
 
 import discord
 import httpx
 
+from shin_ai.core.response_policy import unwrap_backticked_mentions
 from shin_ai.platforms.base import (
     HistoryFetchResult,
     HistoryLookupError,
@@ -21,6 +23,20 @@ from shin_ai.settings import get_settings
 from shin_ai.utils.logger_config import logger
 
 _IMAGE_FILENAME_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+_FENCED_CODE_BLOCK_RE = re.compile(r"(```[\s\S]*?```)")
+_DISCORD_UID_MENTION_RE = re.compile(r"<@(!?)u:(\d{5,25})>", re.IGNORECASE)
+
+
+def _format_outgoing_discord_mentions(text: str) -> str:
+    if not text or "@" not in text:
+        return text
+    unwrapped = unwrap_backticked_mentions(text)
+    if "<@" not in unwrapped:
+        return unwrapped
+    segments = _FENCED_CODE_BLOCK_RE.split(unwrapped)
+    for index in range(0, len(segments), 2):
+        segments[index] = _DISCORD_UID_MENTION_RE.sub(r"<@\1\2>", segments[index])
+    return "".join(segments)
 
 
 class DiscordPlatform(PlatformAdapter):
@@ -123,6 +139,7 @@ class DiscordPlatform(PlatformAdapter):
     async def send_message_with_target(
         self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
     ) -> tuple[int, int | None]:
+        text = _format_outgoing_discord_mentions(text)
         channel = self.client.get_channel(int(chat_id)) or await self.client.fetch_channel(int(chat_id))
 
         if not reply_to_message_id:
@@ -440,7 +457,14 @@ class DiscordPlatform(PlatformAdapter):
             native_msg=msg,
         )
 
-        if self.client.user and any(user.id == self.client.user.id for user in msg.mentions):
+        bot_user = getattr(getattr(self, "client", None), "user", None)
+        bot_id = getattr(bot_user, "id", None)
+        content_text = msg.content or ""
+        if bot_id is not None and (
+            any(user.id == bot_id for user in msg.mentions)
+            or f"<@{bot_id}>" in content_text
+            or f"<@!{bot_id}>" in content_text
+        ):
             unified_msg.mentioned = True
 
         if msg.reference and msg.reference.message_id:

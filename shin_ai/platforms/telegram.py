@@ -1,9 +1,11 @@
+import re
 from contextlib import aclosing
 
 import httpx
 from pyrogram import Client, enums
 from pyrogram.types import ChatPermissions, Message
 
+from shin_ai.core.response_policy import unwrap_backticked_mentions
 from shin_ai.platforms.base import (
     HistoryFetchResult,
     HistoryLookupError,
@@ -23,6 +25,14 @@ from shin_ai.utils.chat_identity import normalize_thread_id
 from shin_ai.utils.logger_config import logger
 
 _TELEGRAM_MAX_GET_MESSAGES_IDS = 200
+
+
+def _slice_utf16(text: str, offset: int, length: int) -> str:
+    if not text or offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    chunk = encoded[offset * 2 : (offset + length) * 2]
+    return chunk.decode("utf-16-le", errors="ignore")
 
 
 class TelegramPlatform(PlatformAdapter):
@@ -115,6 +125,7 @@ class TelegramPlatform(PlatformAdapter):
     async def send_message(
         self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
     ) -> int | str:
+        text = unwrap_backticked_mentions(text)
         if reply_to_message_id:
             msg = await self.client.send_message(
                 int(chat_id), text, reply_to_message_id=int(reply_to_message_id)
@@ -126,6 +137,7 @@ class TelegramPlatform(PlatformAdapter):
     async def send_thread_message(
         self, chat_id: int | str, thread_id: int | str, text: str, reply_to_message_id: int | str | None
     ) -> int | str:
+        text = unwrap_backticked_mentions(text)
         sent = await self.client.send_message(
             int(chat_id),
             text,
@@ -450,7 +462,11 @@ class TelegramPlatform(PlatformAdapter):
                 size_bytes=getattr(msg.document, "file_size", None),
             )
 
-        # Handle entities
+        # Handle entities and bot mention recognition (including caption and backticked mentions).
+        bot_user = getattr(self, "_bot_user", None) or getattr(getattr(self, "client", None), "me", None)
+        bot_id = getattr(bot_user, "id", None)
+        bot_username = (getattr(bot_user, "username", None) or "").strip().lstrip("@").lower()
+
         def convert_entities(entities, source):
             res = []
             for e in entities:
@@ -458,13 +474,20 @@ class TelegramPlatform(PlatformAdapter):
                     type=str(e.type).replace("MessageEntityType.", ""), offset=e.offset, length=e.length
                 )
                 if e.user:
+                    is_self = bool(e.user.is_self) or (bot_id is not None and e.user.id == bot_id)
                     ent.user = UnifiedUser(
                         id=e.user.id,
                         username=e.user.username,
                         first_name=e.user.first_name or "",
-                        is_self=e.user.is_self,
+                        is_self=is_self,
                         last_name=getattr(e.user, "last_name", None),
                     )
+                    if is_self and ent.type in {"MENTION", "TEXT_MENTION"}:
+                        unified_msg.mentioned = True
+                elif ent.type == "MENTION" and bot_username:
+                    handle = _slice_utf16(source or "", ent.offset, ent.length).strip().lstrip("@").lower()
+                    if handle == bot_username:
+                        unified_msg.mentioned = True
                 res.append(ent)
             return res
 
@@ -472,5 +495,12 @@ class TelegramPlatform(PlatformAdapter):
             unified_msg.entities = convert_entities(msg.entities, msg.text)
         if msg.caption_entities:
             unified_msg.caption_entities = convert_entities(msg.caption_entities, msg.caption)
+
+        if not unified_msg.mentioned and bot_username:
+            bot_mention_re = re.compile(rf"(?<![\w.])@{re.escape(bot_username)}(?![\w.])", re.IGNORECASE)
+            for candidate_text in (msg.text, msg.caption):
+                if candidate_text and bot_mention_re.search(candidate_text):
+                    unified_msg.mentioned = True
+                    break
 
         return unified_msg

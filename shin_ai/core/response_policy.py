@@ -110,6 +110,16 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _CLOSING_PUNCTUATION = frozenset(".,!?;:،؛)]}")
+_FENCED_CODE_BLOCK_PATTERN = re.compile(r"(```[\s\S]*?```)")
+_BACKTICKED_MENTION_PATTERN = re.compile(
+    r"(?<!`)(`{1,2})[ \t]*("
+    r"<@!?u?:?\d{5,25}>"
+    r"|@(?:u:)?\+?\d{5,20}(?:@(?:s\.whatsapp\.net|lid))?"
+    r"|@[A-Za-z0-9_]{3,64}"
+    r"|@[^\s@`.,!?;:()\[\]{}\"'«»<>/\\=+*#~^|]{2,64}"
+    r")[ \t]*\1(?!`)",
+    re.IGNORECASE,
+)
 _TRIVIAL_LAUGH_PATTERN = re.compile(
     r"^[هح\s]+$"
     r"|^h[ha]+$"
@@ -145,6 +155,7 @@ def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
         clean_text, stripped = _strip_leaked_action_tags(text)
         stripped_leaked_tags += stripped
         if clean_text:
+            clean_text = unwrap_backticked_mentions(clean_text)
             messages.append((clean_text, target))
 
     filtered_count = 0
@@ -242,6 +253,16 @@ def _parse_reply_to_tag(text: str) -> tuple[str | None, str]:
 
     cleaned, _ = _strip_pattern(remaining, _INLINE_REPLY_TO_TAG_PATTERN, on_match=_on_inline_match)
     return target, cleaned
+
+
+def unwrap_backticked_mentions(text: str) -> str:
+    """Remove inline code backticks wrapping bare mentions while leaving fenced code blocks intact."""
+    if not text or "`" not in text or "@" not in text:
+        return text
+    segments = _FENCED_CODE_BLOCK_PATTERN.split(text)
+    for index in range(0, len(segments), 2):
+        segments[index] = _BACKTICKED_MENTION_PATTERN.sub(r"\2", segments[index])
+    return "".join(segments)
 
 
 def _strip_leaked_action_tags(text: str) -> tuple[str, int]:
