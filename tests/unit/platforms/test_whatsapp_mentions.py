@@ -338,13 +338,6 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
         entity.user for entity in ask_msg.entities if entity.user is not None and not entity.user.is_self
     ]
     assert mentioned_omar
-    assert (
-        social.resolve_preferred_name(
-            username=mentioned_omar[0].username,
-            platform="whatsapp",
-        )
-        == "عمور"
-    )
     participants = collect_context_participants(ask_msg)
     omar_entry = next(p for p in participants if p["user_id"] == "201234567890")
     assert omar_entry["preferred_name"] == "عمور"

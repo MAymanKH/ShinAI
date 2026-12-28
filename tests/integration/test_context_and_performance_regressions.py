@@ -304,8 +304,8 @@ def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
     )
     omar = UnifiedUser(20, "omar_tg", "Omar", False)
     stranger = UnifiedUser(10, "stranger", "Stranger", False)
-    assert social.resolve_preferred_name(username=omar.username, platform="telegram") == "عمور"
-    assert social.resolve_preferred_name(username=stranger.username, platform="telegram") is None
+    assert social.resolve_member(username=omar.username, platform="telegram")["preferred_name"] == "عمور"
+    assert social.resolve_member(username=stranger.username, platform="telegram") is None
 
 
 @pytest.mark.integration
@@ -598,16 +598,28 @@ async def test_failed_background_write_does_not_report_success(monkeypatch, capl
 
 
 @pytest.mark.asyncio
-async def test_prompt_makes_no_member_status_requests_while_preserving_preferred_names(monkeypatch):
+@pytest.mark.parametrize("platform_name", ["telegram", "discord", "whatsapp"])
+async def test_prompt_binds_respect_overrides_to_verified_accounts(platform_name, monkeypatch):
     monkeypatch.setattr(
         social,
         "MEMBERS",
         {
             "ada": {
                 "telegram_username": "ada",
+                "discord_username": "ada_dc",
+                "whatsapp_username": "15555550101",
                 "names": ["Ada"],
                 "preferred_name": "Ada Preferred",
                 "role": "Designer",
+                "respect_override": True,
+            },
+            "sam": {
+                "telegram_username": "sam",
+                "discord_username": "sam_dc",
+                "whatsapp_username": "15555550102",
+                "names": ["Sam"],
+                "preferred_name": "Sam Preferred",
+                "respect_override": True,
             },
         },
     )
@@ -619,28 +631,60 @@ async def test_prompt_makes_no_member_status_requests_while_preserving_preferred
     monkeypatch.setattr(handler, "call_ai_provider", provider)
     status_lookup = AsyncMock(side_effect=AssertionError("prompt building must never query member status"))
     platform = SimpleNamespace(
-        platform_name="telegram",
-        coordination_scope="telegram:nostatus",
+        platform_name=platform_name,
+        coordination_scope=f"{platform_name}:respect",
         persists_chat_history=True,
-        uses_integer_message_ids=True,
+        uses_integer_message_ids=platform_name != "whatsapp",
         fetch_interaction_history=AsyncMock(return_value=None),
         get_chat_member_status=status_lookup,
     )
     chat = UnifiedChat(1, "Design Group", "GROUP")
-    user = UnifiedUser(2, "ada", "Ada", False)
-    context_manager.add_message_to_context(
-        UnifiedMessage("telegram", 1, chat, user, text="the previous turn"),
-        coordination_scope=platform.coordination_scope,
-    )
-    trigger1 = UnifiedMessage("telegram", 2, chat, user, text="first question", mentioned=True)
-    trigger2 = UnifiedMessage("telegram", 3, chat, user, text="second question", mentioned=True)
-    await handler._run_interaction(platform, trigger1)
-    await handler._run_interaction(platform, trigger2)
+    if platform_name == "whatsapp":
+        ada = UnifiedUser("15555550101@s.whatsapp.net", None, "Ada", False)
+        sam = UnifiedUser("15555550102@s.whatsapp.net", None, "Sam", False)
+        lookalike = UnifiedUser("15555550101@lid", "15555550101", "Ada", False)
+    else:
+        suffix = "_dc" if platform_name == "discord" else ""
+        ada = UnifiedUser(2, f"ada{suffix}", "Ada", False)
+        sam = UnifiedUser(3, f"sam{suffix}", "Sam", False)
+        lookalike = UnifiedUser(4, "unknown", "Ada", False)
+
+    now = datetime.now(UTC).timestamp()
+    for index, user in enumerate((ada, sam, lookalike), start=1):
+        msg = UnifiedMessage(platform_name, index, chat, user, text="hey", date=now, mentioned=True)
+        await handler._run_interaction(platform, msg)
+        context_manager.add_message_to_context(
+            msg,
+            coordination_scope=platform.coordination_scope,
+            uses_integer_message_ids=platform.uses_integer_message_ids,
+        )
 
     status_lookup.assert_not_awaited()
-    prompt = provider.await_args.kwargs["prompt"]
-    assert "the previous turn" in prompt
-    assert "Ada Preferred" in prompt
-    assert "@ada" in prompt
-    assert "[status:" not in prompt
-    assert "ADMINISTRATOR" not in prompt
+    ada_call, sam_call, lookalike_call = (call.kwargs for call in provider.await_args_list)
+    for call, user, preferred in (
+        (ada_call, ada, "Ada Preferred"),
+        (sam_call, sam, "Sam Preferred"),
+    ):
+        uid = str(user.id).removesuffix("@s.whatsapp.net")
+        context = call["prompt"].split("<context>\n", 1)[1]
+        sender_line = next((line for line in context.splitlines() if line.startswith("Trigger sender:")), "")
+        assert f"[u:{uid}]" in sender_line
+        assert f'preferred: "{preferred}"' in sender_line
+        if user.username:
+            assert f"@{user.username}" in sender_line
+        respect_line = next(
+            (line for line in context.splitlines() if line.startswith("Respect override:")), ""
+        )
+        assert f"[u:{uid}]" in respect_line
+        assert "Respect override:" in call["system_prompt"]
+        assert "runtime_metadata" in call["system_prompt"]
+        assert "[status:" not in context
+        assert "ADMINISTRATOR" not in context
+
+    context = lookalike_call["prompt"].split("<context>\n", 1)[1]
+    sender_line = next(line for line in context.splitlines() if line.startswith("Trigger sender:"))
+    assert f"[u:{lookalike.id}]" in sender_line
+    assert "preferred:" not in sender_line
+    respect_line = next(line for line in context.splitlines() if line.startswith("Respect override:"))
+    ada_uid, sam_uid = (str(user.id).removesuffix("@s.whatsapp.net") for user in (ada, sam))
+    assert set(respect_line.split(": ", 1)[1].split(", ")) == {f"[u:{ada_uid}]", f"[u:{sam_uid}]"}

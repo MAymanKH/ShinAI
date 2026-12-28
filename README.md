@@ -262,6 +262,7 @@ a member.
 - Set `telegram_username` to the Telegram handle without the leading `@`.
 - Set `discord_username` to the Discord account username.
 - Set `whatsapp_username` to the phone number, including the country code, using digits only.
+- Set `respect_override` to `True` for members who should always receive polite replies without sarcasm, roasting, or trolling.
 
 ## Project Structure
 

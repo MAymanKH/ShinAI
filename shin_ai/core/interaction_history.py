@@ -12,7 +12,7 @@ from shin_ai.core.request_context import InteractionHistory
 from shin_ai.core.transcript import chronological_sort_key, entry_timestamp
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
-from shin_ai.services.social import resolve_preferred_name
+from shin_ai.services.social import resolve_member
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import (
     compact_user_id,
@@ -368,21 +368,21 @@ def collect_context_participants(
         raw_username = (username or "").strip().lstrip("@")
         lookup_username = participant_handle(raw_username, raw_uid)
         clean_username = "" if raw_username in {uid, uid_local} else raw_username
-        preferred = resolve_preferred_name(
-            username=lookup_username or None,
-            platform=msg.platform,
-        )
-        if require_known and not preferred:
+        member = resolve_member(username=lookup_username or None, platform=msg.platform) or {}
+        preferred = member.get("preferred_name") or ""
+        respect_override = member.get("respect_override") is True
+        if require_known and not (preferred or respect_override):
             return
         seen.add(uid)
-        people.append(
-            {
-                "user_id": uid,
-                "user_name": clean_name,
-                "username": clean_username,
-                "preferred_name": preferred or "",
-            }
-        )
+        person = {
+            "user_id": uid,
+            "user_name": clean_name,
+            "username": clean_username,
+            "preferred_name": preferred,
+        }
+        if respect_override:
+            person["respect_override"] = True
+        people.append(person)
 
     def _add_user(user: UnifiedUser | None, *, require_known: bool = False) -> None:
         if user is None:

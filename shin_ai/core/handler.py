@@ -530,6 +530,7 @@ def _build_context_block(
         chat_id=msg.chat.id,
         msg_id=msg.id,
         interaction_type=_get_interaction_type(msg),
+        trigger_user_id=msg.from_user.id if msg.from_user else None,
         thread_id=msg.chat.thread_id,
         guild_name=msg.chat.guild_name,
         participants=participants,
