@@ -128,9 +128,20 @@ group-info fetches. A slow fetch logs `context.history_fetch_timeout`,
 to local history or marks missing parents unavailable. Long-term memory runs on
 demand through `memory_lookup_tool` rather than automatically on every prompt.
 
-Long-term memory saves run after delivery. If the queue fills, the bot logs
-`memory.save_dropped` and skips the new save. Shutdown drains the queue for
-up to `runtime.shutdown_grace_seconds`. A forced exit can lose pending saves.
+Long-term memory saves run after delivery. Each save gets up to three attempts
+across embedding, collection setup and writing. For temporary connection errors,
+timeouts, rate limits, retryable HTTP responses or database locks, the worker
+waits 250 ms before the second attempt and 1 second before the third. Retries
+reuse the original record ID and any completed embedding. The delays hold up
+later saves in the queue. Individual database calls can take longer.
+
+Look for `memory.save_retry` to see the error type, failed attempt and delay.
+A permanent error or a failed final attempt logs `memory.save_failed` and the
+worker continues with the next save. If the queue fills, the bot logs
+`memory.save_dropped` and skips the new save. Shutdown drains the in-memory
+queue for up to `runtime.shutdown_grace_seconds`. A forced exit can lose
+pending saves.
+
 Prompt building never queries admin or member roles; moderation and group action
 handlers always fetch live roles before checking permissions.
 
