@@ -14,12 +14,11 @@ from dataclasses import dataclass
 
 from shin_ai.core.group_actions import execute_group_action
 from shin_ai.data.loader import (
-    MEMBERS,
     TELEGRAM_STICKER_TO_DESCRIPTION,
     WHATSAPP_STICKER_TO_DESCRIPTION,
 )
 from shin_ai.platforms.base import PlatformAdapter
-from shin_ai.platforms.models import UnifiedMessage
+from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
 from shin_ai.services.replies import save_reply
 from shin_ai.utils.context_manager import (
     add_bot_message_to_context_async,
@@ -338,11 +337,20 @@ async def _execute_mod_action(
     target_username = action.get("target_username")
     target_message_id = action.get("target_message_id")
 
-    if mod_action in ("unban", "add"):
-        target = await _resolve_mod_target(platform, msg, target_username, None)
-        if not target:
-            return f"{mod_action.upper()} FAILED: Could not find the user."
+    if mod_action in ("unban", "add") and not target_username:
+        return f"{mod_action.upper()} FAILED: A username is required."
+    if target_username is not None and target_message_id is not None:
+        return f"{mod_action.upper()} FAILED: Specify one target."
 
+    try:
+        target = await _resolve_mod_target(platform, msg, target_username, target_message_id)
+    except Exception as error:
+        logger.warning("Moderation target lookup failed: %s", error)
+        target = None
+    if not target or target.is_self:
+        return f"{mod_action.upper()} FAILED: Could not determine who to {mod_action}."
+
+    if mod_action in ("unban", "add"):
         try:
             if mod_action == "unban":
                 await platform.unban_chat_member(msg.chat.id, target.id)
@@ -362,14 +370,13 @@ async def _execute_mod_action(
         )
         return None
 
-    target = await _resolve_mod_target(platform, msg, target_username, target_message_id)
-    if not target:
-        return f"{mod_action.upper()} FAILED: Could not determine who to {mod_action}."
-
     try:
         status = await platform.get_chat_member_status(msg.chat.id, target.id)
         if status in ("ADMINISTRATOR", "OWNER"):
             return f"{mod_action.upper()} FAILED: Target is an admin/owner."
+
+        if status not in ("MEMBER", "RESTRICTED"):
+            return f"{mod_action.upper()} FAILED: Could not verify target membership."
 
         if mod_action == "kick":
             await platform.kick_chat_member(msg.chat.id, target.id)
@@ -399,37 +406,25 @@ async def _resolve_mod_target(
     platform: PlatformAdapter,
     msg: UnifiedMessage,
     ai_specified_username: str | None,
-    target_message_id: str | None,
-):
-    if ai_specified_username:
-        clean = ai_specified_username.replace("@", "")
-        user = await platform.get_user_by_username(clean)
-        if user:
-            return user
+    target_message_id: int | str | None,
+) -> UnifiedUser | None:
+    if ai_specified_username is not None:
+        if not isinstance(ai_specified_username, str):
+            return None
+        clean = ai_specified_username.strip().lstrip("@")
+        if not clean:
+            return None
+        return await platform.get_user_by_username(clean)
 
-        resolved_username = _resolve_name_to_username(clean, platform.platform_name)
-        if resolved_username:
-            user = await platform.get_user_by_username(resolved_username)
-            if user:
-                return user
-
-    if target_message_id:
-        try:
-            t_msg = await platform.get_message(msg.chat.id, target_message_id)
-            if (
-                t_msg
-                and str(t_msg.id) == str(target_message_id)
-                and same_message_scope(t_msg, msg)
-                and t_msg.from_user
-                and not t_msg.from_user.is_self
-            ):
-                return t_msg.from_user
-        except Exception as error:
-            logger.debug(
-                "Could not resolve moderation target from message %s: %s",
-                target_message_id,
-                error,
-            )
+    if target_message_id is not None:
+        if isinstance(target_message_id, bool) or not isinstance(target_message_id, (int, str)):
+            return None
+        if not str(target_message_id).strip():
+            return None
+        target = await platform.get_message(msg.chat.id, target_message_id)
+        if target and str(target.id) == str(target_message_id) and same_message_scope(target, msg):
+            return target.from_user
+        return None
 
     for ent in msg.entities + msg.caption_entities:
         if ent.type in ("MENTION", "TEXT_MENTION"):
@@ -442,31 +437,6 @@ async def _resolve_mod_target(
 
     if msg.from_user:
         return msg.from_user
-    return None
-
-
-def _resolve_name_to_username(name: str, platform_name: str = "") -> str | None:
-    """Resolve a display name / preferred name to the correct platform username."""
-    from shin_ai.services.social import get_platform_username_for_member, resolve_username_to_key
-
-    name_clean = name.lower().strip().replace("@", "")
-
-    member_key = resolve_username_to_key(name_clean, platform_name)
-    if member_key:
-        platform_uname = get_platform_username_for_member(member_key, platform_name)
-        if platform_uname:
-            return platform_uname
-        if not member_key.startswith("!") and not member_key[0].isdigit():
-            return member_key
-
-    for key, data in MEMBERS.items():
-        for pname in data.get("preferred_name", "").split(","):
-            if pname.strip().lower() == name_clean:
-                platform_uname = get_platform_username_for_member(key, platform_name)
-                if platform_uname:
-                    return platform_uname
-                if not key.startswith("!") and not key[0].isdigit():
-                    return key
     return None
 
 

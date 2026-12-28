@@ -1,7 +1,10 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from shin_ai.core.action_executor import (
-    _resolve_mod_target,
     execute_pending_actions,
     execute_text_messages,
     save_interaction_memory,
@@ -139,28 +142,48 @@ def test_unicode_superscript_message_ids_never_raise_value_error() -> None:
     run(scenario())
 
 
-def test_resolve_mod_target_rejects_cross_topic_and_mismatched_id_message() -> None:
-    topic_a = UnifiedChat(-1001, "Forum", "SUPERGROUP", thread_id=10)
-    topic_b = UnifiedChat(-1001, "Forum", "SUPERGROUP", thread_id=20)
-    requester = UnifiedUser(10, "admin", "Admin", False)
-    victim_b = UnifiedUser(20, "victim_b", "VictimB", False)
-    trigger = UnifiedMessage("telegram", 50, topic_a, requester, text="kick")
+@pytest.mark.asyncio
+async def test_moderation_rejects_unverified_targets_without_redirecting_to_sender_or_reply():
+    trigger = _message()
+    trigger.chat.thread_id = 10
+    user = UnifiedUser(20, "other", "Other", False)
+    trigger.reply_to_message = UnifiedMessage("telegram", 19, trigger.chat, user)
+    other_topic = UnifiedChat(20, "Test", "GROUP", thread_id=11)
+    platform = SimpleNamespace(
+        platform_name="telegram",
+        get_message=AsyncMock(),
+        get_user_by_username=AsyncMock(return_value=None),
+        get_chat_member_status=AsyncMock(return_value="MEMBER"),
+        kick_chat_member=AsyncMock(),
+    )
+    action = {"type": "moderation", "action": "kick", "target_message_id": "40"}
+    for invalid in (
+        UnifiedMessage("telegram", 40, other_topic, user),
+        UnifiedMessage("telegram", 41, trigger.chat, user),
+        UnifiedMessage("telegram", 40, trigger.chat, UnifiedUser(1, "bot", "Bot", True)),
+        None,
+    ):
+        platform.get_message.return_value = invalid
+        result = await execute_pending_actions(platform, trigger, [action], trigger.id)
+        assert result.errors and not result.completed_actions
+    missing_user = {"type": "moderation", "action": "kick", "target_username": "missing_user"}
+    for invalid_action in (
+        missing_user,
+        {**action, "target_username": "other"},
+        {"type": "moderation", "action": "add"},
+    ):
+        result = await execute_pending_actions(platform, trigger, [invalid_action], trigger.id)
+        assert result.errors and not result.completed_actions
+    platform.get_chat_member_status.assert_not_awaited()
+    platform.kick_chat_member.assert_not_awaited()
 
-    cross_topic_msg = UnifiedMessage("telegram", 40, topic_b, victim_b, text="in topic B")
-    wrong_id_msg = UnifiedMessage("telegram", 99, topic_a, victim_b, text="wrong id")
+    platform.get_message.return_value = UnifiedMessage("telegram", 40, trigger.chat, user)
+    platform.get_chat_member_status.return_value = "Unknown"
+    result = await execute_pending_actions(platform, trigger, [action], trigger.id)
+    assert result.errors and not result.completed_actions
+    platform.kick_chat_member.assert_not_awaited()
 
-    class _ModPlatform:
-        platform_name = "telegram"
-
-        def __init__(self, returned: UnifiedMessage) -> None:
-            self.returned = returned
-
-        async def get_message(self, _chat_id, _message_id) -> UnifiedMessage:
-            return self.returned
-
-    async def scenario() -> None:
-        for bad_msg in (cross_topic_msg, wrong_id_msg):
-            resolved = await _resolve_mod_target(_ModPlatform(bad_msg), trigger, None, "40")
-            assert resolved is requester
-
-    run(scenario())
+    platform.get_chat_member_status.return_value = "MEMBER"
+    result = await execute_pending_actions(platform, trigger, [action], trigger.id)
+    assert result.completed_actions == [action]
+    platform.kick_chat_member.assert_awaited_once_with(trigger.chat.id, user.id)

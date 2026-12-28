@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from threading import RLock
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import chromadb
 import numpy as np
@@ -341,7 +341,6 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     assert (
         social.resolve_preferred_name(
             username=mentioned_omar[0].username,
-            first_name=mentioned_omar[0].first_name,
             platform="whatsapp",
         )
         == "عمور"
@@ -351,3 +350,16 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     assert omar_entry["preferred_name"] == "عمور"
     assert omar_entry["username"] == ""
     assert context_manager.mentioned_users(ask_msg) == ["201000000000", "201234567890"]
+
+
+@pytest.mark.asyncio
+async def test_moderation_lookup_never_interprets_aliases_or_lids_as_phone_numbers(monkeypatch):
+    platform = WhatsAppPlatform.__new__(WhatsAppPlatform)
+    platform.client = SimpleNamespace(get_user_info=object())
+    lookup = AsyncMock(return_value=[SimpleNamespace(UserInfo=SimpleNamespace(Status=""))])
+    monkeypatch.setattr(platform, "_run_sync", lookup)
+    assert await platform.get_user_by_username("member123") is None
+    assert await platform.get_user_by_username("123@lid") is None
+    lookup.assert_not_awaited()
+    user = await platform.get_user_by_username("+201234567890")
+    assert user and user.id == "201234567890"

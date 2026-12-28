@@ -18,6 +18,7 @@ from shin_ai.utils.chat_identity import (
     compact_user_id,
     normalize_chat_id,
     normalize_thread_id,
+    participant_handle,
     user_id_local_part,
 )
 from shin_ai.utils.context_manager import (
@@ -365,12 +366,10 @@ def collect_context_participants(
         uid_local = user_id_local_part(raw_uid)
         clean_name = (display_name or "").strip()
         raw_username = (username or "").strip().lstrip("@")
-        lookup_username = raw_username or (uid_local if msg.platform == "whatsapp" else "")
+        lookup_username = participant_handle(raw_username, raw_uid)
         clean_username = "" if raw_username in {uid, uid_local} else raw_username
-        first_name = clean_name.split()[0] if clean_name else None
         preferred = resolve_preferred_name(
             username=lookup_username or None,
-            first_name=first_name,
             platform=msg.platform,
         )
         if require_known and not preferred:
@@ -440,9 +439,7 @@ def collect_context_participants(
     # 4. Handle-mentioned speakers or known core-relationship members in visible ancestors / transcript.
     for entry in (*visible_ancestors, *rendered_entries):
         entry_uname = str(entry.get("username") or "").strip().lstrip("@")
-        entry_lookup = entry_uname or (
-            user_id_local_part(entry.get("user_id") or "") if msg.platform == "whatsapp" else ""
-        )
+        entry_lookup = participant_handle(entry_uname, entry.get("user_id") or "")
         is_mentioned_handle = bool(entry_lookup and entry_lookup.casefold() in mentioned_handles)
         _add_record(
             entry.get("user_id"),

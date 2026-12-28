@@ -1200,9 +1200,8 @@ class WhatsAppPlatform(PlatformAdapter):
 
     async def get_user_by_username(self, username: str) -> UnifiedUser | None:
         # WhatsApp doesn't expose a public @username. We interpret this as phone number.
-        clean_input = username.strip().lstrip("@").split("@", 1)[0]
-        clean = "".join(ch for ch in clean_input if ch.isdigit())
-        if not clean:
+        clean = username.strip().lstrip("@").removesuffix("@s.whatsapp.net").removeprefix("+")
+        if not clean.isascii() or not clean.isdecimal():
             return None
 
         jid = build_jid(clean, "s.whatsapp.net")

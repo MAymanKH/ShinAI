@@ -318,7 +318,7 @@ class DiscordPlatform(PlatformAdapter):
         username = username.lstrip("@").lower()
         for guild in self.client.guilds:
             member = guild.get_member_named(username)
-            candidates = [member] if member else []
+            candidates = [member] if member and member.name.lower() == username else []
             if not candidates:
                 try:
                     candidates = await guild.query_members(
@@ -329,7 +329,7 @@ class DiscordPlatform(PlatformAdapter):
                 except Exception as error:
                     logger.debug("Discord member query failed for guild=%s: %s", guild.id, error)
             for candidate in candidates:
-                if candidate.name.lower() == username or candidate.display_name.lower() == username:
+                if candidate.name.lower() == username:
                     return UnifiedUser(
                         id=candidate.id,
                         username=candidate.name,

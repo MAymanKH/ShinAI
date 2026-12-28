@@ -188,7 +188,7 @@ MODERATE_USER_TOOL_SCHEMA = {
                     "description": (
                         "Username of the target user (without @). "
                         "Required for 'unban' and 'add'. "
-                        "For kick/ban/mute/unmute, if omitted, targets the sender of the triggering message."
+                        "Omit when targeting the author of a specific message by ID."
                     ),
                 },
                 "target_message_id": {

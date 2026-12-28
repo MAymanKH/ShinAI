@@ -182,7 +182,7 @@ The personality system is **extremely flexible** - you can transform the bot fro
 - **Repetition avoidance**: Don't reuse the same joke or comment
 - **Interaction types**: Behavior in direct vs. random/speculative conversations
 - **Meta-talk policy**: Whether to discuss being a bot (play along vs. admit)
-- **Slash command policy**: When (not) to write moderation commands in chat text
+- **Moderation** uses native tools. Keep slash commands out of chat replies.
 - **Chat rules compliance**: Obeying admins and group guidelines
 - **Sensitive topics**: How to handle politics, religion, etc.
 
@@ -253,15 +253,15 @@ You're not just configuring a bot - you're **creating a character** with depth, 
 Copy `shin_ai/data/stickers_template.py` to `shin_ai/data/stickers.py` and map sticker file IDs to descriptions. Get sticker file IDs by forwarding stickers to @RawDataBot.
 
 ### Member Configuration & Social Context (Optional)
- 
- Customize your group members directly inside `shin_ai/data/personality.py` under the `core_relationships` section. Add your favourite group members for social context, and the bot will recognize them across Telegram, Discord, and WhatsApp and adapt its responses accordingly.
- 
- #### Platform Mapping
- You can define platform-specific handles for each member inside their `core_relationships` entry:
- - `telegram_username`: The user's Telegram handle (without @).
- - `discord_username`: The user's Discord username (not display name).
- 
- This allows the bot to resolve someone on Telegram even if they are using a different username on Discord.
+
+Add each member to `core_relationships` in `shin_ai/data/personality.py`.
+The prompt’s participant list shows their `preferred_name` when their handle matches the
+entry for the current platform. Display names and aliases alone cannot identify
+a member.
+
+- Set `telegram_username` to the Telegram handle without the leading `@`.
+- Set `discord_username` to the Discord account username.
+- Set `whatsapp_username` to the phone number, including the country code, using digits only.
 
 ## Project Structure
 
@@ -422,6 +422,11 @@ Each AI request sends a static system prompt plus a two-block user prompt (`<con
 | **Live Action Authorization** | Action execution only | Moderation and group management check live admin/owner roles before mutating chat state; prompt building makes no status requests. |
 
 #### Group management
+
+For moderation, specify one platform username or one message ID in the current
+chat and topic. A failed lookup stops the action. Kicks, bans, mutes and unmutes
+require a verified member or restricted member. Unbanning or inviting someone
+requires their platform username.
 
 Start with a mention of the bot and use one of these commands in the group.
 

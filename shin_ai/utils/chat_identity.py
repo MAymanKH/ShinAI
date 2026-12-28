@@ -66,3 +66,13 @@ def user_id_local_part(user_id: int | str) -> str:
     if "@" in raw:
         raw = raw.split("@", 1)[0]
     return raw.split(":", 1)[0]
+
+
+def participant_handle(username: str, user_id: int | str) -> str:
+    """Recover a phone handle from a standard JID when storage omitted the redundant handle."""
+    raw = str(user_id)
+    if raw.endswith("@s.whatsapp.net"):
+        return user_id_local_part(raw)
+    if raw.endswith("@lid") and username == user_id_local_part(raw):
+        return ""
+    return username

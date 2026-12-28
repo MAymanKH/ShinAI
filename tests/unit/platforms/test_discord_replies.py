@@ -84,3 +84,20 @@ async def test_missing_message_retry_failure_propagates(discord_sender):
     with pytest.raises(TimeoutError):
         await platform.send_message(5, "hello", 42)
     assert send.await_args_list[1:] == [call(content="hello")]
+
+
+@pytest.mark.asyncio
+async def test_moderation_lookup_ignores_display_name_collisions(discord_sender):
+    platform, _ = discord_sender
+    impostor = SimpleNamespace(id=88, name="other", display_name="alex")
+    real = SimpleNamespace(id=89, name="Alex", display_name="Al")
+    guild = SimpleNamespace(
+        get_member_named=Mock(return_value=impostor),
+        query_members=AsyncMock(return_value=[impostor, real]),
+    )
+    platform.client.guilds = [guild]
+    platform.client.user = SimpleNamespace(id=999)
+    user = await platform.get_user_by_username("alex")
+    assert user and user.id == real.id
+    guild.query_members.return_value = [impostor]
+    assert await platform.get_user_by_username("alex") is None

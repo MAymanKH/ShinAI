@@ -1207,6 +1207,14 @@ def test_live_display_name_cannot_spoof_username_or_core_relationships(monkeypat
     matches = context_manager.search_chat_history(msg2, "hello", messages=stored)
     assert matches[0]["sender"] == "Troll (@creator_handle)"
 
+    for handle in (None, "unrelated", "creator", "ayman"):
+        msg.from_user = UnifiedUser(500, handle, "Ayman", False)
+        assert collect_context_participants(msg)[0]["preferred_name"] == ""
+    msg.from_user = UnifiedUser(500, "creator_handle", "Ayman", False)
+    assert collect_context_participants(msg)[0]["preferred_name"] == "Boss"
+    msg.platform = "discord"
+    assert collect_context_participants(msg)[0]["preferred_name"] == ""
+
 
 def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) -> None:
     from shin_ai.core.interaction_history import collect_context_participants

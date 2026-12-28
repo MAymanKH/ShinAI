@@ -304,16 +304,8 @@ def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
     )
     omar = UnifiedUser(20, "omar_tg", "Omar", False)
     stranger = UnifiedUser(10, "stranger", "Stranger", False)
-    assert (
-        social.resolve_preferred_name(username=omar.username, first_name=omar.first_name, platform="telegram")
-        == "عمور"
-    )
-    assert (
-        social.resolve_preferred_name(
-            username=stranger.username, first_name=stranger.first_name, platform="telegram"
-        )
-        is None
-    )
+    assert social.resolve_preferred_name(username=omar.username, platform="telegram") == "عمور"
+    assert social.resolve_preferred_name(username=stranger.username, platform="telegram") is None
 
 
 @pytest.mark.integration
@@ -611,7 +603,12 @@ async def test_prompt_makes_no_member_status_requests_while_preserving_preferred
         social,
         "MEMBERS",
         {
-            "ada": {"names": ["Ada"], "preferred_name": "Ada Preferred", "role": "Designer"},
+            "ada": {
+                "telegram_username": "ada",
+                "names": ["Ada"],
+                "preferred_name": "Ada Preferred",
+                "role": "Designer",
+            },
         },
     )
     monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
