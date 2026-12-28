@@ -369,8 +369,8 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `search_chat_history` | `query`, `media_type`, or `message_id`, optional `sender` and `limit` for searches | Finds recent messages or attachments, or reads a retained message by ID | All platforms |
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with native vision or an eligible Gemini provider |
-| `web_search` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
-| `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit` | Searches long-term memory on demand by topic, person, chat, platform, or time range | All platforms ✅ |
+| `search_web_tool` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
+| `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit`, `all_chats`, `include_surrounding` | Searches long-term memory on demand by topic, person, chat, platform, or time range | All platforms ✅ |
 
 #### Stickers & Reactions
 - **Reactions**: Preferred for closing conversation loops, acknowledging messages, or ending a laugh chain.
