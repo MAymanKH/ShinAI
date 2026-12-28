@@ -19,7 +19,7 @@ from shin_ai.data.loader import (
 )
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser
-from shin_ai.services.replies import save_reply
+from shin_ai.services.replies import get_incoming_chat_activity, save_reply
 from shin_ai.utils.context_manager import (
     add_bot_message_to_context_async,
     same_message_scope,
@@ -68,6 +68,14 @@ async def execute_text_messages(
     pairs: list[tuple[str, str | None]] = [(m, None) if isinstance(m, str) else m for m in messages]
 
     sent_messages: list[str] = []
+    scope = getattr(platform, "coordination_scope", None)
+    active_reply_target = _normalize_reply_target(platform, default_reply_to_id)
+    activity_seq = get_incoming_chat_activity(
+        platform.platform_name,
+        msg.chat.id,
+        coordination_scope=scope,
+        thread_id=msg.chat.thread_id,
+    )
 
     for idx, (text, tag_target) in enumerate(pairs):
         if not text:
@@ -102,6 +110,16 @@ async def execute_text_messages(
         elif idx == 0:
             target_source = "trigger"
             reply_to_id = _normalize_reply_target(platform, default_reply_to_id)
+        elif active_reply_target is not None:
+            current_activity = get_incoming_chat_activity(
+                platform.platform_name,
+                msg.chat.id,
+                coordination_scope=scope,
+                thread_id=msg.chat.thread_id,
+            )
+            if current_activity != activity_seq:
+                target_source = "reanchored"
+                reply_to_id = active_reply_target
 
         requested_target = reply_to_id
         try:
@@ -109,12 +127,24 @@ async def execute_text_messages(
                 sent_id = await platform.send_thread_message(
                     msg.chat.id, msg.chat.thread_id, text, reply_to_id
                 )
-            elif platform.prefers_native_reply and idx == 0 and tag_target is None:
+            elif (
+                platform.prefers_native_reply
+                and tag_target is None
+                and (idx == 0 or (reply_to_id is not None and str(reply_to_id) == str(msg.id)))
+            ):
                 sent_id = await platform.reply_to_message(msg, text)
             else:
                 sent_id, reply_to_id = await platform.send_message_with_target(msg.chat.id, text, reply_to_id)
             if sent_id:
                 sent_messages.append(text)
+                if reply_to_id is not None:
+                    active_reply_target = reply_to_id
+                activity_seq = get_incoming_chat_activity(
+                    platform.platform_name,
+                    msg.chat.id,
+                    coordination_scope=scope,
+                    thread_id=msg.chat.thread_id,
+                )
                 logger.info(
                     "Response sent (part=%d/%d chat=%s sent=%s reply_to=%s target_source=%s text=%r)",
                     idx + 1,

@@ -206,3 +206,113 @@ async def test_reaction_and_sticker_targets_follow_adapter_id_type(numeric, expe
     await execute_pending_actions(platform, _message(), actions, 10)
     platform.react.assert_awaited_once_with(20, expected, "👍")
     platform.send_sticker.assert_awaited_once_with(20, "abc", expected)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_multipart_reply_reanchors_followup_part(monkeypatch) -> None:
+    from shin_ai.core import action_executor
+    from shin_ai.handlers.common import should_respond_to_message
+
+    sent_calls: list[tuple[str, str | int | None, bool]] = []
+    chat = UnifiedChat(id="120363408334284615@g.us", title="Homelab", type="GROUP")
+    user = UnifiedUser(id="167778770284796@lid", username="user", first_name="User", is_self=False)
+    trigger = UnifiedMessage("whatsapp", "AC281E68", chat, user, text="الريكورد ده")
+    interrupter = UnifiedMessage("whatsapp", "AC828B45", chat, user, text="وده", mentioned=True)
+
+    class _MultipartPlatform:
+        platform_name = "whatsapp"
+        coordination_scope = "whatsapp:test"
+        uses_integer_message_ids = False
+        prefers_native_reply = True
+        persists_chat_history = False
+
+        async def send_chat_action(self, _chat_id, _action) -> None:
+            return None
+
+        async def reply_to_message(self, message, text) -> str:
+            sent_calls.append((text, message.id, True))
+            return f"SENT-{len(sent_calls)}"
+
+        async def send_message_with_target(self, _chat_id, text, reply_to_id):
+            sent_calls.append((text, reply_to_id, False))
+            return f"SENT-{len(sent_calls)}", reply_to_id
+
+    platform = _MultipartPlatform()
+    monkeypatch.setattr(action_executor, "save_reply", AsyncMock())
+    monkeypatch.setattr(action_executor, "_human_inter_message_delay", lambda _: 0.01)
+
+    original_sleep = asyncio.sleep
+
+    async def interrupting_sleep(delay: float) -> None:
+        # Simulate the user sending a new message while part 2/2 is waiting to send.
+        await should_respond_to_message(interrupter, coordination_scope=platform.coordination_scope)
+        await original_sleep(0)
+
+    monkeypatch.setattr(action_executor.asyncio, "sleep", interrupting_sleep)
+
+    sent = await execute_text_messages(
+        platform,
+        trigger,
+        [("part 1", "AC281E68"), ("part 2", None)],
+        trigger.id,
+    )
+    assert sent == ["part 1", "part 2"]
+    assert sent_calls == [
+        ("part 1", "AC281E68", False),
+        ("part 2", "AC281E68", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_uninterrupted_or_other_chat_activity_keeps_followup_unquoted(monkeypatch) -> None:
+    from shin_ai.core import action_executor
+    from shin_ai.handlers.common import should_respond_to_message
+
+    sent_calls: list[tuple[str, str | int | None, bool]] = []
+    chat = UnifiedChat(id="120363408334284615@g.us", title="Homelab", type="GROUP")
+    other_chat = UnifiedChat(id="120363043003259485@g.us", title="Other", type="GROUP")
+    user = UnifiedUser(id="167778770284796@lid", username="user", first_name="User", is_self=False)
+    trigger = UnifiedMessage("whatsapp", "AC281E68", chat, user, text="الريكورد ده")
+    other_msg = UnifiedMessage("whatsapp", "OTHER-1", other_chat, user, text="hello elsewhere")
+
+    class _MultipartPlatform:
+        platform_name = "whatsapp"
+        coordination_scope = "whatsapp:test"
+        uses_integer_message_ids = False
+        prefers_native_reply = True
+        persists_chat_history = False
+
+        async def send_chat_action(self, _chat_id, _action) -> None:
+            return None
+
+        async def reply_to_message(self, message, text) -> str:
+            sent_calls.append((text, message.id, True))
+            return f"SENT-{len(sent_calls)}"
+
+        async def send_message_with_target(self, _chat_id, text, reply_to_id):
+            sent_calls.append((text, reply_to_id, False))
+            return f"SENT-{len(sent_calls)}", reply_to_id
+
+    platform = _MultipartPlatform()
+    monkeypatch.setattr(action_executor, "save_reply", AsyncMock())
+    monkeypatch.setattr(action_executor, "_human_inter_message_delay", lambda _: 0.01)
+
+    original_sleep = asyncio.sleep
+
+    async def other_chat_sleep(_delay: float) -> None:
+        await should_respond_to_message(other_msg, coordination_scope=platform.coordination_scope)
+        await original_sleep(0)
+
+    monkeypatch.setattr(action_executor.asyncio, "sleep", other_chat_sleep)
+
+    sent = await execute_text_messages(
+        platform,
+        trigger,
+        [("part 1", None), ("part 2", None)],
+        trigger.id,
+    )
+    assert sent == ["part 1", "part 2"]
+    assert sent_calls == [
+        ("part 1", "AC281E68", True),
+        ("part 2", None, False),
+    ]

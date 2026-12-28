@@ -3,7 +3,11 @@ import random
 from collections.abc import Callable
 
 from shin_ai.platforms.models import UnifiedMessage
-from shin_ai.services.replies import check_and_clear_next_message_watch, check_reply_chain
+from shin_ai.services.replies import (
+    check_and_clear_next_message_watch,
+    check_reply_chain,
+    record_incoming_chat_activity,
+)
 from shin_ai.settings import get_settings
 from shin_ai.utils.context_manager import reply_parent_id
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
@@ -83,6 +87,13 @@ async def should_respond_to_message(
     if is_system_broadcast(msg):
         _debug("skip:system_broadcast")
         return False
+
+    record_incoming_chat_activity(
+        msg.platform,
+        msg.chat.id,
+        coordination_scope=coordination_scope,
+        thread_id=msg.chat.thread_id,
+    )
 
     is_next = await check_and_clear_next_message_watch(
         msg.platform,

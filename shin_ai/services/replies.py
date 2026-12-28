@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 REPLIES_FILE = DATA_DIR / "bot_replies.json"
 _next_message_watch: OrderedDict[str, bool] = OrderedDict()
+_chat_activity_seq: OrderedDict[str, int] = OrderedDict()
 
 # In-memory cache of the replies file. Loaded lazily on first access.
 _replies_cache: dict[str, list[str]] | None = None
@@ -46,6 +47,36 @@ _replies_revision: int = 0
 _FLUSH_INTERVAL_SECONDS = 30.0
 _flush_task: asyncio.Task | None = None
 _flush_file_lock = threading.Lock()
+
+
+def record_incoming_chat_activity(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> int:
+    """Advance the per-chat incoming activity counter used to detect interleaved replies."""
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    if key not in _chat_activity_seq:
+        while len(_chat_activity_seq) >= get_settings().runtime.context_max_chats:
+            _chat_activity_seq.popitem(last=False)
+    next_seq = _chat_activity_seq.get(key, 0) + 1
+    _chat_activity_seq[key] = next_seq
+    _chat_activity_seq.move_to_end(key)
+    return next_seq
+
+
+def get_incoming_chat_activity(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> int:
+    """Return the latest incoming activity sequence number for one scoped chat/thread."""
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    return _chat_activity_seq.get(key, 0)
 
 
 def set_next_message_watch(
@@ -268,6 +299,7 @@ async def shutdown_replies_service() -> None:
         _replies_dirty = False
         _replies_revision = 0
         _next_message_watch.clear()
+        _chat_activity_seq.clear()
 
 
 async def check_reply_chain(
