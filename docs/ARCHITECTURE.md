@@ -96,8 +96,9 @@ refetching per tool:
 
 - **Discord** fetches live channel history (up to `runtime.context.messages_per_chat`,
   default 100) on each interaction without recording ongoing history to SQLite,
-  keeping the normal history snapshot bounded to `messages_per_chat` entries and
-  gracefully falling back to the trigger and inline reply on failure.
+  using the current mention for group commands. If the trigger falls outside
+  the live window, the handler keeps its text and resolves its reply by ID.
+  If the history fetch fails, the queued trigger and inline quote remain available.
 - **Telegram** fetches preceding IDs on demand per interaction (up to
   `runtime.context.messages_per_chat`, capped at Telegram's 200-ID single-call
   limit) and reconciles them against the bounded SQLite WAL store in one step

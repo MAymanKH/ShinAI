@@ -72,6 +72,10 @@ def _group_request(platform: PlatformAdapter, msg: UnifiedMessage) -> GroupReque
         return None
     mention = _MENTION_PREFIX.match(text) if msg.mentioned else None
     if mention:
+        if text.startswith("<@") and not any(
+            ent.offset == 0 and ent.user and ent.user.is_self for ent in msg.entities
+        ):
+            return None
         text = text[mention.end() :]
     elif not reply_to_bot:
         return None

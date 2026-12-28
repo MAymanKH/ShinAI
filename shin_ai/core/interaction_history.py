@@ -175,19 +175,29 @@ async def acquire_interaction_history(platform: PlatformAdapter, msg: UnifiedMes
                 entry = build_message_entry(item, max_text_chars=max_text_chars, deleted_ids=deleted_ids)
                 if entry is not None:
                     entries.append(entry)
-            raw_live_trigger = messages_by_id.get(str(msg.id))
-            if raw_live_trigger is not None:
+            live_trigger = messages_by_id.get(str(msg.id))
+            if live_trigger is None:
+                # The trigger may have fallen outside the window. Retain its reply ID
+                # for scoped lookup, but never trust the queued quote or mention.
                 live_trigger = dataclasses.replace(
-                    raw_live_trigger,
-                    mentioned=raw_live_trigger.mentioned or msg.mentioned,
-                    is_speculative_reply=msg.is_speculative_reply,
-                    replies_to_bot=raw_live_trigger.replies_to_bot or msg.replies_to_bot,
+                    msg,
+                    reply_to_message_id=reply_parent_id(msg),
+                    reply_to_message=None,
+                    mentioned=False,
+                    replies_to_bot=False,
                 )
-                messages_by_id[str(msg.id)] = live_trigger
-            effective_trigger = live_trigger if live_trigger is not None else msg
-            _seed_inline_messages(effective_trigger, messages_by_id, deleted_ids=deleted_ids)
+            else:
+                parent_id = reply_parent_id(live_trigger)
+                same_parent = parent_id is not None and parent_id == reply_parent_id(msg)
+                live_trigger = dataclasses.replace(
+                    live_trigger,
+                    is_speculative_reply=msg.is_speculative_reply,
+                    replies_to_bot=live_trigger.replies_to_bot or (same_parent and msg.replies_to_bot),
+                )
+            messages_by_id[str(msg.id)] = live_trigger
+            _seed_inline_messages(live_trigger, messages_by_id, deleted_ids=deleted_ids)
             trig_entry = build_message_entry(
-                effective_trigger, max_text_chars=max_text_chars, deleted_ids=deleted_ids
+                live_trigger, max_text_chars=max_text_chars, deleted_ids=deleted_ids
             )
             if trig_entry is not None and not any(str(e["msg_id"]) == str(msg.id) for e in entries):
                 entries.append(trig_entry)

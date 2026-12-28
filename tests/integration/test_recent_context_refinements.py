@@ -1213,8 +1213,10 @@ async def test_invalid_embedded_reply_parent_never_leaks_across_topic_preflight_
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("trigger_in_window", [True, False])
 async def test_discord_live_fetch_does_not_resurrect_deleted_parent_and_uses_live_trigger(
     monkeypatch,
+    trigger_in_window,
 ) -> None:
     from shin_ai.platforms.models import UnifiedMedia
     from shin_ai.services import media as media_service
@@ -1250,7 +1252,10 @@ async def test_discord_live_fetch_does_not_resurrect_deleted_parent_and_uses_liv
     live_trigger_native.reference = SimpleNamespace(message_id=10, resolved=None)
 
     async def live_history(*, limit: int, before=None):
-        yield live_trigger_native
+        if trigger_in_window:
+            yield live_trigger_native
+        else:
+            yield _dc_native(12, "newer message", channel_id=559, ts=_BASE_TS + 12)
 
     platform = _make_discord_platform(SimpleNamespace(id=559, history=live_history), token="dc-stale-token")
     platform.get_message = AsyncMock(return_value=None)
@@ -1273,9 +1278,11 @@ async def test_discord_live_fetch_does_not_resurrect_deleted_parent_and_uses_liv
     status, reason = await handler._run_interaction(platform, stale_queued_trigger)
     assert (status, reason) == ("skipped", "model_skipped")
     prompt = str(observed["prompt"])
-    assert "edited live text" in prompt
-    assert "stale queued text" not in prompt
-    assert observed["msg_text"] == "edited live text"
+    expected = "edited live text" if trigger_in_window else "stale queued text"
+    assert expected in prompt
+    assert observed["msg_text"] == expected
+    if trigger_in_window:
+        assert "stale queued text" not in prompt
     assert "↳ #10 (unavailable)" in prompt
     assert "secret deleted parent" not in prompt
     assert "@ghost" not in prompt
@@ -1390,3 +1397,34 @@ async def test_fetch_sizing_honors_messages_per_chat_above_100_across_platforms(
     )
     assert len(buffered) == 150
     await wa_platform._media_downloads.close()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("target", "allowed"), [(99, False), (999, True)])
+async def test_discord_group_command_requires_current_bot_mention(target, allowed):
+    from shin_ai.core.group_actions import execute_group_action, group_tools_for
+
+    async def live_history(*, limit):
+        edited = _dc_native(11, f"<@{target}> rename to Other")
+        edited.mentions = [SimpleNamespace(id=target, name="target", display_name="Target")]
+        yield edited
+
+    platform = _make_discord_platform(SimpleNamespace(id=555, history=live_history))
+    platform.get_chat_member_status = AsyncMock(return_value="ADMINISTRATOR")
+    platform.set_chat_title = AsyncMock()
+    queued = _dc_native(11, "<@999> hello")
+    queued.mentions = [SimpleNamespace(id=999, name="shin", display_name="Shin")]
+    original = platform.to_unified_message(queued)
+    assert original.mentioned
+    snapshot = await interaction_history.acquire_interaction_history(platform, original)
+    live = snapshot.live_trigger
+    assert live is not None
+    assert ("rename_group" in group_tools_for(platform, live)) is allowed
+    result = await execute_group_action(platform, live, {"action": "rename_group", "title": "Other"})
+    if allowed:
+        assert result is None
+        platform.set_chat_title.assert_awaited_once_with(555, "Other")
+    else:
+        assert result
+        platform.set_chat_title.assert_not_awaited()
