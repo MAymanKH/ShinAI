@@ -26,6 +26,7 @@ _SQLITE_TIMEOUT_SECONDS = 5.0
 _SQLITE_BUSY_TIMEOUT_MS = 5_000
 _GLOBAL_PRUNE_INTERVAL_SECONDS = 60.0
 _SQLITE_IN_CHUNK_SIZE = 500
+MAX_MEDIA_DESCRIPTOR_BYTES = 16_384
 
 _KNOWN_PLATFORMS = frozenset({"telegram", "discord", "whatsapp"})
 _LEGACY_TRAILING_USERNAME = re.compile(r"^(?P<name>.+?)\s+\(@(?P<username>[^)\s]+)\)$")
@@ -51,6 +52,16 @@ CREATE INDEX IF NOT EXISTS idx_chat_history_messages_order
     ON chat_history_messages(chat_key, numeric_id DESC, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_history_messages_recorded
     ON chat_history_messages(recorded_at);
+
+CREATE TABLE IF NOT EXISTS chat_history_media (
+    chat_key TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    recorded_at REAL NOT NULL,
+    descriptor BLOB NOT NULL,
+    PRIMARY KEY (chat_key, msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_history_media_recorded
+    ON chat_history_media(recorded_at);
 """
 
 
@@ -472,6 +483,26 @@ class ChatHistoryStore:
             },
         )
 
+    def _prune_chat_media_locked(self, conn: sqlite3.Connection, chat_key: str, *, cutoff: float) -> None:
+        if cutoff > 0:
+            conn.execute(
+                "DELETE FROM chat_history_media WHERE chat_key = ? AND recorded_at < ?",
+                (chat_key, cutoff),
+            )
+        conn.execute(
+            """
+            DELETE FROM chat_history_media
+            WHERE chat_key = ?
+              AND msg_id IN (
+                  SELECT msg_id FROM chat_history_media
+                  WHERE chat_key = ?
+                  ORDER BY recorded_at DESC, rowid DESC
+                  LIMIT -1 OFFSET ?
+              )
+            """,
+            (chat_key, chat_key, self.messages_per_chat),
+        )
+
     def _prune_chat_locked(self, conn: sqlite3.Connection, chat_key: str, *, cutoff: float) -> None:
         # Delete expired rows first so expired rows can never push valid rows past the OFFSET cap.
         if cutoff > 0:
@@ -496,15 +527,21 @@ class ChatHistoryStore:
             """,
             (chat_key, chat_key, self.messages_per_chat),
         )
+        self._prune_chat_media_locked(conn, chat_key, cutoff=cutoff)
 
     def _prune_global_locked(self, conn: sqlite3.Connection, *, cutoff: float) -> None:
         if cutoff > 0:
             conn.execute("DELETE FROM chat_history_messages WHERE recorded_at < ?", (cutoff,))
+            conn.execute("DELETE FROM chat_history_media WHERE recorded_at < ?", (cutoff,))
             conn.execute("DELETE FROM chat_history_chats WHERE updated_at < ?", (cutoff,))
         conn.execute(
             """
             DELETE FROM chat_history_chats
-            WHERE chat_key NOT IN (SELECT DISTINCT chat_key FROM chat_history_messages)
+            WHERE chat_key NOT IN (
+                SELECT DISTINCT chat_key FROM chat_history_messages
+                UNION
+                SELECT DISTINCT chat_key FROM chat_history_media
+            )
             """
         )
         conn.execute(
@@ -521,6 +558,12 @@ class ChatHistoryStore:
         conn.execute(
             """
             DELETE FROM chat_history_messages
+            WHERE chat_key NOT IN (SELECT chat_key FROM chat_history_chats)
+            """
+        )
+        conn.execute(
+            """
+            DELETE FROM chat_history_media
             WHERE chat_key NOT IN (SELECT chat_key FROM chat_history_chats)
             """
         )
@@ -588,6 +631,10 @@ class ChatHistoryStore:
                     "DELETE FROM chat_history_messages WHERE chat_key = ? AND msg_id = ?",
                     [(chat_key, mid) for mid in del_id_strs],
                 )
+                conn.executemany(
+                    "DELETE FROM chat_history_media WHERE chat_key = ? AND msg_id = ?",
+                    [(chat_key, mid) for mid in del_id_strs],
+                )
             if deduped:
                 existing_by_id = self._fetch_existing_locked(conn, chat_key, list(deduped))
                 rows_to_insert: list[tuple[Any, ...]] = []
@@ -649,8 +696,14 @@ class ChatHistoryStore:
 
             self._prune_chat_locked(conn, chat_key, cutoff=cutoff)
             max_recorded = conn.execute(
-                "SELECT MAX(recorded_at) FROM chat_history_messages WHERE chat_key = ?",
-                (chat_key,),
+                """
+                SELECT MAX(recorded_at) FROM (
+                    SELECT MAX(recorded_at) AS recorded_at FROM chat_history_messages WHERE chat_key = ?
+                    UNION ALL
+                    SELECT MAX(recorded_at) AS recorded_at FROM chat_history_media WHERE chat_key = ?
+                )
+                """,
+                (chat_key, chat_key),
             ).fetchone()[0]
             if max_recorded is None:
                 conn.execute("DELETE FROM chat_history_chats WHERE chat_key = ?", (chat_key,))
@@ -789,6 +842,146 @@ class ChatHistoryStore:
                 max_age_seconds=max_age_seconds,
                 now=now,
             )
+
+    def save_media_descriptors(
+        self,
+        chat_key: str,
+        descriptors: Sequence[tuple[int | str, bytes]],
+        *,
+        overwrite: bool = True,
+        max_descriptor_bytes: int = MAX_MEDIA_DESCRIPTOR_BYTES,
+    ) -> int:
+        """Persist bounded, opaque media descriptors (never raw media bytes) for one scoped chat."""
+        if not descriptors:
+            return 0
+        deduped: dict[str, bytes] = {}
+        for raw_id, blob in descriptors:
+            if raw_id is None or isinstance(raw_id, bool):
+                continue
+            msg_id = str(raw_id).strip()
+            if (
+                not msg_id
+                or not isinstance(blob, (bytes, bytearray))
+                or not 0 < len(blob) <= max_descriptor_bytes
+            ):
+                continue
+            deduped[msg_id] = bytes(blob)
+        if not deduped:
+            return 0
+
+        now = self._clock()
+        cutoff = now - self.retention_seconds if self.retention_seconds > 0 else 0.0
+        with self._lock:
+            if self._closed:
+                return 0
+            conn = self._connect_locked()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                before_changes = conn.total_changes
+                existing: dict[str, tuple[float, bytes]] = {}
+                msg_ids = list(deduped)
+                for start in range(0, len(msg_ids), _SQLITE_IN_CHUNK_SIZE):
+                    chunk = msg_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT msg_id, recorded_at, descriptor
+                        FROM chat_history_media
+                        WHERE chat_key = ? AND msg_id IN ({placeholders})
+                        """,
+                        (chat_key, *chunk),
+                    ).fetchall()
+                    for mid, rec_at, desc in rows:
+                        existing[str(mid)] = (float(rec_at), bytes(desc))
+
+                rows_to_insert: list[tuple[Any, ...]] = []
+                rows_to_update: list[tuple[Any, ...]] = []
+                for mid, blob in deduped.items():
+                    prev = existing.get(mid)
+                    if prev is not None:
+                        prev_recorded_at, prev_blob = prev
+                        if not overwrite:
+                            continue
+                        if cutoff > 0 and prev_recorded_at < cutoff:
+                            continue
+                        if prev_blob == blob:
+                            continue
+                        rows_to_update.append((blob, chat_key, mid))
+                    else:
+                        rows_to_insert.append((chat_key, mid, now, blob))
+
+                if rows_to_insert:
+                    conn.executemany(
+                        """
+                        INSERT OR IGNORE INTO chat_history_media (
+                            chat_key, msg_id, recorded_at, descriptor
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        rows_to_insert,
+                    )
+                if rows_to_update:
+                    conn.executemany(
+                        """
+                        UPDATE chat_history_media
+                        SET descriptor = ?
+                        WHERE chat_key = ? AND msg_id = ?
+                        """,
+                        rows_to_update,
+                    )
+                changed = conn.total_changes - before_changes
+                self._prune_chat_media_locked(conn, chat_key, cutoff=cutoff)
+                max_recorded = conn.execute(
+                    """
+                    SELECT MAX(recorded_at) FROM (
+                        SELECT MAX(recorded_at) AS recorded_at FROM chat_history_messages WHERE chat_key = ?
+                        UNION ALL
+                        SELECT MAX(recorded_at) AS recorded_at FROM chat_history_media WHERE chat_key = ?
+                    )
+                    """,
+                    (chat_key, chat_key),
+                ).fetchone()[0]
+                if max_recorded is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO chat_history_chats (chat_key, updated_at)
+                        VALUES (?, ?)
+                        ON CONFLICT(chat_key) DO UPDATE SET
+                            updated_at = MAX(chat_history_chats.updated_at, excluded.updated_at)
+                        """,
+                        (chat_key, float(max_recorded)),
+                    )
+                self._maybe_prune_global_locked(conn, now=now, cutoff=cutoff)
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            return changed
+
+    def load_media_descriptor(self, chat_key: str, msg_id: int | str) -> bytes | None:
+        """Return one non-expired persisted media descriptor for `(chat_key, msg_id)`."""
+        if msg_id is None or isinstance(msg_id, bool):
+            return None
+        key = str(msg_id).strip()
+        if not key:
+            return None
+        now = self._clock()
+        cutoff = now - self.retention_seconds if self.retention_seconds > 0 else 0.0
+        with self._lock:
+            if self._closed:
+                return None
+            conn = self._connect_locked()
+            row = conn.execute(
+                """
+                SELECT descriptor
+                FROM chat_history_media
+                WHERE chat_key = ? AND msg_id = ?
+                  AND (? <= 0 OR recorded_at >= ?)
+                """,
+                (chat_key, key, cutoff, cutoff),
+            ).fetchone()
+            return bytes(row[0]) if row is not None and row[0] is not None else None
 
     def chat_count(self) -> int:
         with self._lock:

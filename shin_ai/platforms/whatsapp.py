@@ -33,9 +33,11 @@ from shin_ai.platforms.whatsapp_mentions import (
 )
 from shin_ai.platforms.whatsapp_message import (
     apply_media,
+    deserialize_media_descriptor,
     extract_context_info,
     extract_text_and_caption,
     resolve_mentions_and_text,
+    serialize_media_descriptor,
     unwrap_message,
 )
 from shin_ai.platforms.whatsapp_runtime import (
@@ -54,7 +56,12 @@ from shin_ai.platforms.whatsapp_runtime import (
 )
 from shin_ai.services.native_work import NativeWorkLimiter
 from shin_ai.settings import get_settings
-from shin_ai.utils.context_manager import seed_chat_history
+from shin_ai.utils.context_manager import (
+    load_chat_media_descriptor_async,
+    save_chat_media_descriptors,
+    save_chat_media_descriptors_async,
+    seed_chat_history,
+)
 from shin_ai.utils.logger_config import logger
 
 WHATSAPP_STICKERS_DIR = DATA_DIR / "whatsapp_stickers"
@@ -387,6 +394,18 @@ class WhatsAppPlatform(PlatformAdapter):
         apply_media(quoted, quoted_body)
         return quoted
 
+    def _cache_unified_message(self, unified: UnifiedMessage, *, overwrite: bool = True) -> None:
+        cache_key = (str(unified.chat.id), str(unified.id))
+        with self._lock():
+            if (
+                not overwrite
+                and find_cache_key(self._unified_message_cache, unified.chat.id, unified.id) is not None
+            ):
+                return
+            self._unified_message_cache[cache_key] = unified
+            self._unified_message_cache.move_to_end(cache_key)
+        self._trim_cache_if_needed()
+
     def _cache_message(self, unified: UnifiedMessage, event_msg: MessageEventType) -> None:
         cache_key = (str(unified.chat.id), str(unified.id))
         with self._cache_lock:
@@ -415,6 +434,29 @@ class WhatsAppPlatform(PlatformAdapter):
     async def ingest_event_message(self, event_msg: MessageEventType) -> UnifiedMessage:
         unified = await self.to_unified_message(event_msg)
         self._cache_message(unified, event_msg)
+        quoted = unified.reply_to_message
+        if quoted is not None:
+            self._cache_unified_message(quoted, overwrite=False)
+        if str(unified.chat.id).lower() != "status@broadcast":
+            own_descriptor = serialize_media_descriptor(unified)
+            if own_descriptor is not None:
+                await save_chat_media_descriptors_async(
+                    self.platform_name,
+                    unified.chat.id,
+                    [(unified.id, own_descriptor)],
+                    coordination_scope=self.coordination_scope,
+                    overwrite=True,
+                )
+            if quoted is not None:
+                quoted_descriptor = serialize_media_descriptor(quoted)
+                if quoted_descriptor is not None:
+                    await save_chat_media_descriptors_async(
+                        self.platform_name,
+                        unified.chat.id,
+                        [(quoted.id, quoted_descriptor)],
+                        coordination_scope=self.coordination_scope,
+                        overwrite=False,
+                    )
         return unified
 
     def ingest_history_sync(self, event: Any, *, max_per_chat: int | None = None) -> dict[str, int]:
@@ -554,6 +596,8 @@ class WhatsAppPlatform(PlatformAdapter):
                     else None,
                 )
                 apply_media(unified, body)
+                if context_info and context_info.stanzaID and context_info.quotedMessage.ListFields():
+                    unified.reply_to_message = self._build_quoted_message(context_info, chat)
                 if not (
                     unified.text
                     or unified.caption
@@ -571,14 +615,32 @@ class WhatsAppPlatform(PlatformAdapter):
                 continue
             ordered.sort(key=lambda pair: pair[0])
             recent_msgs = [msg for _, msg in ordered[-max_per_chat:]]
+            media_descriptors: dict[str, bytes] = {}
             with self._cache_lock:
                 for unified in recent_msgs:
+                    own_desc = serialize_media_descriptor(unified)
+                    if own_desc is not None:
+                        media_descriptors[str(unified.id)] = own_desc
+                    quoted = unified.reply_to_message
+                    if quoted is not None and str(quoted.id) not in media_descriptors:
+                        quoted_desc = serialize_media_descriptor(quoted)
+                        if quoted_desc is not None:
+                            media_descriptors[str(quoted.id)] = quoted_desc
                     if find_cache_key(self._unified_message_cache, unified.chat.id, unified.id) is not None:
                         continue
                     cache_key = (str(unified.chat.id), str(unified.id))
                     self._unified_message_cache[cache_key] = unified
                     self._unified_message_cache.move_to_end(cache_key)
             self._trim_cache_if_needed()
+
+            if media_descriptors:
+                save_chat_media_descriptors(
+                    self.platform_name,
+                    chat_id,
+                    list(media_descriptors.items()),
+                    coordination_scope=scope,
+                    overwrite=False,
+                )
 
             seeded = seed_chat_history(
                 self.platform_name,
@@ -968,13 +1030,20 @@ class WhatsAppPlatform(PlatformAdapter):
     async def send_message(
         self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
     ) -> int | str:
+        sent_id, _ = await self.send_message_with_target(chat_id, text, reply_to_message_id)
+        return sent_id
+
+    async def send_message_with_target(
+        self, chat_id: int | str, text: str, reply_to_message_id: int | str | None = None
+    ) -> tuple[int | str, int | str | None]:
         chat_jid = self._chat_id_to_jid(chat_id)
         raw_quoted = (
             self.get_cached_raw_message(chat_id, str(reply_to_message_id)) if reply_to_message_id else None
         )
 
         if raw_quoted:
-            return await self._send_quoted_message(raw_quoted, text)
+            sent_id = await self._send_quoted_message(raw_quoted, text)
+            return sent_id, reply_to_message_id
 
         formatted_text, mentioned_jids = await self._prepare_outgoing_mentions(chat_jid, text)
         if mentioned_jids:
@@ -985,7 +1054,7 @@ class WhatsAppPlatform(PlatformAdapter):
         else:
             response = await self._run_sync(self.client.send_message, chat_jid, formatted_text)
         await self._cache_outgoing_message(chat_jid, response)
-        return response.ID
+        return response.ID, None
 
     def _resolve_sticker_source(self, sticker_id: str) -> str | None:
         """
@@ -1141,6 +1210,22 @@ class WhatsAppPlatform(PlatformAdapter):
         cached = self._get_cached_unified_message(chat_id, message_id)
         if cached:
             return cached
+
+        raw_descriptor = await load_chat_media_descriptor_async(
+            self.platform_name,
+            chat_id,
+            str(message_id),
+            coordination_scope=self.coordination_scope,
+        )
+        if raw_descriptor is not None:
+            restored = deserialize_media_descriptor(
+                raw_descriptor,
+                chat_id=normalize_jid_identity(str(chat_id)) or str(chat_id),
+                msg_id=str(message_id),
+            )
+            if restored is not None:
+                self._cache_unified_message(restored, overwrite=False)
+                return restored
 
         # Best effort fallback for clients exposing message retrieval APIs.
         chat_jid = self._chat_id_to_jid(chat_id)

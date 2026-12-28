@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable
 
-from shin_ai.platforms.models import UnifiedMedia, UnifiedMessage, UnifiedMessageEntity, UnifiedUser
+from shin_ai.platforms.models import (
+    UnifiedChat,
+    UnifiedMedia,
+    UnifiedMessage,
+    UnifiedMessageEntity,
+    UnifiedUser,
+    is_inline_image,
+)
 from shin_ai.platforms.whatsapp_helpers import extract_local_user_id, media_id, normalize_jid_identity
 from shin_ai.platforms.whatsapp_mentions import replace_mention_token
-from shin_ai.platforms.whatsapp_runtime import ContextInfoType, WaMessageType
+from shin_ai.platforms.whatsapp_runtime import ContextInfoType, WaMessage, WaMessageType
 
 
 def unwrap_message(message: WaMessageType) -> WaMessageType:
@@ -224,3 +233,164 @@ def build_text_caption_entities(
         text_entities = []
 
     return text_entities, caption_entities
+
+
+_STRIP_MEDIA_FIELDS: dict[str, tuple[str, ...]] = {
+    "audioMessage": ("contextInfo", "streamingSidecar", "waveform"),
+    "imageMessage": (
+        "JPEGThumbnail",
+        "contextInfo",
+        "firstScanSidecar",
+        "scansSidecar",
+        "thumbnailDirectPath",
+        "thumbnailSHA256",
+        "thumbnailEncSHA256",
+        "interactiveAnnotations",
+        "annotations",
+    ),
+    "stickerMessage": ("pngThumbnail", "contextInfo", "firstFrameSidecar"),
+    "documentMessage": (
+        "JPEGThumbnail",
+        "contextInfo",
+        "thumbnailDirectPath",
+        "thumbnailSHA256",
+        "thumbnailEncSHA256",
+    ),
+}
+
+
+def _extract_downloadable_wa_message(unified_msg: UnifiedMessage) -> WaMessageType | None:
+    handles: list[UnifiedMedia] = [
+        handle
+        for handle in (unified_msg.voice, unified_msg.audio, unified_msg.photo, unified_msg.sticker)
+        if handle is not None
+    ]
+    if is_inline_image(unified_msg.document):
+        assert unified_msg.document is not None
+        handles.append(unified_msg.document)
+    if not handles:
+        return None
+
+    source_wa: WaMessageType | None = None
+    for handle in handles:
+        payload = handle.native_obj
+        if isinstance(payload, dict):
+            candidate = payload.get("wa_message")
+        else:
+            candidate = payload
+        if isinstance(candidate, WaMessage):
+            source_wa = candidate
+            break
+    if source_wa is None:
+        return None
+
+    compact = WaMessage()
+    copied_any = False
+    for field_name, strip_fields in _STRIP_MEDIA_FIELDS.items():
+        if field_name == "documentMessage" and not is_inline_image(unified_msg.document):
+            continue
+        source_sub = getattr(source_wa, field_name, None)
+        if source_sub is None or not source_sub.ListFields():
+            continue
+        target_sub = getattr(compact, field_name)
+        target_sub.CopyFrom(source_sub)
+        known_fields = target_sub.DESCRIPTOR.fields_by_name
+        for strip_name in strip_fields:
+            if strip_name in known_fields:
+                target_sub.ClearField(strip_name)
+        copied_any = True
+
+    return compact if copied_any else None
+
+
+def serialize_media_descriptor(unified_msg: UnifiedMessage) -> bytes | None:
+    """Serialize compact WhatsApp media download pointers (never media bytes or thumbnails)."""
+    compact_wa = _extract_downloadable_wa_message(unified_msg)
+    if compact_wa is None:
+        return None
+    wa_bytes = compact_wa.SerializeToString()
+    if not wa_bytes:
+        return None
+
+    sender = unified_msg.from_user
+    envelope = {
+        "v": 1,
+        "chat_type": unified_msg.chat.type,
+        "chat_title": unified_msg.chat.title,
+        "sender_id": str(sender.id) if sender else "",
+        "sender_username": sender.username if sender else None,
+        "sender_name": sender.first_name if sender else "",
+        "sender_is_self": bool(sender.is_self) if sender else False,
+        "date": float(unified_msg.date or 0.0),
+        "wa_b64": base64.b64encode(wa_bytes).decode("ascii"),
+    }
+    return json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def deserialize_media_descriptor(
+    raw: bytes,
+    *,
+    chat_id: str,
+    msg_id: str,
+) -> UnifiedMessage | None:
+    """Reconstruct a UnifiedMessage with downloadable media handles from a persisted descriptor."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("v") != 1:
+            return None
+        wa_b64 = data.get("wa_b64")
+        if not isinstance(wa_b64, str) or not wa_b64:
+            return None
+        wa_msg = WaMessage()
+        wa_msg.ParseFromString(base64.b64decode(wa_b64))
+    except Exception:
+        return None
+
+    body = unwrap_message(wa_msg)
+    norm_chat = normalize_jid_identity(chat_id) or chat_id
+    chat_type = str(data.get("chat_type") or ("GROUP" if norm_chat.endswith("@g.us") else "PRIVATE"))
+    chat_title = data.get("chat_title") if isinstance(data.get("chat_title"), str) else None
+    chat = UnifiedChat(id=norm_chat, title=chat_title, type=chat_type)
+
+    sender_id = str(data.get("sender_id") or "")
+    sender_name = (
+        str(data.get("sender_name") or "") or extract_local_user_id(sender_id) or sender_id or "unknown"
+    )
+    sender_username = data.get("sender_username") if isinstance(data.get("sender_username"), str) else None
+    from_user = (
+        UnifiedUser(
+            id=sender_id,
+            username=sender_username,
+            first_name=sender_name,
+            is_self=bool(data.get("sender_is_self")),
+        )
+        if sender_id
+        else None
+    )
+
+    text, caption = extract_text_and_caption(body)
+    try:
+        date = float(data.get("date") or 0.0)
+    except (TypeError, ValueError):
+        date = 0.0
+
+    unified = UnifiedMessage(
+        platform="whatsapp",
+        id=str(msg_id),
+        chat=chat,
+        from_user=from_user,
+        text=text,
+        caption=caption,
+        date=date,
+        native_msg=body,
+    )
+    apply_media(unified, body)
+    if not (
+        unified.voice
+        or unified.audio
+        or unified.photo
+        or unified.sticker
+        or is_inline_image(unified.document)
+    ):
+        return None
+    return unified

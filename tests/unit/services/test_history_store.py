@@ -254,3 +254,54 @@ def test_legacy_migration_drops_discord_rows_without_migrating(tmp_path) -> None
         store.close()
 
     assert discord_secret.encode("utf-8") not in db_path.read_bytes()
+
+
+def test_media_descriptors_enforce_bounds_retention_overwrite_and_deletions() -> None:
+    now = [1_000.0]
+    store = ChatHistoryStore(
+        None,
+        max_chats=2,
+        messages_per_chat=2,
+        retention_seconds=100.0,
+        clock=lambda: now[0],
+    )
+    try:
+        # Oversized and empty descriptors are rejected cleanly.
+        assert store.save_media_descriptors("chat_a", [("m0", b""), ("big", b"x" * 20_000)]) == 0
+        assert store.load_media_descriptor("chat_a", "big") is None
+
+        # Per-chat messages_per_chat cap keeps only the newest 2 descriptors.
+        assert store.save_media_descriptors("chat_a", [("m1", b"d1")]) == 1
+        now[0] = 1_010.0
+        assert store.save_media_descriptors("chat_a", [("m2", b"d2")]) == 1
+        now[0] = 1_020.0
+        assert store.save_media_descriptors("chat_a", [("m3", b"d3")]) == 1
+        assert store.load_media_descriptor("chat_a", "m1") is None
+        assert store.load_media_descriptor("chat_a", "m2") == b"d2"
+        assert store.load_media_descriptor("chat_a", "m3") == b"d3"
+
+        # overwrite=False preserves existing richer descriptors; overwrite=True replaces them.
+        assert store.save_media_descriptors("chat_a", [("m2", b"quoted")], overwrite=False) == 0
+        assert store.load_media_descriptor("chat_a", "m2") == b"d2"
+        assert store.save_media_descriptors("chat_a", [("m2", b"full")], overwrite=True) == 1
+        assert store.load_media_descriptor("chat_a", "m2") == b"full"
+
+        # Confirmed deletions remove matching media descriptors too.
+        store.reconcile_and_load("chat_a", [], delete_ids=("m2",))
+        assert store.load_media_descriptor("chat_a", "m2") is None
+
+        # Global max_chats cap evicts the oldest chat's media descriptors.
+        now[0] = 1_030.0
+        store.save_media_descriptors("chat_b", [("b1", b"db1")])
+        now[0] = 1_040.0
+        store.save_media_descriptors("chat_c", [("c1", b"dc1")])
+        assert store.load_media_descriptor("chat_a", "m3") is None
+        assert store.load_media_descriptor("chat_b", "b1") == b"db1"
+        assert store.load_media_descriptor("chat_c", "c1") == b"dc1"
+
+        # Retention expiry hides expired descriptors on load.
+        now[0] = 1_200.0
+        assert store.load_media_descriptor("chat_b", "b1") is None
+        assert store.load_media_descriptor("chat_c", "c1") is None
+    finally:
+        store.close()

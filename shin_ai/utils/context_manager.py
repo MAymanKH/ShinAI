@@ -43,12 +43,15 @@ __all__ = [
     "get_recent_media_messages",
     "is_expired_relative",
     "load_chat_history_async",
+    "load_chat_media_descriptor_async",
     "mentioned_users",
     "preserve_reply_hints",
     "reconcile_and_load_history_async",
     "reply_parent_id",
     "reset_context_buffer",
     "same_message_scope",
+    "save_chat_media_descriptors",
+    "save_chat_media_descriptors_async",
     "scoped_chat_messages",
     "search_chat_history",
     "seed_chat_history",
@@ -402,6 +405,77 @@ def seed_chat_history(
         reference_timestamp=reference_timestamp,
         uses_integer_message_ids=uses_integer_message_ids,
     )
+
+
+def save_chat_media_descriptors(
+    platform: str,
+    chat_id: int | str,
+    descriptors: Sequence[tuple[int | str, bytes]],
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+    overwrite: bool = True,
+) -> int:
+    """Persist bounded platform media descriptors synchronously (for SDK callback threads)."""
+    if not descriptors:
+        return 0
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    try:
+        return _get_store().save_media_descriptors(chat_key, descriptors, overwrite=overwrite)
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not persist chat media descriptors",
+            exc_info=True,
+            extra={"event_name": "context_store.write_failed"},
+        )
+        return 0
+
+
+async def save_chat_media_descriptors_async(
+    platform: str,
+    chat_id: int | str,
+    descriptors: Sequence[tuple[int | str, bytes]],
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+    overwrite: bool = True,
+) -> None:
+    """Persist bounded platform media descriptors off the asyncio event loop."""
+    if not descriptors:
+        return
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    store = _get_store()
+    try:
+        await store.run_async(store.save_media_descriptors, chat_key, descriptors, overwrite=overwrite)
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not persist chat media descriptors",
+            exc_info=True,
+            extra={"event_name": "context_store.write_failed"},
+        )
+
+
+async def load_chat_media_descriptor_async(
+    platform: str,
+    chat_id: int | str,
+    msg_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> bytes | None:
+    """Load one non-expired persisted media descriptor off the asyncio event loop."""
+    chat_key = _get_chat_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    store = _get_store()
+    try:
+        result = await store.run_async(store.load_media_descriptor, chat_key, msg_id)
+        return bytes(result) if result is not None else None
+    except (OSError, sqlite3.Error):
+        logger.warning(
+            "Could not load persisted chat media descriptor",
+            exc_info=True,
+            extra={"event_name": "context_store.read_failed"},
+        )
+        return None
 
 
 async def reconcile_and_load_history_async(
