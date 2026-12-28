@@ -553,6 +553,27 @@ def test_already_replied_explicit_reply_to_segment_is_dropped(monkeypatch) -> No
         assert outcome2 == ("delivered", None)
         assert sent_calls == [[("مين اللي بيغش يا عم", trigger.id), ("اهدى شوية", None)]]
 
+        # Case 3: a direct interaction sent *after* the bot's reply (e.g. user asking for
+        # elaboration or missing the earlier reply) is still allowed to target old_id.
+        followup_trigger = UnifiedMessage(
+            platform="whatsapp",
+            id="AC_FOLLOWUP_ELABORATE",
+            chat=chat,
+            from_user=mohamed,
+            text="وضح أكتر عن كلام عمر يا بوت",
+            mentioned=True,
+            date=1_798_485_040.0,
+        )
+        sent_calls.clear()
+        monkeypatch.setattr(
+            handler,
+            "call_ai_provider",
+            AsyncMock(return_value=(f"[REPLY_TO:{old_id}] أقصد إن عاصم اللي اقترح الفكرة أصلاً", [])),
+        )
+        outcome3 = await handler._run_interaction(_WhatsAppFake(), followup_trigger)
+        assert outcome3 == ("delivered", None)
+        assert sent_calls == [[("أقصد إن عاصم اللي اقترح الفكرة أصلاً", old_id)]]
+
     asyncio.run(scenario())
 
 

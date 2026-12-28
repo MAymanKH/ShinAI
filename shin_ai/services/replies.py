@@ -39,7 +39,7 @@ REPLIES_FILE = DATA_DIR / "bot_replies.json"
 _next_message_watch: OrderedDict[str, bool] = OrderedDict()
 _chat_activity_seq: OrderedDict[str, int] = OrderedDict()
 _outgoing_reply_seq: OrderedDict[str, int] = OrderedDict()
-_replied_targets: OrderedDict[str, deque[str]] = OrderedDict()
+_replied_targets: OrderedDict[str, deque[tuple[int, str]]] = OrderedDict()
 
 # In-memory cache of the replies file. Loaded lazily on first access.
 _replies_cache: dict[str, list[str]] | None = None
@@ -99,11 +99,20 @@ def get_recent_replied_targets(
     *,
     coordination_scope: str | None = None,
     thread_id: int | str | None = None,
+    after_seq: int | None = None,
 ) -> frozenset[str]:
-    """Return message IDs recently replied to by the bot in one scoped chat/thread."""
+    """Return message IDs recently replied to by the bot in one scoped chat/thread.
+
+    When ``after_seq`` is given, return only targets replied to strictly after that
+    outgoing-reply sequence number.
+    """
     key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
     targets = _replied_targets.get(key)
-    return frozenset(targets) if targets else frozenset()
+    if not targets:
+        return frozenset()
+    if after_seq is None:
+        return frozenset(target_id for _, target_id in targets)
+    return frozenset(target_id for seq, target_id in targets if seq > after_seq)
 
 
 def set_next_message_watch(
@@ -286,7 +295,8 @@ async def save_reply(
         if scoped_chat_id not in _outgoing_reply_seq:
             while len(_outgoing_reply_seq) >= max_chats:
                 _outgoing_reply_seq.popitem(last=False)
-        _outgoing_reply_seq[scoped_chat_id] = _outgoing_reply_seq.get(scoped_chat_id, 0) + 1
+        next_seq = _outgoing_reply_seq.get(scoped_chat_id, 0) + 1
+        _outgoing_reply_seq[scoped_chat_id] = next_seq
         _outgoing_reply_seq.move_to_end(scoped_chat_id)
         if reply_to_id is not None:
             target_str = str(reply_to_id)
@@ -294,9 +304,7 @@ async def save_reply(
                 while len(_replied_targets) >= max_chats:
                     _replied_targets.popitem(last=False)
                 _replied_targets[scoped_chat_id] = deque(maxlen=100)
-            targets = _replied_targets[scoped_chat_id]
-            if target_str not in targets:
-                targets.append(target_str)
+            _replied_targets[scoped_chat_id].append((next_seq, target_str))
             _replied_targets.move_to_end(scoped_chat_id)
 
     # Keep only last 100 replies per chat

@@ -13,7 +13,7 @@ import random
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from contextvars import Context
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -211,6 +211,7 @@ RequestOutcome = tuple[RequestStatus, str | None]
 _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
 _memory_save_queue: MemorySaveQueue | None = None
 _shutting_down = False
+_admitted_bot_reply_seq: ContextVar[int | None] = ContextVar("admitted_bot_reply_seq", default=None)
 
 
 _CAPACITY_MESSAGE = (
@@ -517,7 +518,11 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
                 )
                 status, reason = "skipped", "bot_replied_while_queued"
             else:
-                status, reason = await _run_interaction(platform, msg)
+                seq_token = _admitted_bot_reply_seq.set(payload.bot_reply_seq)
+                try:
+                    status, reason = await _run_interaction(platform, msg)
+                finally:
+                    _admitted_bot_reply_seq.reset(seq_token)
             duration_ms = round((time.monotonic() - started) * 1_000)
             logger.info(
                 "Interaction finished (status=%s reason=%s queue_wait_ms=%d duration_ms=%d)",
@@ -641,10 +646,11 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             deleted_ids=history.deleted_ids,
         )
 
-        if _get_interaction_type(effective_msg) == "RANDOM INTERJECTION":
-            trigger_order = chronological_sort_key(
-                trigger_entry, uses_integer_message_ids=platform.uses_integer_message_ids
-            )
+        interaction_type = _get_interaction_type(effective_msg)
+        trigger_order = chronological_sort_key(
+            trigger_entry, uses_integer_message_ids=platform.uses_integer_message_ids
+        )
+        if interaction_type == "RANDOM INTERJECTION":
             if any(
                 entry.get("is_bot")
                 and chronological_sort_key(entry, uses_integer_message_ids=platform.uses_integer_message_ids)
@@ -715,16 +721,40 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
                 },
             },
         )
-        already_replied_ids = frozenset(
-            str(entry["reply_to_id"])
-            for entry in (*history.entries, *reply_result.ancestors)
-            if entry.get("is_bot") and entry.get("reply_to_id") is not None
-        ) | get_recent_replied_targets(
-            platform.platform_name,
-            effective_msg.chat.id,
-            coordination_scope=platform.coordination_scope,
-            thread_id=effective_msg.chat.thread_id,
-        )
+        # On unprompted random interjections, block any explicit [REPLY_TO:<id>] aimed at a
+        # message [YOU] already answered. On direct/speculative turns, only block targets that
+        # [YOU] answered *after* this trigger arrived (while queued), so a user who subsequently
+        # asks for elaboration or missed an earlier reply can still get another reply on that
+        # message when the situation calls for it.
+        admitted_seq = _admitted_bot_reply_seq.get()
+        if interaction_type == "RANDOM INTERJECTION":
+            already_replied_ids = frozenset(
+                str(entry["reply_to_id"])
+                for entry in (*history.entries, *reply_result.ancestors)
+                if entry.get("is_bot") and entry.get("reply_to_id") is not None
+            ) | get_recent_replied_targets(
+                platform.platform_name,
+                effective_msg.chat.id,
+                coordination_scope=platform.coordination_scope,
+                thread_id=effective_msg.chat.thread_id,
+            )
+        else:
+            already_replied_ids = frozenset(
+                str(entry["reply_to_id"])
+                for entry in (*history.entries, *reply_result.ancestors)
+                if entry.get("is_bot")
+                and entry.get("reply_to_id") is not None
+                and chronological_sort_key(entry, uses_integer_message_ids=platform.uses_integer_message_ids)
+                > trigger_order
+            )
+            if admitted_seq is not None:
+                already_replied_ids |= get_recent_replied_targets(
+                    platform.platform_name,
+                    effective_msg.chat.id,
+                    coordination_scope=platform.coordination_scope,
+                    thread_id=effective_msg.chat.thread_id,
+                    after_seq=admitted_seq,
+                )
 
         return await _execute_frozen_message(
             platform=platform,
