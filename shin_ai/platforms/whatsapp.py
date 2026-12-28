@@ -1171,7 +1171,7 @@ class WhatsAppPlatform(PlatformAdapter):
         """Return recent in-memory cached or history-synced messages for this WhatsApp chat."""
         target_chat = str(message.chat.id)
         target_id = str(message.id)
-        count = max(1, min(limit, 100))
+        count = max(1, limit)
         with self._cache_lock:
             cached = [
                 unified

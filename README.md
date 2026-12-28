@@ -269,8 +269,8 @@ Copy `shin_ai/data/stickers_template.py` to `shin_ai/data/stickers.py` and map s
 platform clients, registers handlers and owns startup and shutdown. Under
 `shin_ai/`: `platforms/` wraps each chat SDK behind one adapter, `handlers/`
 turns platform events into unified messages, `core/` owns the interaction
-pipeline, `providers/` speaks to the models, `services/` and `utils/` hold the
-bounded stateful pieces, and `coordination/` is the cross-instance state.
+pipeline, `providers/` speaks to the models, `services/` owns bounded state,
+`utils/` supplies shared helpers, and `coordination/` manages cross-instance state.
 
 For component responsibilities, the startup sequence and extension rules, see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -417,7 +417,7 @@ Each AI request sends a static system prompt plus a two-block user prompt (`<con
 |--------------------|----------------|---------|
 | **`<conversation>`** | Up to 30 recent messages (including trigger) + up to 10 missing reply ancestors, targeting 24,000 characters after escaping (4,096 chars per historical message) | One chronological transcript with date separators, `#id`, speaker `[u:...]`, bot `[YOU]`, `↳ #id Name` reply links, mentions, and media labels. Prioritizes full trigger, direct parent, older ancestors, then newest. |
 | **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id`, interaction type, and relevant usernames/preferred names when known. |
-| **Chat History Search** | Up to 100 scoped messages per interaction | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
+| **Chat History Search** | Up to `runtime.context.messages_per_chat` scoped messages (default 100) | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
 | **Long-term Memory** | Tool-only (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges save in the background. |
 | **Live Action Authorization** | Action execution only | Moderation and group management check live admin/owner roles before mutating chat state; prompt building makes no status requests. |
 
@@ -453,10 +453,11 @@ resolution, history search, and media tools:
 - **WhatsApp** uses bounded local SQLite persistence (`data/chat_context.sqlite3`)
   plus `HistorySyncEv` without letting sync overwrite newer live entries.
 
-SQLite persistence retains up to 100 messages per chat/topic across 2,000 chats
-with a seven-day retention window (`runtime.context.retention_seconds`) enforced
-on both read and prune by local recording time, runs off the asyncio event loop,
-and stores text/metadata only (never media bytes). Set
+By default, SQLite retains 100 messages per chat or topic across 2,000 chats.
+Adjust these limits with `runtime.context.messages_per_chat` and
+`runtime.context.max_chats`. Reads and pruning enforce a seven-day window
+(`runtime.context.retention_seconds`) from the time of local recording.
+SQLite runs off the asyncio event loop and stores only text and metadata. Set
 `runtime.context.database_path` to `null` to keep local history strictly in
 memory. Use `memory_lookup_tool` for older exchanges recorded in long-term memory.
 

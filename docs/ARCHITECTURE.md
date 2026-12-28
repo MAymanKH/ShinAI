@@ -105,8 +105,9 @@ refetching per tool:
   (fresh fetches overwrite stale saved duplicates without resetting `recorded_at`
   or reviving expired rows, and prune only explicit matching empty/tombstone IDs
   while preserving forum topics, valid fallback history, and newer live
-  arrivals; freshly fetched messages older than `retention_seconds` stay visible
-  in the in-memory interaction snapshot without being persisted to SQLite).
+  arrivals). Newly discovered messages older than `retention_seconds` stay in
+  memory for this interaction. Edits to retained messages preserve their original
+  local expiration time.
   Confirmed deletions stay unavailable across inline quotes, reply resolution,
   history search, and media tools. If SQLite is unwritable, fresh results still
   merge over stale local rows in memory; on fetch failure, the handler falls
@@ -115,15 +116,17 @@ refetching per tool:
 
 Persisted history reloads after initial acquisition only when intervening async
 work (speculative preflight or remote reply lookups) could allow newer local
-arrivals. `search_chat_history` searches up to 100 scoped messages and can also
-retrieve injected extra reply ancestors outside the 100-message window by ID
+arrivals. `search_chat_history` searches the configured recent window and can
+also retrieve injected extra reply ancestors outside that window by ID
 within the same interaction scope. Local SQLite persistence lives at
 `runtime.context.database_path` (or `:memory:` when set to `null`), retains up
 to `runtime.context.messages_per_chat` (default 100) messages across `max_chats`
 (2,000) chats, enforces seven-day expiry on both reads and prunes by local
-recording time (`recorded_at`), runs writes and reads off the asyncio event loop
-on a single worker thread, and safely migrates legacy `chat_context_*` tables to
-`chat_history_*` without leaving orphan plaintext. All history, reply, search,
+recording time (`recorded_at`), and runs asynchronous reads and writes on a
+single worker. WhatsApp history sync runs on the SDK callback thread. Store
+replacement drains queued work before closing the connection. The store migrates
+legacy `chat_context_*` tables to `chat_history_*` without leaving orphan plaintext.
+All history, reply, search,
 and media paths enforce credential, platform, canonical chat, and topic/thread
 isolation (including Telegram forum topics via `message_thread_id`).
 

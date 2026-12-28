@@ -9,8 +9,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
@@ -53,6 +52,23 @@ CREATE INDEX IF NOT EXISTS idx_chat_history_messages_order
 CREATE INDEX IF NOT EXISTS idx_chat_history_messages_recorded
     ON chat_history_messages(recorded_at);
 """
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    # Simultaneous journal-mode upgrades can return SQLITE_BUSY without
+    # invoking SQLite's busy handler. Retry only that transient condition.
+    deadline = time.monotonic() + _SQLITE_TIMEOUT_SECONDS
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            return
+        except sqlite3.OperationalError as error:
+            if (
+                getattr(error, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.01)
 
 
 def is_expired_relative(
@@ -256,7 +272,9 @@ class ChatHistoryStore:
         self.retention_seconds = retention_seconds
         self._clock = clock
         self._lock = threading.RLock()
-        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+        self._submit_lock = threading.Lock()
+        self._closing: Future[None] | None = None
+        self._executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="shinai-history-db",
         )
@@ -267,16 +285,11 @@ class ChatHistoryStore:
 
     async def run_async(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Execute a store method on the dedicated single-worker thread off the event loop."""
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            executor = self._executor
-            if self._closed or executor is None:
+        with self._submit_lock:
+            if self._closing is not None:
                 return None
-            try:
-                future = loop.run_in_executor(executor, partial(fn, *args, **kwargs))
-            except RuntimeError:
-                return None
-        return await future
+            future = self._executor.submit(fn, *args, **kwargs)
+        return await asyncio.wrap_future(future)
 
     def _connect_locked(self) -> sqlite3.Connection:
         if self._connection is not None:
@@ -295,7 +308,7 @@ class ChatHistoryStore:
         try:
             conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_TIMEOUT_MS}")
             if self.database_path is not None:
-                conn.execute("PRAGMA journal_mode=WAL")
+                _enable_wal(conn)
                 conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(_SCHEMA)
             if _query_legacy_tables(conn):
@@ -561,6 +574,8 @@ class ChatHistoryStore:
                 deduped[str(clean["msg_id"])] = clean
         del_id_strs = [str(mid) for mid in delete_ids if mid is not None and not isinstance(mid, bool)]
         del_id_set = frozenset(del_id_strs)
+        for mid in del_id_set:
+            deduped.pop(mid, None)
         if not deduped and not del_id_strs:
             return 0
 
@@ -782,37 +797,36 @@ class ChatHistoryStore:
             conn = self._connect_locked()
             return int(conn.execute("SELECT COUNT(*) FROM chat_history_chats").fetchone()[0])
 
-    def close(self) -> None:
+    def _close_connection(self) -> None:
         with self._lock:
-            if self._closed:
-                return
             self._closed = True
-            executor = self._executor
-            self._executor = None
-        if executor is not None:
-            executor.shutdown(wait=True)
-        with self._lock:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
+
+    def start_close(self) -> Future[None]:
+        """Stop accepting submissions and close on the worker after all accepted operations."""
+        with self._submit_lock:
+            if self._closing is None:
+                self._closing = self._executor.submit(self._close_connection)
+                self._executor.shutdown(wait=False)
+            return self._closing
+
+    def close(self) -> None:
+        self.start_close().result()
 
 
 _store: ChatHistoryStore | None = None
 _store_path: Path | None = None
 _store_lock = threading.Lock()
-_background_close_tasks: set[asyncio.Task[None]] = set()
+_pending_closes: set[Future[None]] = set()
 
 
-def _close_store_off_loop_if_running(stale: ChatHistoryStore) -> None:
-    """Close a replaced store without blocking an active asyncio event loop."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        stale.close()
-        return
-    task = loop.create_task(asyncio.to_thread(stale.close), name="shinai-history-store-close")
-    _background_close_tasks.add(task)
-    task.add_done_callback(_background_close_tasks.discard)
+def _finish_close(future: Future[None]) -> None:
+    with _store_lock:
+        _pending_closes.discard(future)
+    if error := future.exception():
+        logger.error("Could not close replaced chat history store", exc_info=error)
 
 
 def get_history_store(*, runtime: Any | None = None) -> ChatHistoryStore:
@@ -820,11 +834,11 @@ def get_history_store(*, runtime: Any | None = None) -> ChatHistoryStore:
     global _store, _store_path
     cfg = runtime if runtime is not None else get_settings().runtime
     desired_path = cfg.context_database_path.resolve() if cfg.context_database_path else None
-    stale: ChatHistoryStore | None = None
+    closing: Future[None] | None = None
     with _store_lock:
         if (
             _store is not None
-            and not _store._closed
+            and _store._closing is None
             and _store_path == desired_path
             and _store.max_chats == cfg.context_max_chats
             and _store.messages_per_chat == cfg.context_messages_per_chat
@@ -832,7 +846,9 @@ def get_history_store(*, runtime: Any | None = None) -> ChatHistoryStore:
             and _store.retention_seconds == cfg.context_retention_seconds
         ):
             return _store
-        stale = _store
+        if _store is not None:
+            closing = _store.start_close()
+            _pending_closes.add(closing)
         _store = ChatHistoryStore(
             desired_path,
             max_chats=cfg.context_max_chats,
@@ -842,8 +858,8 @@ def get_history_store(*, runtime: Any | None = None) -> ChatHistoryStore:
         )
         _store_path = desired_path
         active = _store
-    if stale is not None:
-        _close_store_off_loop_if_running(stale)
+    if closing is not None:
+        closing.add_done_callback(_finish_close)
     return active
 
 
@@ -854,13 +870,13 @@ def reset_context_buffer() -> None:
         stale = _store
         _store = None
         _store_path = None
+        pending = tuple(_pending_closes)
     if stale is not None:
         stale.close()
+    for future in pending:
+        future.result()
 
 
 async def close_chat_context_store() -> None:
     """Close the active chat history store cleanly on shutdown."""
     await asyncio.to_thread(reset_context_buffer)
-    pending = tuple(_background_close_tasks)
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)

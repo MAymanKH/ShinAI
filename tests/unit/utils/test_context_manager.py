@@ -303,8 +303,12 @@ async def test_async_sqlite_write_does_not_block_event_loop_under_lock_contentio
         tick_task = asyncio.create_task(measure_loop())
         await asyncio.sleep(0.12)
         assert not write_task.done()
+        read_task = asyncio.create_task(store.run_async(store.load_messages, "tg_2"))
+        await asyncio.sleep(0)
+        assert not read_task.done()
         release_lock.set()
-        changed, _ = await asyncio.gather(write_task, tick_task)
+        changed, _, rows = await asyncio.gather(write_task, tick_task, read_task)
+        assert rows == []
         assert changed >= 1
         assert ticks == 12
         assert max_gap < 0.09
@@ -348,6 +352,7 @@ def test_reconcile_and_load_overwrites_stale_preserves_recorded_at_and_blocks_re
                     "reply_to_id": 0,
                     "reply_to_user_id": None,
                 },
+                _entry(2, "stale duplicate of tombstone", ts=1_002.0),
                 _entry(3, "fetched three", ts=1_003.0),
             ],
             delete_ids=[2],
@@ -677,12 +682,8 @@ def test_rendered_group_context_preserves_links_speakers_and_media_within_a_budg
     assert "Alex [u:10]" in stats.rendered
     assert '#21 Alex [u:11] ↳ #20 Alex mentions:10 [photo, audio]: "This one"' in stats.rendered
     assert {"20", "21", "22"} <= stats.included_ids
-    assert (
-        context_manager.get_recent_audio_messages("discord", 1, coordination_scope="test")[0]["msg_id"] == 21
-    )
-    assert (
-        context_manager.get_recent_media_messages("discord", 1, coordination_scope="test")[0]["msg_id"] == 21
-    )
+    assert context_manager.get_recent_audio_messages(scoped)[0]["msg_id"] == 21
+    assert context_manager.get_recent_media_messages(scoped)[0]["msg_id"] == 21
 
 
 def test_preflight_keeps_six_turns_within_the_smaller_prompt_budget() -> None:
@@ -739,11 +740,11 @@ def test_sliding_window_shows_30_recent_while_retaining_100_for_search() -> None
     assert "#75 " not in stats.rendered
 
     # Earlier retained messages (#5..#75) remain searchable in the 100-message store.
-    matches = context_manager.search_chat_history(trigger, "Short message 8!", coordination_scope="test")
+    matches = context_manager.search_chat_history(trigger, "Short message 8!", messages=scoped)
     assert [m["message_id"] for m in matches] == ["8"]
-    assert context_manager.get_chat_history_message(trigger, "8", coordination_scope="test")[0]["text"] == (
-        "Short message 8!"
-    )
+    assert context_manager.get_chat_history_message(trigger, "8", coordination_scope="test", messages=scoped)[
+        0
+    ]["text"] == ("Short message 8!")
 
 
 def test_whatsapp_headers_compact_jids_and_keep_phone_searchable() -> None:
@@ -776,9 +777,7 @@ def test_whatsapp_headers_compact_jids_and_keep_phone_searchable() -> None:
     assert '#WA2 Omar [u:12025550122] ↳ #WA1 Nora mentions:12025550111: "East gate"' in stats.rendered
     assert "Sam [u:999888@lid]" in stats.rendered
 
-    matches = context_manager.search_chat_history(
-        trigger, "East gate", coordination_scope="wa", sender="12025550122"
-    )
+    matches = context_manager.search_chat_history(trigger, "East gate", messages=scoped, sender="12025550122")
     assert [m["message_id"] for m in matches] == ["WA2"]
 
 
@@ -1134,8 +1133,12 @@ def test_transcript_preserves_128_char_colliding_message_and_reply_ids_and_tiny_
     assert parsed == [("reply one", id_one), ("reply two", id_two)]
 
     # Distinct history lookups by full 128-char IDs return their respective messages.
-    hit_one = context_manager.get_chat_history_message(msg_two, id_one, coordination_scope="wa-long")
-    hit_two = context_manager.get_chat_history_message(msg_two, id_two, coordination_scope="wa-long")
+    hit_one = context_manager.get_chat_history_message(
+        msg_two, id_one, coordination_scope="wa-long", messages=scoped
+    )
+    hit_two = context_manager.get_chat_history_message(
+        msg_two, id_two, coordination_scope="wa-long", messages=scoped
+    )
     assert [m["message_id"] for m in hit_one] == [id_one]
     assert [m["message_id"] for m in hit_two] == [id_two]
 
@@ -1201,7 +1204,7 @@ def test_live_display_name_cannot_spoof_username_or_core_relationships(monkeypat
         }
     ]
 
-    matches = context_manager.search_chat_history(msg2, "hello", coordination_scope="spoof")
+    matches = context_manager.search_chat_history(msg2, "hello", messages=stored)
     assert matches[0]["sender"] == "Troll (@creator_handle)"
 
 

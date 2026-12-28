@@ -287,14 +287,8 @@ async def _dispatch_tool_inner(
         query = args.get("query")
         message_id = args.get("message_id")
         media_type = args.get("media_type")
-        buffered_count = len(
-            scoped_chat_messages(
-                msg.platform,
-                msg.chat.id,
-                coordination_scope=platform.coordination_scope,
-                thread_id=msg.chat.thread_id,
-            )
-        )
+        messages = await scoped_chat_messages(msg, coordination_scope=platform.coordination_scope)
+        buffered_count = len(messages)
         if message_id is not None:
             if query is not None:
                 return "Provide either message_id or query.", None, "invalid_args"
@@ -303,7 +297,7 @@ async def _dispatch_tool_inner(
             if not isinstance(message_id, str) or not 1 <= len(message_id.strip()) <= 128:
                 return "Provide a message ID of 1 to 128 characters.", None, "invalid_args"
             matches = get_chat_history_message(
-                msg, message_id.strip(), coordination_scope=platform.coordination_scope
+                msg, message_id.strip(), coordination_scope=platform.coordination_scope, messages=messages
             )
             logger.info(
                 "History search — mode=message_id matches=%d buffered=%d",
@@ -336,7 +330,7 @@ async def _dispatch_tool_inner(
         matches = search_chat_history(
             msg,
             query.strip() if query else "",
-            coordination_scope=platform.coordination_scope,
+            messages=messages,
             sender=sender.strip() if sender else None,
             media_type=media_type,
             limit=limit,

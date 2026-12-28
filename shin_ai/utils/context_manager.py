@@ -13,9 +13,6 @@ from shin_ai.core.transcript import entry_timestamp, sanitize_display_name
 from shin_ai.platforms.models import UnifiedMessage, UnifiedUser, is_inline_image
 from shin_ai.services.history_store import (
     ChatHistoryStore,
-    _deserialize_entry,
-    _migrate_legacy_storage_key,
-    _sanitize_entry,
     close_chat_context_store,
     get_history_store,
     is_expired_relative,
@@ -34,10 +31,7 @@ from shin_ai.utils.logger_config import logger
 
 __all__ = [
     "ChatHistoryStore",
-    "_deserialize_entry",
     "_get_store",
-    "_migrate_legacy_storage_key",
-    "_sanitize_entry",
     "add_bot_message_to_context_async",
     "add_message_to_context",
     "add_message_to_context_async",
@@ -443,7 +437,7 @@ async def reconcile_and_load_history_async(
             reference_timestamp=reference_timestamp,
             uses_integer_message_ids=uses_integer_message_ids,
         )
-        return (list(loaded) if loaded is not None else []), True
+        return ([], False) if loaded is None else (list(loaded), True)
     except (OSError, sqlite3.Error):
         logger.warning(
             "Could not reconcile chat history",
@@ -494,43 +488,34 @@ def buffered_chat_messages(
     return _get_store().load_messages(chat_key)
 
 
-def scoped_chat_messages(
-    platform: str,
-    chat_id: int | str,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
+async def scoped_chat_messages(
+    msg: UnifiedMessage, *, coordination_scope: str | None
 ) -> list[dict[str, Any]]:
-    """Return the active interaction's scoped messages if present, else read SQLite."""
+    """Use the interaction snapshot, falling back to a single off-loop read."""
     active = get_matching_interaction_history(
-        platform=platform,
-        chat_id=chat_id,
+        platform=msg.platform,
+        chat_id=msg.chat.id,
         coordination_scope=coordination_scope,
-        thread_id=thread_id,
+        thread_id=msg.chat.thread_id,
     )
     if active is not None:
-        return list(active.entries)
-    return buffered_chat_messages(
-        platform,
-        chat_id,
+        return active.entries
+    return await load_chat_history_async(
+        msg.platform,
+        msg.chat.id,
         coordination_scope=coordination_scope,
-        thread_id=thread_id,
+        thread_id=msg.chat.thread_id,
     )
 
 
 def _recent_media(
-    platform: str,
-    chat_id: int | str,
+    messages: Sequence[dict[str, Any]],
     *,
     allowed: Callable[[str | None], bool],
     max_count: int,
-    coordination_scope: str | None,
-    thread_id: int | str | None = None,
 ) -> list[dict[str, Any]]:
     result = []
-    for message in reversed(
-        scoped_chat_messages(platform, chat_id, coordination_scope=coordination_scope, thread_id=thread_id)
-    ):
+    for message in reversed(messages):
         media_type = next((label for label in message["media_types"] if allowed(label)), None)
         if media_type:
             result.append(
@@ -547,40 +532,24 @@ def _recent_media(
 
 
 def get_recent_media_messages(
-    platform: str,
-    chat_id: int | str,
-    max_count: int = 10,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
+    messages: Sequence[dict[str, Any]], max_count: int = 10
 ) -> list[dict[str, Any]]:
     return _recent_media(
-        platform,
-        chat_id,
+        messages,
         allowed=lambda media_type: (
             media_type == "photo" or bool(media_type and media_type.startswith("sticker"))
         ),
         max_count=max_count,
-        coordination_scope=coordination_scope,
-        thread_id=thread_id,
     )
 
 
 def get_recent_audio_messages(
-    platform: str,
-    chat_id: int | str,
-    max_count: int = 10,
-    *,
-    coordination_scope: str | None = None,
-    thread_id: int | str | None = None,
+    messages: Sequence[dict[str, Any]], max_count: int = 10
 ) -> list[dict[str, Any]]:
     return _recent_media(
-        platform,
-        chat_id,
+        messages,
         allowed=lambda media_type: media_type in {"voice", "audio"},
         max_count=max_count,
-        coordination_scope=coordination_scope,
-        thread_id=thread_id,
     )
 
 
@@ -603,18 +572,12 @@ def search_chat_history(
     msg: UnifiedMessage,
     query: str = "",
     *,
-    coordination_scope: str,
+    messages: Sequence[dict[str, Any]],
     sender: str | None = None,
     media_type: str | None = None,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
     """Find recent literal matches within the triggering chat (and topic/thread) context."""
-    messages = scoped_chat_messages(
-        msg.platform,
-        msg.chat.id,
-        coordination_scope=coordination_scope,
-        thread_id=msg.chat.thread_id,
-    )
     query = query.casefold()
     sender_filter = sender.casefold() if sender else None
     seen = {str(msg.id)}
@@ -644,7 +607,7 @@ def search_chat_history(
 
 
 def get_chat_history_message(
-    msg: UnifiedMessage, message_id: str, *, coordination_scope: str
+    msg: UnifiedMessage, message_id: str, *, coordination_scope: str, messages: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Return retained text for one message from this interaction (including injected ancestors)."""
     active = get_matching_interaction_history(
@@ -655,16 +618,6 @@ def get_chat_history_message(
     )
     if active is not None and message_id in active.deleted_ids:
         return []
-    messages = (
-        list(active.entries)
-        if active is not None
-        else buffered_chat_messages(
-            msg.platform,
-            msg.chat.id,
-            coordination_scope=coordination_scope,
-            thread_id=msg.chat.thread_id,
-        )
-    )
     for entry in reversed(messages):
         if str(entry["msg_id"]) == message_id:
             return [_history_match(entry, entry["text"])]

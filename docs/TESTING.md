@@ -62,12 +62,13 @@ dependency that resolves in CI resolves in the image.
 - Global/per-chat scheduler order, concurrency, TTL/overflow behavior, shutdown,
   and a 5,000-event burst bound.
 - Context history bounds, legacy SQLite table migration, non-resetting seven-day
-  `recorded_at` retention, off-loop SQLite I/O, and unwritable-DB fallbacks.
+  `recorded_at` retention, overlapping SQLite reads and writes without event-loop
+  stalls, concurrent first opens, and closed or unwritable database fallbacks.
 - Unified `<conversation>` and `<context>` rendering: chronological date
   separators, full trigger priority, tiny-budget/escaping caps, `[YOU]` spoofing
   protection, U+0085/U+2028/U+2029 neutralization, and relevant participant
   selection.
-- Platform history strategies: Discord live 100-message cap without SQLite,
+- Platform history strategies: configurable Discord live window without SQLite,
   Telegram on-demand reconciliation with explicit tombstone pruning and topic
   isolation, and WhatsApp `HistorySyncEv` seeding.
 - Embedding singleton loading and inference concurrency.
@@ -76,7 +77,7 @@ dependency that resolves in CI resolves in the image.
   delivery outcomes.
 - Media downloads through tools, chat/topic/credential isolation in history
   search (including same-interaction lookup of extra reply ancestors outside the
-  100-message window), and live role checks before group or moderation actions.
+  configured window), and live role checks before group or moderation actions.
 - Request tracker lifecycle records, history retention, CLI lookup, and
   correlation fields in text and JSON logs.
 - The full trigger matrix in `handlers/common.py`: private chats, mentions, the

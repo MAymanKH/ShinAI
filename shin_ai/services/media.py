@@ -21,6 +21,7 @@ from shin_ai.utils.context_manager import (
     get_recent_media_messages,
     reply_parent_id,
     same_message_scope,
+    scoped_chat_messages,
     valid_reply_parent,
 )
 from shin_ai.utils.logger_config import logger
@@ -136,13 +137,8 @@ async def _recent_candidates(
     history = _scoped_interaction_history(platform, msg)
     deleted_ids = history.deleted_ids if history is not None else frozenset()
     recent_messages = get_recent_audio_messages if audio else get_recent_media_messages
-    for entry in recent_messages(
-        platform.platform_name,
-        msg.chat.id,
-        max_count=5,
-        coordination_scope=platform.coordination_scope,
-        thread_id=msg.chat.thread_id,
-    ):
+    entries = await scoped_chat_messages(msg, coordination_scope=platform.coordination_scope)
+    for entry in recent_messages(entries, max_count=5):
         target_id = entry["msg_id"]
         target_key = str(target_id)
         if target_key in seen or target_key in deleted_ids:

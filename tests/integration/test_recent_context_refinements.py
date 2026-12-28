@@ -1364,6 +1364,7 @@ async def test_fetch_sizing_honors_messages_per_chat_above_100_across_platforms(
 
     # 3. WhatsApp ingest_history_sync honors messages_per_chat=150 instead of clamping to 100.
     wa_platform = _make_whatsapp_platform("wa-150")
+    wa_platform._cache_limit = 200
     group_jid = "120363000888@g.us"
     sender_jid = "201111111111@s.whatsapp.net"
     raw_items = []
@@ -1396,6 +1397,10 @@ async def test_fetch_sizing_honors_messages_per_chat_above_100_across_platforms(
         "whatsapp", group_jid, coordination_scope=wa_platform.coordination_scope
     )
     assert len(buffered) == 150
+    trigger = UnifiedMessage(
+        "whatsapp", "W161", UnifiedChat(group_jid, "Big WA", "GROUP"), None, date=_BASE_TS + 161
+    )
+    assert len(await wa_platform.get_recent_messages_before(trigger, limit=150)) == 150
     await wa_platform._media_downloads.close()
 
 
@@ -1428,3 +1433,18 @@ async def test_discord_group_command_requires_current_bot_mention(target, allowe
     else:
         assert result
         platform.set_chat_title.assert_not_awaited()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_telegram_closed_store_keeps_fresh_history_during_refresh(monkeypatch):
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=[_tg_native(10, "live text")]))
+    platform = TelegramPlatform(client)
+    trigger = platform.to_unified_message(_tg_native(11, "question", ts=_BASE_TS + 1))
+    store = context_manager._get_store()
+    store.close()
+    monkeypatch.setattr(context_manager, "_get_store", lambda: store)
+    snapshot = await interaction_history.acquire_interaction_history(platform, trigger)
+    assert [row["text"] for row in snapshot.entries] == ["live text"]
+    await interaction_history.refresh_persisted_history(platform, trigger, snapshot)
+    assert [row["text"] for row in snapshot.entries] == ["live text"]

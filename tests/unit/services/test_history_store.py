@@ -93,22 +93,30 @@ async def test_replacing_store_inside_event_loop_closes_stale_off_loop(tmp_path,
     override_settings(history_store, "runtime", context_database_path=path1)
     first = history_store.get_history_store()
 
-    close_threads: list[int] = []
-    loop_thread = threading.get_ident()
-    original_close = first.close
+    started = threading.Event()
+    release = threading.Event()
 
-    def tracked_close() -> None:
-        close_threads.append(threading.get_ident())
-        original_close()
+    def hold_worker():
+        started.set()
+        return release.wait(timeout=3)
 
-    first.close = tracked_close  # type: ignore[method-assign]
-
-    override_settings(history_store, "runtime", context_database_path=path2)
-    second = history_store.get_history_store()
-    assert second is not first
+    busy = asyncio.create_task(first.run_async(hold_worker))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        write = asyncio.create_task(first.run_async(first.upsert, "chat", [_entry(1)]))
+        await asyncio.sleep(0)
+        override_settings(history_store, "runtime", context_database_path=path2)
+        second = history_store.get_history_store()
+        assert second is not first
+        assert await first.run_async(first.load_messages, "chat") is None
+        assert not busy.done()
+    finally:
+        release.set()
+    assert await busy
+    assert await write == 1
     await history_store.close_chat_context_store()
-    assert close_threads == [t for t in close_threads if t != loop_thread]
-    assert len(close_threads) == 1
+    with sqlite3.connect(path1) as db:
+        assert db.execute("SELECT msg_id FROM chat_history_messages").fetchall() == [("1",)]
 
 
 def test_prune_chat_deletes_expired_rows_before_enforcing_messages_per_chat_cap() -> None:
@@ -189,14 +197,12 @@ def test_two_instance_legacy_migration_is_idempotent_under_contention(tmp_path) 
     assert len(results) == 2
     assert all([m["msg_id"] for m in loaded] == [10] for loaded in results)
 
-    # Calling _migrate_legacy_tables_locked directly after tables are gone is a clean no-op.
-    store_recheck = ChatHistoryStore(db_path, max_chats=10, messages_per_chat=100, clock=lambda: 10_000.0)
+    # Reopening after both workers finished must not repeat the migration.
+    reopened = ChatHistoryStore(db_path, max_chats=10, messages_per_chat=100, clock=lambda: 10_000.0)
     try:
-        conn = store_recheck._connect_locked()
-        store_recheck._migrate_legacy_tables_locked(conn)
-        assert [m["msg_id"] for m in store_recheck.load_messages("telegram:credA_-1001")] == [10]
+        assert [m["msg_id"] for m in reopened.load_messages("telegram:credA_-1001")] == [10]
     finally:
-        store_recheck.close()
+        reopened.close()
 
 
 def test_legacy_migration_drops_discord_rows_without_migrating(tmp_path) -> None:

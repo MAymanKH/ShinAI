@@ -368,15 +368,7 @@ async def resolve_reply_chain(
     )
 
     if scoped_entries is None:
-        if active_history is not None:
-            scoped_entries = active_history.entries
-        else:
-            scoped_entries = scoped_chat_messages(
-                msg.platform,
-                msg.chat.id,
-                coordination_scope=scope,
-                thread_id=msg.chat.thread_id,
-            )
+        scoped_entries = await scoped_chat_messages(msg, coordination_scope=scope)
 
     if messages_by_id is None:
         messages_by_id = active_history.messages_by_id if active_history is not None else {}
