@@ -187,3 +187,22 @@ async def test_moderation_rejects_unverified_targets_without_redirecting_to_send
     result = await execute_pending_actions(platform, trigger, [action], trigger.id)
     assert result.completed_actions == [action]
     platform.kick_chat_member.assert_awaited_once_with(trigger.chat.id, user.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("numeric", "expected"), [(False, "00123"), (True, 123)])
+async def test_reaction_and_sticker_targets_follow_adapter_id_type(numeric, expected):
+    platform = SimpleNamespace(
+        uses_integer_message_ids=numeric,
+        supports_stickers=True,
+        sticker_id_prefix="",
+        react=AsyncMock(),
+        send_sticker=AsyncMock(return_value=None),
+    )
+    actions = [
+        {"type": "reaction", "emoji": "👍", "message_id": "00123"},
+        {"type": "sticker", "sticker_id": "abc", "reply_to_message_id": "00123"},
+    ]
+    await execute_pending_actions(platform, _message(), actions, 10)
+    platform.react.assert_awaited_once_with(20, expected, "👍")
+    platform.send_sticker.assert_awaited_once_with(20, "abc", expected)

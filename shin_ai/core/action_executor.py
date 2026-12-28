@@ -91,15 +91,7 @@ async def execute_text_messages(
         target_source = "none"
         if tag_target is not None:
             target_source = "model"
-            candidate = tag_target
-            if (
-                platform.uses_integer_message_ids
-                and isinstance(candidate, str)
-                and candidate.isascii()
-                and candidate.isdecimal()
-            ):
-                candidate = int(candidate)
-            reply_to_id = _normalize_reply_target(platform, candidate)
+            reply_to_id = _normalize_reply_target(platform, tag_target)
             if reply_to_id is None:
                 logger.warning(
                     "[%s] Ignoring invalid [REPLY_TO] target %r for chat=%s",
@@ -234,11 +226,9 @@ async def _execute_reaction(
     # Resolve the target message ID: use the tool-specified one if present,
     # otherwise fall back to the triggering message.
     raw_id = action.get("message_id")
-    if raw_id is not None:
-        raw_id_str = str(raw_id)
-        message_id = int(raw_id_str) if raw_id_str.isascii() and raw_id_str.isdecimal() else raw_id
-    else:
-        message_id = msg.id
+    message_id = msg.id if raw_id is None else _normalize_reply_target(platform, raw_id)
+    if message_id is None:
+        return False
 
     try:
         await platform.react(msg.chat.id, message_id, emoji)
@@ -279,14 +269,7 @@ async def _execute_sticker(
         sticker_id = f"{prefix}{sticker_id}"
 
     raw_reply = action.get("reply_to_message_id")
-    if raw_reply:
-        raw_reply_str = str(raw_reply)
-        reply_candidate = (
-            int(raw_reply_str) if raw_reply_str.isascii() and raw_reply_str.isdecimal() else raw_reply
-        )
-    else:
-        reply_candidate = default_reply_to_id
-    reply_to_id = _normalize_reply_target(platform, reply_candidate)
+    reply_to_id = _normalize_reply_target(platform, raw_reply or default_reply_to_id)
 
     try:
         sent_id = await platform.send_sticker(msg.chat.id, sticker_id, reply_to_id)
@@ -558,13 +541,15 @@ def _normalize_reply_target(
     platform: PlatformAdapter,
     reply_to_id: int | str | None,
 ) -> int | str | None:
-    if reply_to_id is None:
+    if isinstance(reply_to_id, bool) or not isinstance(reply_to_id, (int, str)):
+        return None
+    if isinstance(reply_to_id, str) and not reply_to_id.strip():
         return None
 
     if platform.uses_integer_message_ids:
-        if isinstance(reply_to_id, int) and not isinstance(reply_to_id, bool):
+        if isinstance(reply_to_id, int):
             return reply_to_id
-        if isinstance(reply_to_id, str) and reply_to_id.isascii() and reply_to_id.isdecimal():
+        if len(reply_to_id) <= 20 and reply_to_id.isascii() and reply_to_id.isdecimal():
             return int(reply_to_id)
         logger.warning(
             "Ignoring non-numeric target id '%s' for platform %s",
@@ -573,7 +558,7 @@ def _normalize_reply_target(
         )
         return None
 
-    return reply_to_id
+    return str(reply_to_id)
 
 
 def _human_inter_message_delay(text: str) -> float:
