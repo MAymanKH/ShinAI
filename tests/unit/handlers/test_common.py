@@ -241,6 +241,46 @@ class TestMediaWithoutText:
         assert result is False
         assert reason == "skip:no_text_no_supported_media"
 
+    def test_empty_non_media_event_does_not_trigger_speculative_private_or_activity(
+        self, monkeypatch
+    ) -> None:
+        from shin_ai.services.replies import (
+            get_incoming_chat_activity,
+            set_next_message_watch,
+        )
+
+        scope = "whatsapp:empty-event-test"
+        chat_id = "120363408334284615@g.us"
+        set_next_message_watch("whatsapp", chat_id, scope)
+        before_activity = get_incoming_chat_activity("whatsapp", chat_id, coordination_scope=scope)
+
+        empty_group = _message(platform="whatsapp", chat_id=chat_id, chat_type="GROUP", text=None)
+        reasons: list[str] = []
+        assert (
+            asyncio.run(
+                should_respond_to_message(
+                    empty_group,
+                    coordination_scope=scope,
+                    debug_hook=lambda r, _t: reasons.append(r),
+                )
+            )
+            is False
+        )
+        assert reasons[-1] == "skip:no_text_no_supported_media"
+        assert empty_group.is_speculative_reply is False
+        assert get_incoming_chat_activity("whatsapp", chat_id, coordination_scope=scope) == before_activity
+
+        # The next real message should still see the unconsumed next-message watch.
+        real_group = _message(platform="whatsapp", chat_id=chat_id, chat_type="GROUP", text="تمام")
+        assert asyncio.run(should_respond_to_message(real_group, coordination_scope=scope)) is True
+        assert real_group.is_speculative_reply is True
+
+        # Empty non-media events in private chats are also ignored.
+        empty_private = _message(
+            platform="whatsapp", chat_id="12345@s.whatsapp.net", chat_type="PRIVATE", text=""
+        )
+        assert asyncio.run(should_respond_to_message(empty_private, coordination_scope=scope)) is False
+
     def test_a_caption_counts_as_text(self, triggers) -> None:
         msg = _message(caption="يالبوت", photo=UnifiedMedia(type="PHOTO", id="p"))
         assert triggers(msg)[0] is True

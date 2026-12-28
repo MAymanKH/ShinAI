@@ -88,6 +88,11 @@ async def should_respond_to_message(
         _debug("skip:system_broadcast")
         return False
 
+    text = _message_text(msg)
+    if not text and not _has_supported_media(msg):
+        _debug("skip:no_text_no_supported_media")
+        return False
+
     record_incoming_chat_activity(
         msg.platform,
         msg.chat.id,
@@ -101,8 +106,6 @@ async def should_respond_to_message(
         coordination_scope=coordination_scope,
         thread_id=msg.chat.thread_id,
     )
-
-    text = _message_text(msg)
 
     if str(msg.chat.type).upper() == "PRIVATE":
         if text.startswith("/"):
@@ -123,9 +126,6 @@ async def should_respond_to_message(
         return True
 
     if not text:
-        if not _has_supported_media(msg):
-            _debug("skip:no_text_no_supported_media")
-            return False
         if is_bot_reply:
             _debug("pass:reply_chain_media")
             return True
