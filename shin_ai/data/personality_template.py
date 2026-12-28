@@ -6,7 +6,6 @@ personality = {
 """,
     "core_relationships": {
         "yourusername": {
-            "names": ["YourName", "creator"],
             "telegram_username": "yourusername",
             "discord_username": "yourusername",
             "preferred_name": "YourName",

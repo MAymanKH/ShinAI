@@ -344,7 +344,6 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
         {
             "omar_key": {
                 "preferred_name": "عمور",
-                "names": ["Omar"],
                 "whatsapp_username": "201234567890",
                 "role": "Friend",
                 "backstory": "",

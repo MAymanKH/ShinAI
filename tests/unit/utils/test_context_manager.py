@@ -1170,7 +1170,6 @@ def test_live_display_name_cannot_spoof_username_or_core_relationships(monkeypat
         {
             "creator": {
                 "preferred_name": "Boss",
-                "names": ["Ayman"],
                 "telegram_username": "creator_handle",
             }
         },
@@ -1226,13 +1225,11 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
         {
             "mido": {
                 "preferred_name": "Mohamed",
-                "names": ["Ayman"],
                 "whatsapp_username": "201234567890",
             }
         },
     )
     chat = UnifiedChat("120363000@g.us", "Friends", "GROUP")
-    # PushName ("Mido") does not match `names`, so lookup must use whatsapp_username via phone/user_id.
     mido = UnifiedUser("201234567890@s.whatsapp.net", "201234567890", "Mido", False)
     lid_stranger = UnifiedUser("45776516415716@lid", "45776516415716", "Sam", False)
 

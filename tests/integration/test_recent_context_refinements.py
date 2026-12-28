@@ -909,7 +909,6 @@ async def test_history_tool_reads_extra_ancestors_within_scope_discord_100_cap_a
         {
             "known_friend": {
                 "preferred_name": "Kareem Preferred",
-                "names": ["Kareem"],
                 "discord_username": "kareem_dc",
             }
         },

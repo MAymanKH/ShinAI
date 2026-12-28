@@ -294,7 +294,6 @@ def test_member_preferred_name_resolves_purely_in_memory(monkeypatch) -> None:
         {
             "omar": {
                 "preferred_name": "عمور",
-                "names": ["Omar"],
                 "telegram_username": "omar_tg",
                 "role": "Friend",
                 "backstory": "",
@@ -608,7 +607,6 @@ async def test_prompt_binds_respect_overrides_to_verified_accounts(platform_name
                 "telegram_username": "ada",
                 "discord_username": "ada_dc",
                 "whatsapp_username": "15555550101",
-                "names": ["Ada"],
                 "preferred_name": "Ada Preferred",
                 "role": "Designer",
                 "respect_override": True,
@@ -617,7 +615,6 @@ async def test_prompt_binds_respect_overrides_to_verified_accounts(platform_name
                 "telegram_username": "sam",
                 "discord_username": "sam_dc",
                 "whatsapp_username": "15555550102",
-                "names": ["Sam"],
                 "preferred_name": "Sam Preferred",
                 "respect_override": True,
             },
