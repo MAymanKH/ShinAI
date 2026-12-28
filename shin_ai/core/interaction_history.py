@@ -353,7 +353,6 @@ def collect_context_participants(
     def _add_record(
         raw_uid: Any,
         *,
-        display_name: str,
         username: str,
         is_bot: bool,
         require_known: bool,
@@ -364,7 +363,6 @@ def collect_context_participants(
         if not uid or uid in seen:
             return
         uid_local = user_id_local_part(raw_uid)
-        clean_name = (display_name or "").strip()
         raw_username = (username or "").strip().lstrip("@")
         lookup_username = participant_handle(raw_username, raw_uid)
         clean_username = "" if raw_username in {uid, uid_local} else raw_username
@@ -376,7 +374,6 @@ def collect_context_participants(
         seen.add(uid)
         person = {
             "user_id": uid,
-            "user_name": clean_name,
             "username": clean_username,
             "preferred_name": preferred,
         }
@@ -389,7 +386,6 @@ def collect_context_participants(
             return
         _add_record(
             user.id,
-            display_name=(user.full_name or user.first_name or "").strip(),
             username=(user.username or "").strip(),
             is_bot=bool(user.is_self),
             require_known=require_known,
@@ -418,7 +414,6 @@ def collect_context_participants(
             direct = visible_ancestors[0]
             _add_record(
                 direct.get("user_id"),
-                display_name=str(direct.get("user_name") or ""),
                 username=str(direct.get("username") or ""),
                 is_bot=bool(direct.get("is_bot")),
                 require_known=False,
@@ -443,7 +438,6 @@ def collect_context_participants(
         is_mentioned_handle = bool(entry_lookup and entry_lookup.casefold() in mentioned_handles)
         _add_record(
             entry.get("user_id"),
-            display_name=str(entry.get("user_name") or ""),
             username=entry_uname,
             is_bot=bool(entry.get("is_bot")),
             require_known=not is_mentioned_handle,

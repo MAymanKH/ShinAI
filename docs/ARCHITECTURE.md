@@ -31,8 +31,9 @@ is why the application is built inside `asyncio.run`, not at module scope.
    two-block user prompt: `<conversation>` (one chronological transcript with date
    separators, stable `#id` and `[u:...]` IDs, bot `[YOU]` labels, reply links `↳ #id Name`,
    missing reply ancestors, and the triggering message) followed by `<context>` (compact
-   platform/chat/time metadata, `Triggered by: #id`, interaction type, and known
-   usernames/preferred names). Prompt building never queries admin/member statuses;
+   platform/chat/time metadata, `Triggered by: #id [u:id]`, interaction type, and
+   a `People:` list with handles, preferred names, and per-member `[respect]` markers).
+   Prompt building never queries admin/member statuses;
    live role checks remain strictly on action execution. Long-term memory is queried on
    demand via `memory_lookup_tool`.
 7. `provider_router` checks the total time budget before retry and fallback attempts.

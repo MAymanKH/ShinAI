@@ -1198,7 +1198,6 @@ def test_live_display_name_cannot_spoof_username_or_core_relationships(monkeypat
     assert people == [
         {
             "user_id": "500",
-            "user_name": "Troll (@creator_handle)",
             "username": "",
             "preferred_name": "",
         }
@@ -1255,7 +1254,7 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
         interaction_type="DIRECT",
         participants=people,
     )
-    assert 'Mido [u:201234567890] (preferred: "Mohamed")' in context_block
+    assert '- [u:201234567890] (preferred: "Mohamed")' in context_block.splitlines()
     assert "@201234567890" not in context_block
     assert "@45776516415716" not in context_block
 
@@ -1264,11 +1263,29 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
     assert people_mido == [
         {
             "user_id": "201234567890",
-            "user_name": "Mido",
             "username": "",
             "preferred_name": "Mohamed",
         }
     ]
+
+
+def test_context_keeps_respect_markers_in_busy_chats() -> None:
+    from shin_ai.core.prompt_builder import build_context_block
+
+    people = [{"user_id": str(i), "username": f"user{i}"} for i in range(1, 15)]
+    people.extend([{"user_id": "15", "respect_override": True}] * 2)
+    context = build_context_block(
+        platform_name="telegram",
+        chat_type="GROUP",
+        chat_title=None,
+        chat_id=1,
+        msg_id=42,
+        interaction_type="DIRECT INTERACTION",
+        participants=people,
+    )
+    assert "Triggered by: #42" in context.splitlines()
+    assert context.splitlines().count("- [u:15] [respect]") == 1
+    assert "@user14" not in context
 
 
 def test_transcript_blocks_zero_width_and_non_display_you_spoofing_and_unicode_digits() -> None:

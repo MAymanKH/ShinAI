@@ -442,7 +442,7 @@ def _log_interaction_trigger(msg: UnifiedMessage) -> None:
         "Triggered — chat_name=%s user_name=%s type=%s%s text=%r",
         msg.chat.title or msg.chat.type,
         user_name,
-        _get_interaction_type(msg).split("(")[0].strip(),
+        _get_interaction_type(msg),
         media_hint,
         content_preview(msg.text or msg.caption or ""),
         extra={"event_name": "interaction.triggered"},
@@ -858,12 +858,12 @@ async def _passes_speculative_preflight(
 
 def _get_interaction_type(msg: UnifiedMessage) -> str:
     if _is_direct_interaction(msg):
-        return "DIRECT INTERACTION (User is talking to YOU)"
+        return "DIRECT INTERACTION"
 
     if _should_use_speculative_reply(msg):
-        return "SPECULATIVE INTERACTION (You just sent a message. This is the first user message following yours. Respond naturally if it's continuing the convo with you, otherwise ignore completely.)"
+        return "SPECULATIVE INTERACTION"
 
-    return "RANDOM INTERJECTION (User is NOT talking to you, you are engaging proactively)"
+    return "RANDOM INTERJECTION"
 
 
 async def _execute_frozen_message(
@@ -917,7 +917,7 @@ async def _execute_frozen_message(
                 "context_chars": len(context_block),
                 "user_prompt_chars": len(enriched_prompt),
                 "system_prompt_chars": len(system_prompt),
-                "interaction_type": _get_interaction_type(msg).split("(")[0].strip(),
+                "interaction_type": _get_interaction_type(msg),
             },
         },
     )
