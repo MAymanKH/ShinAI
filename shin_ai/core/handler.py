@@ -972,6 +972,12 @@ async def _execute_frozen_message(
                 response.filtered_meta_messages,
             )
 
+        if response.stripped_leaked_tags:
+            logger.warning(
+                "Stripped %d leaked control/action tag(s) from model text response",
+                response.stripped_leaked_tags,
+            )
+
         if response.messages:
             delivered = await execute_text_messages(
                 platform=platform,

@@ -96,3 +96,118 @@ def test_split_whatsapp_id_is_one_control_tag():
 def test_unclosed_reply_tag_preserves_bracketed_text():
     for text in ("hello [photo]", "check [link](https://example.com) please", "line one\n[sticker]"):
         assert split_reply_messages(f"[REPLY_TO:12345 {text}") == [(text, "12345")]
+
+
+def test_wrapped_and_variant_reply_to_tags_are_parsed_and_stripped() -> None:
+    wrapped = "[REPLY_\nTO:1202542] صباح الفل يا سيدي، بدري ايه بس ده الواحد بيدوبك بيبدأ يومه"
+    assert split_reply_messages(wrapped) == [
+        ("صباح الفل يا سيدي، بدري ايه بس ده الواحد بيدوبك بيبدأ يومه", "1202542")
+    ]
+
+    for raw in (
+        "[REPLY\n_TO:1202542] hi",
+        "[REPLY_ TO:1202542] hi",
+        "[REPLY TO:1202542] hi",
+        "[REPLY-TO:1202542] hi",
+        "[REPLY_TO\n:1202542] hi",
+        "[REPLY_TO:\n1202542] hi",
+        "[REPLY_TO 1202542] hi",
+        "[REPLY_\nTO 1202542] hi",
+        "[REPLY_TO:#1202542] hi",
+        "[REPLY_TO:#1202542 hi",
+        "`[REPLY_TO:1202542]` hi",
+        "**[REPLY_TO:1202542]** hi",
+        "[REPLY_TO:1202542] [REPLY_TO:1202542] hi",
+    ):
+        assert split_reply_messages(raw) == [("hi", "1202542")], raw
+
+
+def test_misplaced_and_multiline_reply_to_tags_never_leak_into_text() -> None:
+    assert split_reply_messages("[REPLY_TO:111] first\n[REPLY_TO:222] second") == [
+        ("first", "111"),
+        ("second", "222"),
+    ]
+    assert split_reply_messages("first\n[REPLY_\nTO:222] second") == [
+        ("first", None),
+        ("second", "222"),
+    ]
+    assert split_reply_messages("صباح الفل [REPLY_TO:1202542]") == [("صباح الفل", "1202542")]
+    assert split_reply_messages("صباح الفل [REPLY_TO:1202542] يا سيدي") == [("صباح الفل يا سيدي", "1202542")]
+    assert split_reply_messages("[REPLY_TO:111] hello [REPLY_TO:222]") == [("hello", "111")]
+
+
+def test_leaked_sticker_and_action_syntax_is_stripped_from_normal_text() -> None:
+    file_id = "CAACAgQAAx0CbyuUsQACEfxpYq9-VgxIiVV8x2HsX7zRsAkFSAACAxMAAohdWVByi_sDAR-Qgh4E"
+
+    only_sticker = parse_model_response(f"[sticker {file_id}]", has_actions=False)
+    assert only_sticker.messages == ()
+    assert only_sticker.stripped_leaked_tags == 1
+
+    combined = parse_model_response(
+        f"[REPLY_TO:100] يعني قصدت إنك عايش على قفا جوجل\n---\n[REPLY_TO:100] [sticker {file_id}]",
+        has_actions=False,
+    )
+    assert combined.messages == (("يعني قصدت إنك عايش على قفا جوجل", "100"),)
+    assert combined.stripped_leaked_tags == 1
+
+    for leaked in (
+        f"[sticker\n{file_id[:20]}\n{file_id[20:]}]",
+        f"[sticker: {file_id}]",
+        f"[sticker {file_id}",
+        f"sticker: {file_id}",
+        file_id,
+        "[sticker clown.webp]",
+        "[sticker: clown.webp]",
+        "[sticker: Laughing]",
+        f"[send_sticker: {file_id}]",
+        f'send_sticker(sticker_id="{file_id}")',
+        "[Sent Sticker: Laughing / Joy]",
+        "[reaction: 👍]",
+        "[react 🔥]",
+        "[reaction 12345 ❤️]",
+        "[Reacted: 👍]",
+        'send_reaction(emoji="👍")',
+        '[moderate_user action="kick"]',
+        "[Group action: pin]",
+        "[ACTION QUEUED]",
+        f"action:sticker:{file_id}",
+        "action:reaction:👍",
+    ):
+        alone = parse_model_response(leaked, has_actions=False)
+        assert alone.messages == (), leaked
+        assert alone.stripped_leaked_tags >= 1, leaked
+
+        inline = parse_model_response(f"معلش {leaked} يا عم", has_actions=False)
+        assert inline.messages == (("معلش يا عم", None),), leaked
+        assert inline.stripped_leaked_tags >= 1, leaked
+
+
+def test_duplicate_and_inline_skip_tokens_never_leak() -> None:
+    for empty_case in ("[SKIP]\n[SKIP]", "[SKIP] --- [SKIP]", "[REPLY_TO:123] [SKIP]", "**[SKIP]**"):
+        decision = parse_model_response(empty_case, has_actions=False)
+        assert decision.skip_token_found is True, empty_case
+        assert decision.skips_all_text is True, empty_case
+        assert decision.messages == (), empty_case
+
+    mid = parse_model_response("[REPLY_TO:123] first --- [SKIP] --- second", has_actions=False)
+    assert mid.skip_token_found is True
+    assert mid.messages == (("first", "123"), ("second", None))
+
+    after_reply = parse_model_response("[REPLY_TO:123] [SKIP] hello", has_actions=False)
+    assert after_reply.skip_token_found is True
+    assert after_reply.messages == (("hello", "123"),)
+
+
+def test_normal_chat_text_and_brackets_are_not_falsely_stripped() -> None:
+    for text in (
+        "nice sticker bro",
+        "Please don't skip",
+        "[reply to him]",
+        "[react to this]",
+        "hello [photo]",
+        "check [link](https://example.com) please",
+        "line one\n[sticker]",
+    ):
+        decision = parse_model_response(text, has_actions=False)
+        assert decision.messages == ((text, None),), text
+        assert decision.stripped_leaked_tags == 0, text

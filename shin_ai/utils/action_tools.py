@@ -37,8 +37,7 @@ POST_ACTION_TOOL_REMINDER = (
     "\n\n[ACTION QUEUED]: The bot will attempt this action after generation. "
     "Avoid claiming success before execution. Now decide the text channel:\n"
     "  • Output [SKIP] if the action itself (reaction / sticker / moderation) IS the complete response.\n"
-    "  • Write your normal text reply if words are also needed.\n"
-    "  • Output [SKIP] and then write text if you want both.\n"
+    "  • Write your normal text reply if words are also needed (never write [sticker ...], [reaction ...], or sticker IDs in text).\n"
     "  • (For stickers) You may also call send_sticker again to send another sticker."
 )
 
@@ -92,7 +91,8 @@ _STICKER_DESCRIPTION = (
     "a greeting, or a reaction that would be better as a sticker than as text.\n"
     "You may call this tool MULTIPLE times in a row to send several stickers.\n"
     "After the sticker is sent you decide the text channel: output [SKIP] (sticker only = the "
-    "complete response), write normal text (sticker + comment), or both.\n"
+    "complete response) or write normal text (sticker + comment). "
+    "Never write [sticker ...] or sticker IDs/filenames in plain text — always call this tool.\n"
     "Only skip the sticker when none of the available ones match the moment.\n\n"
     "PLATFORM RULES:\n"
     "- Telegram: use a file_id from the Telegram Sticker Library.\n"

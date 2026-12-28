@@ -160,6 +160,43 @@ def test_visible_response_stops_typing_before_memory_persistence(monkeypatch) ->
 
 
 @pytest.mark.integration
+def test_handler_strips_leaked_reply_and_sticker_syntax_before_sending(monkeypatch) -> None:
+    file_id = "CAACAgQAAx0CbyuUsQACEfxpYq9-VgxIiVV8x2HsX7zRsAkFSAACAxMAAohdWVByi_sDAR-Qgh4E"
+    raw_answer = f"[REPLY_\nTO:1202542] صباح الفل يا سيدي\n---\n[REPLY_TO:1202542] [sticker {file_id}]"
+    sent_payloads: list[list] = []
+
+    async def call_provider(**_kwargs):
+        return raw_answer, []
+
+    async def execute_actions(**_kwargs):
+        return ActionExecutionResult(errors=[], completed_actions=[])
+
+    async def execute_messages(*, messages, **_kwargs):
+        sent_payloads.append(messages)
+        return [text for text, _ in messages]
+
+    monkeypatch.setattr(handler, "call_ai_provider", call_provider)
+    monkeypatch.setattr(handler, "execute_pending_actions", execute_actions)
+    monkeypatch.setattr(handler, "execute_text_messages", execute_messages)
+    monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
+    monkeypatch.setattr(handler, "stop_typing", AsyncMock())
+    monkeypatch.setattr(handler, "save_interaction_memory", AsyncMock())
+
+    outcome = asyncio.run(
+        handler._execute_frozen_message(
+            platform=_Platform(),
+            msg=_message(),
+            prompt="منصبح اه",
+            conversation="",
+            context_block="",
+        )
+    )
+
+    assert outcome == ("delivered", None)
+    assert sent_payloads == [[("صباح الفل يا سيدي", "1202542")]]
+
+
+@pytest.mark.integration
 def test_provider_failure_still_stops_typing(monkeypatch) -> None:
     async def scenario() -> None:
         events: list[str] = []

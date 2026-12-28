@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from shin_ai.platforms.models import UnifiedMessage
@@ -16,6 +17,7 @@ class ResponseDecision:
     skip_token_found: bool
     messages: tuple[ResponseMessage, ...]
     filtered_meta_messages: int = 0
+    stripped_leaked_tags: int = 0
 
     @property
     def skips_all_text(self) -> bool:
@@ -23,19 +25,91 @@ class ResponseDecision:
 
 
 _REPLY_TO_TAG_PATTERN = re.compile(
-    r"^\s*`*\s*(?:\[\s*REPLY_TO\s*[:=]\s*([^\[\]]{0,256})\]|\[?\s*REPLY_TO\s*[:=]\s*([A-Za-z0-9_-]+)\]?)"
-    r"\s*,?`*\s*[:.\-]*[ \t]*\n?",
+    r"^\s*(?:\*\*|`)*\s*(?:"
+    r"\[\s*REPLY\s*(?:[_-]\s*|\s+)?TO\s*[:=]\s*([^\[\]]{0,256})\]"
+    r"|\[\s*REPLY\s*_\s*TO\s+(#?[A-Za-z0-9_-]{1,128})\s*\]"
+    r"|\[?\s*REPLY\s*_\s*TO\s*[:=]\s*(#?[A-Za-z0-9_-]+)\]?"
+    r")\s*,?(?:\*\*|`)*\s*[:.\-]*[ \t]*\n?",
+    re.IGNORECASE,
+)
+_LINE_START_REPLY_TO_SPLIT = re.compile(
+    r"\n+(?=[ \t]*(?:\*\*|`)*\s*\[\s*REPLY(?:"
+    r"\s*(?:[_-]\s*|\s+)?TO\s*[:=]"
+    r"|\s*_\s*TO\s+#?[A-Za-z0-9_-]{1,128}\s*\]"
+    r"))",
+    re.IGNORECASE,
+)
+_INLINE_REPLY_TO_TAG_PATTERN = re.compile(
+    r"(?:\*\*|`)*(?:"
+    r"\[\s*REPLY\s*(?:[_-]\s*|\s+)?TO\s*[:=]\s*([^\[\]]{0,256})\]"
+    r"|\[\s*REPLY\s*_\s*TO\s+(#?[A-Za-z0-9_-]{1,128})\s*\]"
+    r")(?:\*\*|`)*",
     re.IGNORECASE,
 )
 _BRACKETED_SKIP_AFTER = re.compile(
-    r"`?\[\s*SKIP\s*\]`?,?[.,!?\s]*$",
+    r"(?:\*\*|`)*\[\s*SKIP\s*\](?:\*\*|`)*,?[.,!?\s]*$",
     re.IGNORECASE,
 )
 _BRACKETED_SKIP_BEFORE = re.compile(
-    r"^[.,!?\s]*`?\[\s*SKIP\s*\]`?,?",
+    r"^[.,!?\s]*(?:\*\*|`)*\[\s*SKIP\s*\](?:\*\*|`)*,?",
+    re.IGNORECASE,
+)
+_INLINE_BRACKETED_SKIP = re.compile(
+    r"(?:\*\*|`)*\[\s*SKIP\s*\](?:\*\*|`)*",
     re.IGNORECASE,
 )
 _BARE_SKIP = re.compile(r"^[.,!?\s]*SKIP[.,!?\s]*$", re.IGNORECASE)
+_LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Legacy action:<kind>:<arg> text syntax (must run before unbracketed sticker/file_id patterns).
+    re.compile(
+        r"(?<![A-Za-z0-9_])action\s*:\s*(?:sticker|react(?:ion)?|kick|ban|unban|mute|unmute|add|pin|unpin|rename)\s*[:=]\s*[^\s\]`]+",
+        re.IGNORECASE,
+    ),
+    # Raw function-call syntax for side-effect action tools.
+    re.compile(
+        r"(?:\*\*|`)*(?<![A-Za-z0-9_])(?:send_sticker|send_reaction|moderate_user|pin_group_message|unpin_group_message|rename_group)\s*\([^()\n]{0,300}\)(?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    # Bracketed sticker / send_sticker / Sent Sticker tags, including wrapped IDs.
+    re.compile(
+        r"(?:\*\*|`)*\[\s*(?:(?:send_)?sticker|sent\s+sticker)\s*(?:[:=]|\s+|\()[^\[\]]{1,512}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    # Unclosed or unbracketed sticker tags carrying a Telegram file_id or .webp filename.
+    re.compile(
+        r"(?:\*\*|`)*\[?\s*(?:send_)?sticker\s*(?:[:=]\s*|\s+)(?:CAAC[A-Za-z0-9_-]{20,}|[A-Za-z0-9_.-]+\.webp)\]?(?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    # Bare Telegram sticker file_id leaked verbatim in text.
+    re.compile(r"(?<![A-Za-z0-9_-])CAACAg[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])"),
+    # Bracketed reaction / send_reaction / Reacted tags.
+    re.compile(
+        r"(?:\*\*|`)*\[\s*(?:(?:send_)?react(?:ion)?|reacted)\s*[:=][^\[\]]{1,128}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\*\*|`)*\[\s*send_reaction\b[^\[\]]{0,256}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\*\*|`)*\[\s*react(?:ion)?\s+(?:#?[A-Za-z0-9_-]+\s+)?[^\w\s\[\]][^\[\]]{0,64}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    # Bracketed moderation, group action, and internal status markers.
+    re.compile(
+        r"(?:\*\*|`)*\[\s*(?:moderate_user|pin_group_message|unpin_group_message|rename_group)\b[^\[\]]{0,256}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\*\*|`)*\[\s*(?:group\s+action|action)\s*[:=][^\[\]]{1,256}\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\*\*|`)*\[\s*action\s+queued\s*\](?:\*\*|`)*",
+        re.IGNORECASE,
+    ),
+)
+_CLOSING_PUNCTUATION = frozenset(".,!?;:،؛)]}")
 _TRIVIAL_LAUGH_PATTERN = re.compile(
     r"^[هح\s]+$"
     r"|^h[ha]+$"
@@ -63,7 +137,15 @@ _ACTION_META_COMMENTARY_PATTERN = re.compile(
 def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
     """Remove control syntax and return only user-visible response messages."""
     skip_found, remaining = extract_skip_token(answer)
-    messages = split_reply_messages(remaining)
+    raw_messages = split_reply_messages(remaining)
+
+    messages: list[ResponseMessage] = []
+    stripped_leaked_tags = 0
+    for text, target in raw_messages:
+        clean_text, stripped = _strip_leaked_action_tags(text)
+        stripped_leaked_tags += stripped
+        if clean_text:
+            messages.append((clean_text, target))
 
     filtered_count = 0
     if has_actions and messages:
@@ -73,53 +155,154 @@ def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
         filtered_count = len(messages) - len(visible_messages)
         messages = list(visible_messages)
 
-    return ResponseDecision(skip_found, tuple(messages), filtered_count)
+    return ResponseDecision(skip_found, tuple(messages), filtered_count, stripped_leaked_tags)
 
 
 def extract_skip_token(answer: str) -> tuple[bool, str]:
-    """Strip a standalone leading/trailing `[SKIP]` control token."""
+    """Strip standalone or leaked `[SKIP]` control tokens."""
     text = (answer or "").strip()
     if not text:
         return False, ""
 
-    match = _BRACKETED_SKIP_AFTER.search(text)
-    if match:
-        remainder = text[: match.start()].strip()
-    else:
+    found = False
+    while True:
+        match = _BRACKETED_SKIP_AFTER.search(text)
+        if match:
+            found = True
+            text = text[: match.start()].strip()
+            continue
         match = _BRACKETED_SKIP_BEFORE.match(text)
-        if not match:
-            bare_skip = _BARE_SKIP.fullmatch(text) is not None
-            return bare_skip, "" if bare_skip else text
-        remainder = text[match.end() :].strip()
+        if match:
+            found = True
+            text = text[match.end() :].strip()
+            continue
+        break
 
-    if not remainder or all(character in "-–—`[].,!? \n" for character in remainder):
+    stripped, inline_count = _strip_pattern(text, _INLINE_BRACKETED_SKIP)
+    if inline_count:
+        found = True
+        text = stripped
+
+    if not found:
+        bare_skip = _BARE_SKIP.fullmatch(text) is not None
+        return bare_skip, "" if bare_skip else text
+
+    if not text or all(character in "-–—`[].,!? \n" for character in text):
         return True, ""
-    return True, remainder
+    return True, text
 
 
 def split_reply_messages(answer: str) -> list[ResponseMessage]:
     """Split multi-message output and extract optional reply targets."""
     messages: list[ResponseMessage] = []
-    for part in (answer or "").split("---"):
-        part = part.strip()
-        if not part:
+    for raw_part in (answer or "").split("---"):
+        raw_part = raw_part.strip()
+        if not raw_part:
             continue
-        target, clean_text = _parse_reply_to_tag(part)
-        if clean_text:
-            messages.append((clean_text, target))
+        for part in _LINE_START_REPLY_TO_SPLIT.split(raw_part):
+            part = part.strip()
+            if not part:
+                continue
+            target, clean_text = _parse_reply_to_tag(part)
+            if clean_text:
+                messages.append((clean_text, target))
     return messages
 
 
-def _parse_reply_to_tag(text: str) -> tuple[str | None, str]:
-    match = _REPLY_TO_TAG_PATTERN.match(text or "")
-    if not match:
-        return None, text
-
-    # Consume the entire bracketed tag before validating a line-wrapped ID.
-    target = "".join((match.group(1) or match.group(2) or "").split())
+def _normalize_reply_target_token(raw: str | None) -> str | None:
+    target = "".join((raw or "").split())
+    if target.startswith("#"):
+        target = target[1:]
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", target):
-        target = None
-    return target, text[match.end() :].strip()
+        return None
+    return target
+
+
+def _parse_reply_to_tag(text: str) -> tuple[str | None, str]:
+    remaining = text or ""
+    target: str | None = None
+    while True:
+        match = _REPLY_TO_TAG_PATTERN.match(remaining)
+        if not match:
+            break
+        # Consume the entire bracketed tag before validating a line-wrapped ID.
+        parsed_target = _normalize_reply_target_token(match.group(1) or match.group(2) or match.group(3))
+        if parsed_target is not None:
+            target = parsed_target
+        remaining = remaining[match.end() :].strip()
+
+    if not remaining:
+        return target, ""
+
+    def _on_inline_match(match: re.Match[str]) -> None:
+        nonlocal target
+        parsed_target = _normalize_reply_target_token(match.group(1) or match.group(2))
+        if target is None and parsed_target is not None:
+            target = parsed_target
+
+    cleaned, _ = _strip_pattern(remaining, _INLINE_REPLY_TO_TAG_PATTERN, on_match=_on_inline_match)
+    return target, cleaned
+
+
+def _strip_leaked_action_tags(text: str) -> tuple[str, int]:
+    cleaned = text
+    total_stripped = 0
+    for pattern in _LEAKED_ACTION_TAG_PATTERNS:
+        cleaned, stripped = _strip_pattern(cleaned, pattern)
+        total_stripped += stripped
+        if not cleaned:
+            break
+    return cleaned, total_stripped
+
+
+def _strip_pattern(
+    text: str,
+    pattern: re.Pattern[str],
+    *,
+    on_match: Callable[[re.Match[str]], None] | None = None,
+) -> tuple[str, int]:
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text, 0
+
+    parts: list[str] = []
+    cursor = 0
+    for match in matches:
+        if on_match is not None:
+            on_match(match)
+        start, end = match.span()
+        before = text[cursor:start]
+        after = text[end:]
+
+        line_prefix = ("".join(parts) + before).rstrip(" \t")
+        after_trimmed = after.lstrip(" \t")
+        at_line_start = not line_prefix or line_prefix.endswith("\n")
+        at_line_end = not after_trimmed or after_trimmed.startswith("\n")
+
+        if at_line_start and at_line_end:
+            parts.append(before.rstrip(" \t"))
+            trailing_spaces = len(after) - len(after_trimmed)
+            cursor = end + trailing_spaces + (1 if after_trimmed.startswith("\n") else 0)
+            continue
+
+        parts.append(before)
+        prev_char = text[start - 1] if start > 0 else ""
+        next_char = text[end] if end < len(text) else ""
+        if (
+            prev_char
+            and next_char
+            and not prev_char.isspace()
+            and not next_char.isspace()
+            and next_char not in _CLOSING_PUNCTUATION
+        ):
+            parts.append(" ")
+        cursor = end
+
+    parts.append(text[cursor:])
+    combined = "".join(parts)
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in combined.splitlines()]
+    cleaned = "\n".join(lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned), len(matches)
 
 
 def is_trivial_message(msg: UnifiedMessage) -> bool:
