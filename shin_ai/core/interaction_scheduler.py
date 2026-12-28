@@ -94,6 +94,11 @@ class InteractionScheduler[Payload]:
     def chat_count(self) -> int:
         return len(self._queues)
 
+    def has_chat_work(self, chat_key: Hashable) -> bool:
+        """Return whether ``chat_key`` currently has an active or queued interaction."""
+        queue = self._queues.get(chat_key)
+        return queue is not None and (queue.active or bool(queue.jobs))
+
     async def start(self) -> None:
         if self._running:
             return

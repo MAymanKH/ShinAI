@@ -42,16 +42,27 @@ from shin_ai.core.request_context import (
     set_interaction_history,
 )
 from shin_ai.core.response_policy import (
+    filter_already_replied_targets,
     is_trivial_message,
     parse_model_response,
 )
-from shin_ai.core.transcript import ConversationTranscriptStats, render_conversation_transcript
+from shin_ai.core.transcript import (
+    ConversationTranscriptStats,
+    chronological_sort_key,
+    render_conversation_transcript,
+)
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.usage import capture_provider_execution
 from shin_ai.services.embeddings import interaction_embedding_scope
 from shin_ai.services.media import extract_prompt
-from shin_ai.services.replies import ReplyChainResult, format_reply_summary, resolve_reply_chain
+from shin_ai.services.replies import (
+    ReplyChainResult,
+    format_reply_summary,
+    get_outgoing_bot_reply_seq,
+    get_recent_replied_targets,
+    resolve_reply_chain,
+)
 from shin_ai.services.request_tracker import RequestStatus, RequestTrace, track_request, track_requests
 from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
@@ -68,6 +79,7 @@ class _AdmittedInteraction:
     trace: RequestTrace
     queue_wait_ms: int = 0
     delay_ms: int = 0
+    bot_reply_seq: int = 0
 
 
 @dataclass(slots=True)
@@ -232,7 +244,6 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
             result = SubmissionResult(False, "scheduler_shutdown")
             pending_count = 0
         else:
-            delay = random.uniform(get_settings().min_delay_seconds, get_settings().max_delay_seconds)
             scheduler = _get_interaction_scheduler()
             scheduler_chat_key = chat_scope_key(
                 platform.coordination_scope,
@@ -240,9 +251,27 @@ async def process_message(platform: PlatformAdapter, msg: UnifiedMessage):
                 msg.chat.id,
                 thread_id=msg.chat.thread_id,
             )
+            full_chat_key = (platform.coordination_scope, scheduler_chat_key)
+            if _get_interaction_type(msg) == "RANDOM INTERJECTION" and scheduler.has_chat_work(full_chat_key):
+                await track_request(trace, "skipped", "chat_busy_random")
+                logger.info(
+                    "Skipped random interjection — chat already has active/queued interaction",
+                    extra={
+                        "event_name": "interaction.skipped",
+                        "event_fields": {"reason": "chat_busy_random"},
+                    },
+                )
+                return
+            delay = random.uniform(get_settings().min_delay_seconds, get_settings().max_delay_seconds)
+            bot_reply_seq = get_outgoing_bot_reply_seq(
+                platform.platform_name,
+                msg.chat.id,
+                coordination_scope=platform.coordination_scope,
+                thread_id=msg.chat.thread_id,
+            )
             result = await scheduler.submit(
-                (platform.coordination_scope, scheduler_chat_key),
-                _AdmittedInteraction(platform, msg, trace),
+                full_chat_key,
+                _AdmittedInteraction(platform, msg, trace, bot_reply_seq=bot_reply_seq),
                 delay_seconds=delay,
             )
             pending_count = scheduler.pending_count
@@ -469,7 +498,26 @@ async def _process_admitted_interaction(payload: _AdmittedInteraction) -> None:
         )
         try:
             await track_request(payload.trace, "running")
-            status, reason = await _run_interaction(platform, msg)
+            if (
+                _get_interaction_type(msg) == "RANDOM INTERJECTION"
+                and get_outgoing_bot_reply_seq(
+                    platform.platform_name,
+                    msg.chat.id,
+                    coordination_scope=platform.coordination_scope,
+                    thread_id=msg.chat.thread_id,
+                )
+                != payload.bot_reply_seq
+            ):
+                logger.info(
+                    "Skipped random interjection — bot already replied while queued",
+                    extra={
+                        "event_name": "interaction.skipped",
+                        "event_fields": {"reason": "bot_replied_while_queued"},
+                    },
+                )
+                status, reason = "skipped", "bot_replied_while_queued"
+            else:
+                status, reason = await _run_interaction(platform, msg)
             duration_ms = round((time.monotonic() - started) * 1_000)
             logger.info(
                 "Interaction finished (status=%s reason=%s queue_wait_ms=%d duration_ms=%d)",
@@ -593,6 +641,25 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             deleted_ids=history.deleted_ids,
         )
 
+        if _get_interaction_type(effective_msg) == "RANDOM INTERJECTION":
+            trigger_order = chronological_sort_key(
+                trigger_entry, uses_integer_message_ids=platform.uses_integer_message_ids
+            )
+            if any(
+                entry.get("is_bot")
+                and chronological_sort_key(entry, uses_integer_message_ids=platform.uses_integer_message_ids)
+                > trigger_order
+                for entry in history.entries
+            ):
+                logger.info(
+                    "Skipped random interjection — bot already replied after trigger",
+                    extra={
+                        "event_name": "interaction.skipped",
+                        "event_fields": {"reason": "bot_replied_after_trigger"},
+                    },
+                )
+                return "skipped", "bot_replied_after_trigger"
+
         intervened_async = False
         if _should_use_speculative_reply(effective_msg):
             preflight_enabled = get_settings().ai.preflight.enabled
@@ -648,6 +715,17 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
                 },
             },
         )
+        already_replied_ids = frozenset(
+            str(entry["reply_to_id"])
+            for entry in (*history.entries, *reply_result.ancestors)
+            if entry.get("is_bot") and entry.get("reply_to_id") is not None
+        ) | get_recent_replied_targets(
+            platform.platform_name,
+            effective_msg.chat.id,
+            coordination_scope=platform.coordination_scope,
+            thread_id=effective_msg.chat.thread_id,
+        )
+
         return await _execute_frozen_message(
             platform=platform,
             msg=effective_msg,
@@ -656,6 +734,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             context_block=context_block,
             reply_summary=reply_summary,
             transcript_stats=transcript,
+            already_replied_ids=already_replied_ids,
         )
 
 
@@ -875,6 +954,7 @@ async def _execute_frozen_message(
     context_block: str,
     reply_summary: str = "",
     transcript_stats: ConversationTranscriptStats | None = None,
+    already_replied_ids: frozenset[str] | set[str] = frozenset(),
 ) -> RequestOutcome:
     typing_session: TypingSession | None = None
 
@@ -978,16 +1058,31 @@ async def _execute_frozen_message(
                 response.stripped_leaked_tags,
             )
 
-        if response.messages:
+        filtered_messages, dropped_duplicate_targets = filter_already_replied_targets(
+            response.messages,
+            already_replied_ids=already_replied_ids,
+            trigger_msg_id=msg.id,
+        )
+        if dropped_duplicate_targets:
+            logger.info(
+                "Dropped %d message part(s) re-targeting an already-answered message",
+                dropped_duplicate_targets,
+                extra={
+                    "event_name": "response.duplicate_target_dropped",
+                    "event_fields": {"dropped": dropped_duplicate_targets},
+                },
+            )
+
+        if filtered_messages:
             delivered = await execute_text_messages(
                 platform=platform,
                 msg=msg,
-                messages=list(response.messages),
+                messages=list(filtered_messages),
                 default_reply_to_id=msg.id,
             )
             sent_messages.extend(delivered)
 
-        delivery_failed = len(sent_messages) < len(response.messages) or len(
+        delivery_failed = len(sent_messages) < len(filtered_messages) or len(
             action_result.completed_actions
         ) < len(pending_actions)
         if action_result.errors:
@@ -1039,6 +1134,8 @@ async def _execute_frozen_message(
             return "delivered", "partial_delivery" if delivery_failed else None
         if delivery_failed:
             return "failed", "delivery_failed"
+        if dropped_duplicate_targets:
+            return "skipped", "duplicate_reply_target"
         return "skipped", "model_skipped"
     finally:
         if typing_session is not None:

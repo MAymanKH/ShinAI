@@ -10,7 +10,7 @@ import json
 import os
 import threading
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 REPLIES_FILE = DATA_DIR / "bot_replies.json"
 _next_message_watch: OrderedDict[str, bool] = OrderedDict()
 _chat_activity_seq: OrderedDict[str, int] = OrderedDict()
+_outgoing_reply_seq: OrderedDict[str, int] = OrderedDict()
+_replied_targets: OrderedDict[str, deque[str]] = OrderedDict()
 
 # In-memory cache of the replies file. Loaded lazily on first access.
 _replies_cache: dict[str, list[str]] | None = None
@@ -77,6 +79,31 @@ def get_incoming_chat_activity(
     """Return the latest incoming activity sequence number for one scoped chat/thread."""
     key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
     return _chat_activity_seq.get(key, 0)
+
+
+def get_outgoing_bot_reply_seq(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> int:
+    """Return the monotonic count of delivered bot replies for one scoped chat/thread."""
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    return _outgoing_reply_seq.get(key, 0)
+
+
+def get_recent_replied_targets(
+    platform: str,
+    chat_id: int | str,
+    *,
+    coordination_scope: str | None = None,
+    thread_id: int | str | None = None,
+) -> frozenset[str]:
+    """Return message IDs recently replied to by the bot in one scoped chat/thread."""
+    key = _reply_key(platform, chat_id, coordination_scope, thread_id=thread_id)
+    targets = _replied_targets.get(key)
+    return frozenset(targets) if targets else frozenset()
 
 
 def set_next_message_watch(
@@ -230,6 +257,7 @@ async def save_reply(
     *,
     coordination_scope: str | None = None,
     thread_id: int | str | None = None,
+    reply_to_id: int | str | None = None,
     store: "CoordinationStore | None" = None,
 ) -> None:
     """Save a bot reply for future chain detection.
@@ -254,6 +282,22 @@ async def save_reply(
     _replies_cache[scoped_chat_id].append(str(message_id))
     if platform:
         set_next_message_watch(platform, chat_id, coordination_scope, thread_id=thread_id)
+        max_chats = get_settings().runtime.context_max_chats
+        if scoped_chat_id not in _outgoing_reply_seq:
+            while len(_outgoing_reply_seq) >= max_chats:
+                _outgoing_reply_seq.popitem(last=False)
+        _outgoing_reply_seq[scoped_chat_id] = _outgoing_reply_seq.get(scoped_chat_id, 0) + 1
+        _outgoing_reply_seq.move_to_end(scoped_chat_id)
+        if reply_to_id is not None:
+            target_str = str(reply_to_id)
+            if scoped_chat_id not in _replied_targets:
+                while len(_replied_targets) >= max_chats:
+                    _replied_targets.popitem(last=False)
+                _replied_targets[scoped_chat_id] = deque(maxlen=100)
+            targets = _replied_targets[scoped_chat_id]
+            if target_str not in targets:
+                targets.append(target_str)
+            _replied_targets.move_to_end(scoped_chat_id)
 
     # Keep only last 100 replies per chat
     if len(_replies_cache[scoped_chat_id]) > 100:
@@ -300,6 +344,8 @@ async def shutdown_replies_service() -> None:
         _replies_revision = 0
         _next_message_watch.clear()
         _chat_activity_seq.clear()
+        _outgoing_reply_seq.clear()
+        _replied_targets.clear()
 
 
 async def check_reply_chain(

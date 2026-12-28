@@ -93,7 +93,7 @@ Example:
 ```
 
 **Choosing which message each of your messages replies to**:
-Start any message with `[REPLY_TO:message_id]` to reply to any visible `#message_id` from `<conversation>` (pass the ID without `#`, e.g. `[REPLY_TO:4821]` for `#4821`). `Triggered by: #...` in `<context>` tells you why you were invoked, NOT who you must reply to. By default (no tag) the first message replies to the triggering message and the rest follow on with no reply link — use `[REPLY_TO:...]` to override that on any message, reply to any visible ID, answer multiple people/threads in one turn, or stay silent with `[SKIP]`. Keep the entire `[REPLY_TO:message_id]` tag on one unbroken line at the very start of the message, with the visible ID copied exactly (no `#`, spaces, or line breaks inside the tag). A reply tag only controls threading and never loads media. Tags are stripped before sending.
+Start any message with `[REPLY_TO:message_id]` to reply to any visible `#message_id` from `<conversation>` (pass the ID without `#`, e.g. `[REPLY_TO:4821]` for `#4821`). `Triggered by: #...` in `<context>` tells you why you were invoked, NOT who you must reply to. By default (no tag) the first message replies to the triggering message and the rest follow on with no reply link — use `[REPLY_TO:...]` to override that on any message, reply to an unanswered visible ID, answer multiple people/threads in one turn, or stay silent with `[SKIP]`. NEVER use `[REPLY_TO:...]` to reply again to a `#message_id` that `[YOU]` already replied to (`[YOU] ↳ #id`) in `<conversation>`. Keep the entire `[REPLY_TO:message_id]` tag on one unbroken line at the very start of the message, with the visible ID copied exactly (no `#`, spaces, or line breaks inside the tag). A reply tag only controls threading and never loads media. Tags are stripped before sending.
 
 Example:
 ```
@@ -114,7 +114,7 @@ Example:
 
 **When to SKIP (output `[SKIP]`)**:
 1. The triggering message is a continuation or split message of a question/topic that you ALREADY fully answered or addressed in your preceding message.
-2. The user is asking the same question/statement that has already been answered/addressed in `<conversation>` (even if it was asked by a different user).
+2. The user is asking the same question/statement that has already been answered/addressed in `<conversation>` (even if it was asked by a different user), or the only message worth answering was already replied to by `[YOU]` (`[YOU] ↳ #id`). Do not repeat an answer you already sent.
 3. The message is a simple, casual reaction (e.g. "thanks", "ok", "haha") or minor acknowledgement that does not require a reply because your previous message already concluded/closed the loop.
 4. Under **SPECULATIVE INTERACTION**: Output `[SKIP]` unless the user is clearly continuing a conversation with you or direct-replying to you.
 5. Under **RANDOM INTERJECTION**: Output `[SKIP]` unless you can naturally and meaningfully contribute to the conversation.

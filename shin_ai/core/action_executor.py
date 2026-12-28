@@ -172,6 +172,7 @@ async def execute_text_messages(
                     platform.platform_name,
                     coordination_scope=platform.coordination_scope,
                     thread_id=msg.chat.thread_id,
+                    reply_to_id=reply_to_id,
                 )
                 await _record_outgoing_context(
                     platform=platform,
@@ -316,6 +317,7 @@ async def _execute_sticker(
                 platform.platform_name,
                 coordination_scope=platform.coordination_scope,
                 thread_id=msg.chat.thread_id,
+                reply_to_id=reply_to_id,
             )
             await _record_outgoing_context(
                 platform=platform,

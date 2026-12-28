@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from shin_ai.platforms.models import UnifiedMessage
@@ -167,6 +167,45 @@ def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
         messages = list(visible_messages)
 
     return ResponseDecision(skip_found, tuple(messages), filtered_count, stripped_leaked_tags)
+
+
+def filter_already_replied_targets(
+    messages: Sequence[ResponseMessage],
+    *,
+    already_replied_ids: set[str] | frozenset[str],
+    trigger_msg_id: int | str | None = None,
+) -> tuple[tuple[ResponseMessage, ...], int]:
+    """Drop explicit `[REPLY_TO:<id>]` segments targeting messages the bot already replied to.
+
+    Untagged follow-up parts inherit the preceding message's target, so when a
+    blocked `[REPLY_TO:<id>]` starts a segment, its untagged continuation parts
+    are dropped with it until an allowed explicit `[REPLY_TO:...]` begins a new
+    segment. The current triggering message is never blocked here.
+    """
+    if not messages or not already_replied_ids:
+        return tuple(messages), 0
+
+    trigger_key = str(trigger_msg_id) if trigger_msg_id is not None else None
+    blocked = {str(mid) for mid in already_replied_ids if mid is not None and str(mid) != trigger_key}
+    if not blocked:
+        return tuple(messages), 0
+
+    kept: list[ResponseMessage] = []
+    dropped = 0
+    dropping_segment = False
+    for text, target in messages:
+        if target is not None:
+            if str(target) in blocked:
+                dropping_segment = True
+                dropped += 1
+                continue
+            dropping_segment = False
+            kept.append((text, target))
+        elif dropping_segment:
+            dropped += 1
+        else:
+            kept.append((text, None))
+    return tuple(kept), dropped
 
 
 def extract_skip_token(answer: str) -> tuple[bool, str]:

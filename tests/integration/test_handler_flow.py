@@ -314,3 +314,348 @@ def test_audio_requests_keep_model_wording_and_identify_the_quoted_note(monkeypa
     prompt = provider.await_args.kwargs["prompt"]
     assert text in prompt and "↳ #9 User" in prompt and "[voice]" in prompt and "Triggered by: #10" in prompt
     assert send.await_args.kwargs["messages"] == [(answer, None)]
+
+
+@pytest.mark.integration
+def test_random_interjection_while_chat_is_busy_is_skipped_without_duplicate_reply(monkeypatch) -> None:
+    """Reproduce the 19:09:23 / 19:09:43 WhatsApp incident where a random interjection
+    queued behind an active direct reply and immediately re-answered the same message."""
+    from shin_ai.coordination.store import InMemoryCoordinationStore
+    from shin_ai.core.interaction_scheduler import InteractionScheduler
+
+    async def scenario() -> None:
+        chat = UnifiedChat(id="120363408334284615@g.us", title="Homelab Electricans", type="GROUP")
+        omar = UnifiedUser(
+            id="255765470285892@lid", username="255765470285892", first_name="Omar", is_self=False
+        )
+        mohamed = UnifiedUser(
+            id="167778770284796@lid", username="167778770284796", first_name="Mohamed", is_self=False
+        )
+        direct_msg = UnifiedMessage(
+            platform="whatsapp",
+            id="AC7DC92B13181BB9E07D0CBB7BC8DE7E",
+            chat=chat,
+            from_user=omar,
+            text="انت عاوز تنزل علي لينكدان؟",
+            mentioned=True,
+            date=1_798_485_000.0,
+        )
+        random_msg = UnifiedMessage(
+            platform="whatsapp",
+            id="AC999999999999999999999999999999",
+            chat=chat,
+            from_user=mohamed,
+            text="البوت بتاعك بيغش من البوت بتاعي @35953255178404",
+            mentioned=False,
+            date=1_798_485_020.0,
+        )
+
+        class _WhatsAppFake(_Platform):
+            platform_name = "whatsapp"
+            coordination_scope = "whatsapp:homelab-test"
+            uses_integer_message_ids = False
+
+        platform = _WhatsAppFake()
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        provider_calls: list[str] = []
+        sent_batches: list[list] = []
+        tracked: list[tuple[str, str, str | None]] = []
+
+        async def fake_provider(*, msg, **_kwargs):
+            provider_calls.append(str(msg.id))
+            if msg.id == direct_msg.id:
+                first_started.set()
+                await release_first.wait()
+                return (
+                    f"[REPLY_TO:{direct_msg.id}] لا يا عم انا بقول فكرة عاصم\n---\nمش بتاعتي اصلا",
+                    [],
+                )
+            return (
+                f"[REPLY_TO:{direct_msg.id}] لا انا بقول فكرة عاصم\n---\nمش بتاعتي اصلا",
+                [],
+            )
+
+        async def fake_execute_text(*, messages, **_kwargs):
+            sent_batches.append(list(messages))
+            return [text for text, _ in messages]
+
+        async def fake_track(trace, status, reason=None):
+            tracked.append((trace.message_id, status, reason))
+
+        scheduler = InteractionScheduler(
+            handler._process_admitted_interaction,
+            max_concurrent=4,
+            max_pending=20,
+            per_chat_limit=10,
+            job_ttl_seconds=60.0,
+            on_start=handler._on_interaction_start,
+        )
+        store = InMemoryCoordinationStore("test-dup-reply")
+        monkeypatch.setattr(handler, "_interaction_scheduler", scheduler)
+        monkeypatch.setattr(handler, "_shutting_down", False)
+        monkeypatch.setattr(handler, "get_coordination_store", lambda: store)
+        monkeypatch.setattr(handler, "track_request", fake_track)
+        monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "check_group_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "call_ai_provider", fake_provider)
+        monkeypatch.setattr(handler, "execute_text_messages", fake_execute_text)
+        monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
+        monkeypatch.setattr(handler, "stop_typing", AsyncMock())
+        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+        monkeypatch.setattr(handler.random, "uniform", lambda _a, _b: 0.0)
+
+        try:
+            await handler.process_message(platform, direct_msg)
+            await asyncio.wait_for(first_started.wait(), timeout=2.0)
+
+            # Random interjection arrives while the direct reply is still running.
+            await handler.process_message(platform, random_msg)
+
+            release_first.set()
+            await asyncio.wait_for(scheduler.wait_idle(), timeout=2.0)
+        finally:
+            await scheduler.close(grace_seconds=0.5)
+            monkeypatch.setattr(handler, "_interaction_scheduler", None)
+
+        assert provider_calls == [direct_msg.id]
+        assert len(sent_batches) == 1
+        assert any(mid == random_msg.id and status == "skipped" for mid, status, _ in tracked)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.integration
+def test_already_replied_explicit_reply_to_segment_is_dropped(monkeypatch) -> None:
+    """Even when a follow-up interaction reaches the model (e.g. direct/speculative),
+    re-targeting a message [YOU] already replied to must drop that segment and its
+    untagged continuation parts, while preserving parts aimed at unanswered messages."""
+    from shin_ai.core.request_context import InteractionHistory
+
+    async def scenario() -> None:
+        chat = UnifiedChat(id="120363408334284615@g.us", title="Homelab Electricans", type="GROUP")
+        omar = UnifiedUser(
+            id="255765470285892@lid", username="255765470285892", first_name="Omar", is_self=False
+        )
+        mohamed = UnifiedUser(
+            id="167778770284796@lid", username="167778770284796", first_name="Mohamed", is_self=False
+        )
+        old_id = "AC7DC92B13181BB9E07D0CBB7BC8DE7E"
+        trigger = UnifiedMessage(
+            platform="whatsapp",
+            id="AC_NEW_TRIGGER",
+            chat=chat,
+            from_user=mohamed,
+            text="البوت بتاعك بيغش من البوت بتاعي",
+            mentioned=True,
+            date=1_798_485_020.0,
+        )
+
+        class _WhatsAppFake(_Platform):
+            platform_name = "whatsapp"
+            coordination_scope = "whatsapp:homelab-dup-guard"
+            uses_integer_message_ids = False
+
+        history_entries = [
+            {
+                "platform": "whatsapp",
+                "msg_id": old_id,
+                "user_id": omar.id,
+                "user_name": "Omar",
+                "text": "انت عاوز تنزل علي لينكدان؟",
+                "media_types": (),
+                "reply_to_id": None,
+                "reply_to_user_id": None,
+                "mentioned_users": [],
+                "timestamp": 1_798_485_000.0,
+            },
+            {
+                "platform": "whatsapp",
+                "msg_id": "3EB0554041C2ABE47D7659",
+                "user_id": "bot@s.whatsapp.net",
+                "user_name": "Tst Bot",
+                "text": "لا يا عم انا بقول فكرة عاصم",
+                "media_types": (),
+                "is_bot": True,
+                "reply_to_id": old_id,
+                "reply_to_user_id": omar.id,
+                "mentioned_users": [],
+                "timestamp": 1_798_485_030.0,
+            },
+            {
+                "platform": "whatsapp",
+                "msg_id": "3EB0894DEF91304187FA7F",
+                "user_id": "bot@s.whatsapp.net",
+                "user_name": "Tst Bot",
+                "text": "مش بتاعتي اصلا",
+                "media_types": (),
+                "is_bot": True,
+                "reply_to_id": None,
+                "reply_to_user_id": None,
+                "mentioned_users": [],
+                "timestamp": 1_798_485_031.0,
+            },
+        ]
+        fake_history = InteractionHistory(
+            platform="whatsapp",
+            chat_id=chat.id,
+            coordination_scope=_WhatsAppFake.coordination_scope,
+            thread_id=None,
+            entries=history_entries,
+            messages_by_id={},
+            deleted_ids=frozenset(),
+            extra_entries_by_id={},
+            source="sqlite",
+        )
+
+        sent_calls: list[list] = []
+
+        async def fake_execute_text(*, messages, **_kwargs):
+            sent_calls.append(list(messages))
+            return [text for text, _ in messages]
+
+        monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "check_group_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "acquire_interaction_history", AsyncMock(return_value=fake_history))
+        monkeypatch.setattr(
+            handler,
+            "_resolve_reply_chain_safe",
+            AsyncMock(return_value=handler.ReplyChainResult([], set(), 0)),
+        )
+        monkeypatch.setattr(handler, "execute_text_messages", fake_execute_text)
+        monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
+        monkeypatch.setattr(handler, "stop_typing", AsyncMock())
+        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+
+        # Case 1: entire output re-targets the already-answered message + untagged follow-up.
+        monkeypatch.setattr(
+            handler,
+            "call_ai_provider",
+            AsyncMock(return_value=(f"[REPLY_TO:{old_id}] لا انا بقول فكرة عاصم\n---\nمش بتاعتي اصلا", [])),
+        )
+        outcome = await handler._run_interaction(_WhatsAppFake(), trigger)
+        assert outcome == ("skipped", "duplicate_reply_target")
+        assert sent_calls == []
+
+        # Case 2: mixed output drops the duplicate segment but keeps the reply to the new trigger.
+        monkeypatch.setattr(
+            handler,
+            "call_ai_provider",
+            AsyncMock(
+                return_value=(
+                    f"[REPLY_TO:{old_id}] لا انا بقول فكرة عاصم\n---\nمش بتاعتي اصلا\n---\n"
+                    f"[REPLY_TO:{trigger.id}] مين اللي بيغش يا عم\n---\nاهدى شوية",
+                    [],
+                )
+            ),
+        )
+        outcome2 = await handler._run_interaction(_WhatsAppFake(), trigger)
+        assert outcome2 == ("delivered", None)
+        assert sent_calls == [[("مين اللي بيغش يا عم", trigger.id), ("اهدى شوية", None)]]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.integration
+def test_random_interjection_skips_when_bot_replied_after_trigger_but_direct_still_runs(
+    monkeypatch,
+) -> None:
+    """A random interjection whose trigger precedes an existing bot reply must skip before
+    calling the model, while a direct interaction in the same history still runs normally."""
+    from shin_ai.core.request_context import InteractionHistory
+
+    async def scenario() -> None:
+        chat = UnifiedChat(id="120363408334284615@g.us", title="Homelab", type="GROUP")
+        user = UnifiedUser(id="167778770284796@lid", username="user", first_name="User", is_self=False)
+        random_msg = UnifiedMessage(
+            platform="whatsapp",
+            id="AC_RANDOM_OLD",
+            chat=chat,
+            from_user=user,
+            text="البوت بتاعك بيغش",
+            mentioned=False,
+            date=1_798_485_020.0,
+        )
+        direct_msg = UnifiedMessage(
+            platform="whatsapp",
+            id="AC_DIRECT_OLD",
+            chat=chat,
+            from_user=user,
+            text="يا بوت رد",
+            mentioned=True,
+            date=1_798_485_020.0,
+        )
+
+        class _WhatsAppFake(_Platform):
+            platform_name = "whatsapp"
+            coordination_scope = "whatsapp:homelab-stale-random"
+            uses_integer_message_ids = False
+
+        history = InteractionHistory(
+            platform="whatsapp",
+            chat_id=chat.id,
+            coordination_scope=_WhatsAppFake.coordination_scope,
+            thread_id=None,
+            entries=[
+                {
+                    "platform": "whatsapp",
+                    "msg_id": "3EB05540",
+                    "user_id": "bot@s.whatsapp.net",
+                    "user_name": "Tst Bot",
+                    "text": "لا يا عم انا بقول فكرة عاصم",
+                    "media_types": (),
+                    "is_bot": True,
+                    "reply_to_id": "AC_OTHER",
+                    "reply_to_user_id": None,
+                    "mentioned_users": [],
+                    "timestamp": 1_798_485_030.0,
+                }
+            ],
+            messages_by_id={},
+            deleted_ids=frozenset(),
+            extra_entries_by_id={},
+            source="sqlite",
+        )
+
+        provider = AsyncMock(return_value=("تمام يا عم", []))
+        send = AsyncMock(return_value=["تمام يا عم"])
+        monkeypatch.setattr(handler, "check_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "check_group_rate_limit_shared", AsyncMock(return_value=True))
+        monkeypatch.setattr(handler, "acquire_interaction_history", AsyncMock(return_value=history))
+        monkeypatch.setattr(
+            handler,
+            "_resolve_reply_chain_safe",
+            AsyncMock(return_value=handler.ReplyChainResult([], set(), 0)),
+        )
+        monkeypatch.setattr(handler, "call_ai_provider", provider)
+        monkeypatch.setattr(handler, "execute_text_messages", send)
+        monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
+        monkeypatch.setattr(handler, "stop_typing", AsyncMock())
+        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+
+        tracked: list[tuple[str, str | None]] = []
+
+        async def fake_track(_trace, status, reason=None):
+            tracked.append((status, reason))
+
+        monkeypatch.setattr(handler, "track_request", fake_track)
+
+        # Case 1: bot replied while random interjection was queued (seq mismatch).
+        trace = handler.RequestTrace("rid-seq", "whatsapp", str(chat.id), str(random_msg.id))
+        await handler._process_admitted_interaction(
+            handler._AdmittedInteraction(_WhatsAppFake(), random_msg, trace, bot_reply_seq=-1)
+        )
+        assert tracked[-1] == ("skipped", "bot_replied_while_queued")
+        provider.assert_not_awaited()
+
+        # Case 2: bot reply exists in history newer than the random trigger.
+        outcome_hist = await handler._run_interaction(_WhatsAppFake(), random_msg)
+        assert outcome_hist == ("skipped", "bot_replied_after_trigger")
+        provider.assert_not_awaited()
+
+        # Case 3: direct interaction still runs even when a newer bot reply exists in history.
+        outcome_direct = await handler._run_interaction(_WhatsAppFake(), direct_msg)
+        assert outcome_direct == ("delivered", None)
+        provider.assert_awaited_once()
+
+    asyncio.run(scenario())

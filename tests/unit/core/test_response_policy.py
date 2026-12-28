@@ -237,3 +237,31 @@ def test_backticked_mentions_are_unwrapped_without_touching_code_blocks() -> Non
     ):
         decision = parse_model_response(raw, has_actions=False)
         assert decision.messages == ((expected, None),), raw
+
+
+def test_filter_already_replied_targets_drops_blocked_segments_and_continuations() -> None:
+    from shin_ai.core.response_policy import filter_already_replied_targets
+
+    messages = (
+        ("dup part 1", "OLD_1"),
+        ("dup part 2", None),
+        ("real reply", "NEW_2"),
+        ("real follow-up", None),
+        ("dup again", "OLD_3"),
+    )
+    kept, dropped = filter_already_replied_targets(
+        messages,
+        already_replied_ids={"OLD_1", "OLD_3", "NEW_2"},
+        trigger_msg_id="NEW_2",
+    )
+    assert kept == (("real reply", "NEW_2"), ("real follow-up", None))
+    assert dropped == 3
+
+    # Leading untagged messages target the trigger and remain intact even when later parts are dropped.
+    kept_leading, dropped_leading = filter_already_replied_targets(
+        (("answer trigger", None), ("dup old", "OLD_1"), ("dup old part 2", None)),
+        already_replied_ids={"OLD_1"},
+        trigger_msg_id="NEW_2",
+    )
+    assert kept_leading == (("answer trigger", None),)
+    assert dropped_leading == 2
