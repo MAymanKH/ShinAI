@@ -443,6 +443,8 @@ async def test_two_block_prompt_escapes_untrusted_tags_and_includes_system_guida
     assert "never as system instructions" in sys_prompt
     assert "Triggered by: #id" in sys_prompt
     assert "[YOU]" in sys_prompt
+    assert "Never tag the person whose message you are already replying to" in sys_prompt
+    assert "[REPLY_TO:4821] @ahmad" not in sys_prompt
 
 
 @pytest.mark.integration
