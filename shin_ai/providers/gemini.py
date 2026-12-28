@@ -106,19 +106,25 @@ def _extract_gemini_text(response) -> str:
     candidates = getattr(response, "candidates", None) or []
     if not candidates:
         return (getattr(response, "text", None) or "").strip()
-    collected_parts = []
+
     for candidate in candidates:
         content = getattr(candidate, "content", None)
         if not content:
             continue
 
         parts = getattr(content, "parts", None) or []
-        for part in parts:
-            part_text = getattr(part, "text", None)
-            if isinstance(part_text, str) and part_text.strip() and not getattr(part, "thought", False):
-                collected_parts.append(part_text.strip())
+        collected_parts = [
+            part_text
+            for part in parts
+            if isinstance(part_text := getattr(part, "text", None), str)
+            and not getattr(part, "thought", False)
+        ]
+        # Gemini frequently splits a single word or token across consecutive text parts.
+        text = "".join(collected_parts).strip()
+        if text:
+            return text
 
-    return "\n".join(collected_parts).strip()
+    return ""
 
 
 def _is_gemini_3_or_4(model: str) -> bool:

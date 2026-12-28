@@ -1645,3 +1645,65 @@ async def test_gemini_hides_fallback_reserve_from_nested_calls_and_restores_on_e
 
     assert answer == "done"
     assert seen_remaining == [pytest.approx(12.0)]
+
+
+def test_extract_gemini_text_concatenates_split_parts_without_inserting_newlines():
+    from google.genai import types
+
+    split_word = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text="thinking", thought=True),
+                        types.Part(text="عيوني للب"),
+                        types.Part(text="شمهندس بابا والله، خلاص حرمت تكرر يا برعي"),
+                    ],
+                )
+            )
+        ]
+    )
+    assert gemini_module._extract_gemini_text(split_word) == (
+        "عيوني للبشمهندس بابا والله، خلاص حرمت تكرر يا برعي"
+    )
+
+    split_tag_and_spaces = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text="[REPLY_"),
+                        types.Part(text="TO:1202542] "),
+                        types.Part(text="hello"),
+                        types.Part(text=" "),
+                        types.Part(text="world"),
+                    ],
+                )
+            ),
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text="unused second candidate")],
+                )
+            ),
+        ]
+    )
+    assert gemini_module._extract_gemini_text(split_tag_and_spaces) == "[REPLY_TO:1202542] hello world"
+
+    explicit_newline = types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text="line 1"),
+                        types.Part(text="\n"),
+                        types.Part(text="line 2"),
+                    ],
+                )
+            )
+        ]
+    )
+    assert gemini_module._extract_gemini_text(explicit_newline) == "line 1\nline 2"
