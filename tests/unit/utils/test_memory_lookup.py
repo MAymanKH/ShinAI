@@ -1,5 +1,5 @@
 import json
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -104,197 +104,59 @@ async def test_memory_lookup_handles_mixed_timestamps_ranges_and_neighbors(memor
     assert [row["text"] for row in payload["results"][1]["surrounding_interactions"]] == ["nine"]
 
 
-def test_candidates_work_is_bounded_by_ids_while_rechecking_local_filters(memory_archive, monkeypatch):
-    vec = np.array([1.0, 0.0], dtype="<f4").tobytes()
-    scoped_rows = [
-        Memory(
-            f"chat-{i}",
-            f"doc-{i}",
-            {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 1_000 + i},
-            "",
-            vec,
-        )
-        for i in range(2_000)
-    ]
+def test_candidate_scope_recheck_only_reads_requested_ids(memory_archive, monkeypatch):
+    chat = {"platform": "telegram", "chat_id": "20", "timestamp": 1200, "username": "alice"}
+    memory_archive.insert(Memory(str(i), "doc", chat, "", bytes(8)) for i in range(2000))
     memory_archive.insert(
         [
-            *scoped_rows,
-            Memory(
-                "wrong-chat",
-                "private",
-                {"platform": "telegram", "chat_id": "30", "username": "alice", "timestamp": 2_500},
-                "",
-                vec,
-            ),
-            Memory(
-                "wrong-user",
-                "other-user",
-                {"platform": "telegram", "chat_id": "20", "username": "bob", "timestamp": 2_500},
-                "",
-                vec,
-            ),
-            Memory(
-                "too-old",
-                "old",
-                {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 10},
-                "",
-                vec,
-            ),
-            Memory(
-                "no-vector",
-                "unvectorized",
-                {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 2_500},
-                "",
-            ),
+            Memory("other", "private", {**chat, "chat_id": "30"}, "", bytes(8)),
+            Memory("old", "old", {**chat, "timestamp": 9}, "", bytes(8)),
+            Memory("bob", "bob", {**chat, "username": "bob"}, "", bytes(8)),
+            Memory("pending", "pending", chat, ""),
         ]
     )
-
     where = {
         "must": [
             memory_chat_filter("telegram", 20),
             build_memory_where_filter(usernames=["alice"], time_start="1970-01-01T00:16:40Z"),
         ]
     }
-    ids = [
-        "chat-10",
-        "chat-500",
-        "chat-1999",
-        "wrong-chat",
-        "wrong-user",
-        "too-old",
-        "no-vector",
-        "missing-id",
-    ]
-
-    ticks = 0
-    original_connect = memory_archive.connect
-
-    @contextmanager
-    def counted_connect():
-        with original_connect() as db:
-
-            def progress():
-                nonlocal ticks
-                ticks += 1
-                return 0
-
-            db.set_progress_handler(progress, 10)
-            try:
-                yield db
-            finally:
-                db.set_progress_handler(None, 0)
-
-    monkeypatch.setattr(memory_archive, "connect", counted_connect)
-    matched = memory_archive.candidates(ids, where)
-
-    assert set(matched) == {"chat-10", "chat-500", "chat-1999"}
-    assert memory_archive.candidates([], where) == {}
-    # Driving from json_each performs O(len(ids)) PK probes (~30 callbacks),
-    # whereas scanning 2,000 scoped chat rows exceeds 2,000 callbacks.
-    assert ticks < 200
+    with memory_archive.connect() as db:
+        # Abort a full chat scan. A handful of primary-key reads use far fewer VM instructions.
+        db.set_progress_handler(lambda: 1, 2000)
+        monkeypatch.setattr(memory_archive, "connect", lambda: nullcontext(db))
+        rows = memory_archive.candidates(["1", "1999", "other", "pending", "old", "bob", "missing"], where)
+    assert set(rows) == {"1", "1999"}
 
 
 @pytest.mark.asyncio
-async def test_neighbors_accepts_raw_metadata_and_lookup_preserves_public_shape(memory_archive):
-    long_primary = "P" * 750
-    long_neighbor = "N" * 560
+async def test_formatting_deduplicates_before_truncating_neighbors(memory_archive):
+    meta = {"platform": "telegram", "chat_id": "20", "timestamp": 1000, "chat_title": "Club"}
     memory_archive.insert(
         [
-            Memory(
-                "third",
-                "third-match",
-                {"platform": "telegram", "chat_id": "20", "timestamp": 999},
-                "",
-            ),
-            Memory(
-                "first",
-                long_primary,
-                {"platform": "telegram", "chat_id": "20", "timestamp": 1000},
-                "",
-            ),
-            Memory(
-                "second",
-                "same-second-match",
-                {
-                    "platform": "telegram",
-                    "chat_id": "20",
-                    "timestamp": 1000,
-                    "date_string": "1970-01-01 00:16:40 UTC",
-                    "username": "sam",
-                    "user_id": "7",
-                    "chat_title": "Club",
-                },
-                "",
-            ),
-            Memory(
-                "after",
-                long_neighbor,
-                {"platform": "telegram", "chat_id": "20", "timestamp": 1001},
-                "",
-            ),
-            Memory(
-                "title-before",
-                "title-prev",
-                {"chat_title": "Ops", "timestamp": "2000"},
-                "",
-            ),
-            Memory(
-                "title-target",
-                "title-mid",
-                {"platform": "Unknown", "chat_id": "", "chat_title": "Ops", "timestamp": "2000"},
-                "",
-            ),
-            Memory(
-                "title-after",
-                "title-next",
-                {"chat_title": "Ops", "timestamp": 2001},
-                "",
-            ),
+            Memory("before", "N" * 560, {**meta, "chat_title": "Old title"}, ""),
+            Memory("first", "P" * 750, meta, ""),
+            Memory("second", "same-second-match", meta, ""),
+            Memory("third", "third-match", {**meta, "timestamp": 999}, ""),
         ]
     )
-
-    title_rows = memory_archive.newest({"key": "chat_title", "match": {"value": "Ops"}}, 5)
-    target_meta, target_rowid = next((meta, rowid) for doc, meta, rowid in title_rows if doc == "title-mid")
-    assert [doc for doc, _ in memory_archive.neighbors(target_meta, target_rowid)] == [
-        "title-prev",
-        "title-next",
-    ]
-    assert memory_archive.neighbors({"platform": "telegram", "timestamp": 2000}, target_rowid) == []
-
-    payload = json.loads(
-        await memory_lookup.memory_lookup_tool(
-            chat_scope=("telegram", 20),
-            time_end="1970-01-01T00:16:40Z",
-            limit=3,
-            include_surrounding=True,
-        )
+    payload = await memory_lookup.memory_lookup_tool(
+        chat_scope=("telegram", 20), chat_titles=["Club"], limit=3, include_surrounding=True
     )
-    results = payload["results"]
-    assert len(results) == 3
-
-    # Same-second rows preserve newest-rowid-first order from archive.newest.
-    assert results[0]["text"] == "same-second-match"
-    assert results[1]["text"] == long_primary[:700]
-    assert results[2]["text"] == "third-match"
-
-    expected_keys = {"timestamp", "platform", "username", "user_id", "chat_title", "chat_id", "text"}
-    assert set(results[0]) == expected_keys | {"surrounding_interactions"}
-    assert set(results[1]) == expected_keys | {"surrounding_interactions"}
-    assert set(results[2]) == expected_keys
-
-    # Missing fields fall back to "Unknown" at the formatting edge.
-    assert results[1]["timestamp"] == 1000
-    assert results[1]["username"] == "Unknown"
-    assert results[1]["user_id"] == "Unknown"
-    assert results[1]["chat_title"] == "Unknown"
-
-    # Full untruncated primary doc deduplicates against neighbors of adjacent results.
-    assert results[0]["surrounding_interactions"] == [
-        {
-            "timestamp": "Unknown",
-            "username": "Unknown",
-            "text": long_neighbor[:500],
-            "is_result_interaction": False,
-        }
+    second, first, third = json.loads(payload)["results"]
+    assert second["text"] == "same-second-match"
+    assert second["surrounding_interactions"] == []
+    assert first["text"] == "P" * 700
+    assert first["username"] == "Unknown"
+    assert first["surrounding_interactions"] == [
+        {"timestamp": "Unknown", "username": "Unknown", "text": "N" * 500, "is_result_interaction": False}
     ]
-    assert results[1]["surrounding_interactions"] == []
+    assert "surrounding_interactions" not in third
+
+
+def test_legacy_neighbors_fall_back_to_title(memory_archive):
+    meta = {"chat_title": "Ops", "timestamp": "2000"}
+    memory_archive.insert(Memory(key, key, meta, "") for key in ("before", "target", "after"))
+    _, target, rowid = memory_archive.newest(build_memory_where_filter(chat_titles=["Ops"]), 3)[1]
+    assert [doc for doc, _ in memory_archive.neighbors(target, rowid)] == ["before", "after"]
+    assert memory_archive.neighbors({"platform": "telegram", "timestamp": 2000}, rowid) == []

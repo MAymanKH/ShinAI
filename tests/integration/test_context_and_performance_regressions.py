@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import OrderedDict
 from datetime import UTC, datetime
 from threading import RLock
@@ -247,8 +248,8 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed_service)
 
     with embeddings.interaction_embedding_scope():
-        empty_res = await memory_lookup._lookup_with_keywords("remember who built this bot", None, 4)
-    assert empty_res == []
+        empty_res = await memory_lookup.memory_lookup_tool(keywords="remember who built this bot")
+    assert json.loads(empty_res)["results"] == []
     assert model.calls == []
 
     # Now make the collection non-empty: concurrent queries in one scope encode ONLY ONCE.
@@ -260,12 +261,12 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
 
     with embeddings.interaction_embedding_scope():
         first, second = await asyncio.gather(
-            memory_lookup._lookup_with_keywords("remember who built this bot", None, 4),
-            memory_lookup._lookup_with_keywords("remember who built this bot", None, 4),
+            memory_lookup.memory_lookup_tool(keywords="remember who built this bot"),
+            memory_lookup.memory_lookup_tool(keywords="remember who built this bot"),
         )
 
-    assert first[0]["text"] == "past memory"
-    assert second[0]["text"] == "past memory"
+    for response in (first, second):
+        assert json.loads(response)["results"][0]["text"] == "past memory"
     assert model.calls == ["query: remember who built this bot"]
     await embed_service.close()
 

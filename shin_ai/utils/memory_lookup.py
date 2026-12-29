@@ -223,24 +223,7 @@ async def _fetch_keyword_rows(
 async def _fetch_metadata_rows(where_filter: dict | None, limit: int) -> list[tuple[str, dict, int]]:
     if not where_filter:
         return []
-    pairs = await asyncio.to_thread(get_archive().newest, where_filter, limit)
-    return sort_memory_rows_by_timestamp(pairs)
-
-
-async def _lookup_with_keywords(
-    keywords: str,
-    where_filter: dict | None,
-    limit: int,
-    *,
-    fallback_metadata: bool = False,
-) -> list[dict]:
-    rows = await _fetch_keyword_rows(keywords, where_filter, limit, fallback_metadata=fallback_metadata)
-    return [_format_memory_result(doc, meta) for doc, meta, _ in rows]
-
-
-async def _lookup_metadata_only(where_filter: dict | None, limit: int) -> list[dict]:
-    rows = await _fetch_metadata_rows(where_filter, limit)
-    return [_format_memory_result(doc, meta) for doc, meta, _ in rows]
+    return await asyncio.to_thread(get_archive().newest, where_filter, limit)
 
 
 # Tool schema (OpenAI function-calling format)
