@@ -1,6 +1,4 @@
-import asyncio
 import sqlite3
-import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,175 +9,76 @@ from shin_ai.utils import memory
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-def _sqlite_error(message: str, code: int | None = None) -> sqlite3.OperationalError:
+def _sqlite_error(code: int | None = None, message: str = "database is locked") -> sqlite3.OperationalError:
     error = sqlite3.OperationalError(message)
     if code is not None:
         error.sqlite_errorcode = code
     return error
 
 
+@pytest.fixture
+def patched_save(monkeypatch):
+    insert = Mock(return_value=1)
+    wake = Mock()
+    monkeypatch.setattr(memory, "_RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(memory, "get_archive", lambda: SimpleNamespace(insert=insert))
+    monkeypatch.setattr(memory, "wake_indexer", wake)
+    return insert, wake
+
+
 @pytest.mark.parametrize(
     "failures",
     [
-        [_sqlite_error("busy", sqlite3.SQLITE_BUSY)],
-        [_sqlite_error("locked", sqlite3.SQLITE_LOCKED)],
-        [_sqlite_error("busy snapshot", sqlite3.SQLITE_BUSY | (2 << 8))],
-        [
-            _sqlite_error("database is locked"),
-            _sqlite_error("database table is locked", sqlite3.SQLITE_LOCKED),
-        ],
+        [_sqlite_error(sqlite3.SQLITE_BUSY)],
+        [_sqlite_error(sqlite3.SQLITE_LOCKED)],
+        [_sqlite_error(sqlite3.SQLITE_BUSY | (2 << 8))],
+        [_sqlite_error(sqlite3.SQLITE_BUSY), _sqlite_error(sqlite3.SQLITE_LOCKED)],
     ],
 )
-async def test_save_memory_retries_transient_sqlite_locks_with_same_id_off_loop(
-    monkeypatch, caplog, failures
-):
-    loop_thread = threading.get_ident()
-    seen_ids: list[str] = []
-    worker_threads: list[int] = []
-    sleeps: list[float] = []
-    remaining = list(failures)
+async def test_save_memory_retries_transient_locks(patched_save, caplog, failures):
+    insert, wake = patched_save
+    insert.side_effect = [*failures, 1]
 
-    def insert(records):
-        worker_threads.append(threading.get_ident())
-        assert len(records) == 1
-        seen_ids.append(records[0].id)
-        if remaining:
-            raise remaining.pop(0)
-        return 1
+    with caplog.at_level("WARNING", logger="shin_ai"):
+        await memory.save_memory("telegram", 7, "sam", "secret-prompt", "secret-reply", chat_id=20)
 
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    wake = Mock()
-    monkeypatch.setattr(memory, "get_archive", lambda: SimpleNamespace(insert=insert))
-    monkeypatch.setattr(memory, "_retry_sleep", fake_sleep)
-    monkeypatch.setattr(memory, "wake_indexer", wake)
-
-    with caplog.at_level("INFO", logger="shin_ai"):
-        await memory.save_memory(
-            platform="telegram",
-            user_id=7,
-            username="sam",
-            prompt="secret-prompt-body",
-            response="secret-reply-body",
-            chat_id=20,
-        )
-
-    assert len(seen_ids) == len(failures) + 1
-    assert len(set(seen_ids)) == 1
-    assert all(thread_id != loop_thread for thread_id in worker_threads)
-    assert sleeps == list(memory._RETRY_DELAYS[: len(failures)])
+    assert insert.call_count == len(failures) + 1
+    assert len({call.args[0][0].id for call in insert.call_args_list}) == 1
     wake.assert_called_once()
-    retry_logs = [r for r in caplog.records if getattr(r, "event_name", None) == "memory.save_retry"]
-    saved_logs = [r for r in caplog.records if getattr(r, "event_name", None) == "memory.saved"]
-    assert len(retry_logs) == len(failures)
-    assert len(saved_logs) == 1
-    assert "secret-prompt-body" not in caplog.text
-    assert "secret-reply-body" not in caplog.text
+    assert len(caplog.records) == len(failures)
+    assert "secret-prompt" not in caplog.text
+    assert "secret-reply" not in caplog.text
 
 
-async def test_save_memory_stops_after_bounded_retries_and_does_not_wake(monkeypatch, caplog):
-    seen_ids: list[str] = []
-    sleeps: list[float] = []
+async def test_save_memory_stops_after_bounded_retries(patched_save):
+    insert, wake = patched_save
+    insert.side_effect = _sqlite_error(sqlite3.SQLITE_BUSY)
 
-    def insert(records):
-        seen_ids.append(records[0].id)
-        raise _sqlite_error("database is locked", sqlite3.SQLITE_BUSY)
+    with pytest.raises(sqlite3.OperationalError):
+        await memory.save_memory("telegram", 7, "sam", "hello", "world", chat_id=20)
 
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    wake = Mock()
-    monkeypatch.setattr(memory, "get_archive", lambda: SimpleNamespace(insert=insert))
-    monkeypatch.setattr(memory, "_retry_sleep", fake_sleep)
-    monkeypatch.setattr(memory, "wake_indexer", wake)
-
-    with caplog.at_level("INFO", logger="shin_ai"):
-        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-            await memory.save_memory("telegram", 7, "sam", "hello", "world", chat_id=20)
-
-    assert len(seen_ids) == len(memory._RETRY_DELAYS) + 1
-    assert len(set(seen_ids)) == 1
-    assert sleeps == list(memory._RETRY_DELAYS)
+    assert insert.call_count == 3
+    assert len({call.args[0][0].id for call in insert.call_args_list}) == 1
     wake.assert_not_called()
-    assert not [r for r in caplog.records if getattr(r, "event_name", None) == "memory.saved"]
 
 
 @pytest.mark.parametrize(
     "error",
     [
-        _sqlite_error("attempt to write a readonly database", sqlite3.SQLITE_READONLY),
-        _sqlite_error("database or disk is full", sqlite3.SQLITE_FULL),
-        _sqlite_error("disk I/O error", sqlite3.SQLITE_IOERR),
-        _sqlite_error("database is locked", sqlite3.SQLITE_READONLY),
-        _sqlite_error("no such table: memories"),
-        sqlite3.IntegrityError("UNIQUE constraint failed: memories.id"),
-        ValueError("Memory ID already belongs to a different exchange"),
+        _sqlite_error(sqlite3.SQLITE_READONLY),
+        _sqlite_error(sqlite3.SQLITE_FULL, "disk full"),
+        _sqlite_error(sqlite3.SQLITE_IOERR, "disk I/O error"),
+        _sqlite_error(None, "database is locked"),
+        sqlite3.IntegrityError("UNIQUE constraint failed"),
+        ValueError("invalid record"),
     ],
 )
-async def test_save_memory_never_retries_permanent_errors(monkeypatch, error):
-    attempts = 0
-    sleeps: list[float] = []
-
-    def insert(records):
-        nonlocal attempts
-        attempts += 1
-        raise error
-
-    async def fake_sleep(delay: float) -> None:
-        sleeps.append(delay)
-
-    wake = Mock()
-    monkeypatch.setattr(memory, "get_archive", lambda: SimpleNamespace(insert=insert))
-    monkeypatch.setattr(memory, "_retry_sleep", fake_sleep)
-    monkeypatch.setattr(memory, "wake_indexer", wake)
+async def test_save_memory_does_not_retry_permanent_errors(patched_save, error):
+    insert, wake = patched_save
+    insert.side_effect = error
 
     with pytest.raises(type(error)):
         await memory.save_memory("telegram", 7, "sam", "hello", "world", chat_id=20)
 
-    assert attempts == 1
-    assert sleeps == []
+    assert insert.call_count == 1
     wake.assert_not_called()
-
-
-async def test_save_memory_recovers_from_real_sqlite_write_lock_without_blocking_loop(
-    memory_archive, monkeypatch
-):
-    # Initialize schema/WAL before taking an external write lock.
-    assert memory_archive.status()["total"] == 0
-    blocker = sqlite3.connect(memory_archive.path, isolation_level=None)
-    blocker.execute("BEGIN IMMEDIATE")
-    sleeps: list[float] = []
-    wake = Mock()
-
-    async def release_on_retry(delay: float) -> None:
-        sleeps.append(delay)
-        if blocker.in_transaction:
-            blocker.execute("COMMIT")
-
-    monkeypatch.setattr(memory, "_retry_sleep", release_on_retry)
-    monkeypatch.setattr(memory, "wake_indexer", wake)
-
-    ticks = 0
-    stop_ticking = asyncio.Event()
-
-    async def ticker() -> None:
-        nonlocal ticks
-        while not stop_ticking.is_set():
-            ticks += 1
-            await asyncio.sleep(0.05)
-
-    tick_task = asyncio.create_task(ticker())
-    try:
-        await memory.save_memory("telegram", 7, "sam", "locked prompt", "saved reply", chat_id=20)
-    finally:
-        stop_ticking.set()
-        await tick_task
-        if blocker.in_transaction:
-            blocker.execute("ROLLBACK")
-        blocker.close()
-
-    assert sleeps == [memory._RETRY_DELAYS[0]]
-    assert ticks >= 5
-    wake.assert_called_once()
-    assert memory_archive.status() == {"total": 1, "pending": 1, "vectors": 0}

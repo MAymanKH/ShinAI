@@ -11,17 +11,7 @@ from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import normalize_memory_name
 
 _RETRY_DELAYS = (0.25, 1.0)
-_retry_sleep = asyncio.sleep
-_SQLITE_LOCK_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
-_SQLITE_LOCK_MESSAGES = ("database is locked", "database table is locked", "database is busy")
-
-
-def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
-    code = getattr(error, "sqlite_errorcode", None)
-    if code is not None:
-        return (code & 0xFF) in _SQLITE_LOCK_CODES
-    message = str(error).lower()
-    return any(reason in message for reason in _SQLITE_LOCK_MESSAGES)
+_SQLITE_LOCK_CODES = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 async def save_memory(
@@ -110,24 +100,11 @@ async def save_memory(
             await asyncio.to_thread(get_archive().insert, [record])
             break
         except sqlite3.OperationalError as error:
-            if delay is None or not _is_sqlite_lock_error(error):
+            code = getattr(error, "sqlite_errorcode", None)
+            if delay is None or code is None or (code & 0xFF) not in _SQLITE_LOCK_CODES:
                 raise
-            delay_ms = round(delay * 1_000)
-            logger.warning(
-                "Retrying memory save after %s (attempt=%d delay_ms=%d)",
-                type(error).__name__,
-                attempt,
-                delay_ms,
-                extra={
-                    "event_name": "memory.save_retry",
-                    "event_fields": {
-                        "error_type": type(error).__name__,
-                        "attempt": attempt,
-                        "delay_ms": delay_ms,
-                    },
-                },
-            )
-            await _retry_sleep(delay)
+            logger.warning("Retrying memory save (attempt=%d code=%d)", attempt, code)
+            await asyncio.sleep(delay)
     wake_indexer()
     duration_ms = round((time.monotonic() - started) * 1000)
     logger.info(
