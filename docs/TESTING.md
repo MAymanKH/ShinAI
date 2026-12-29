@@ -83,6 +83,8 @@ dependency that resolves in CI resolves in the image.
 - The full trigger matrix in `handlers/common.py`: private chats, mentions, the
   `يالبوت` keyword, reply chains, speculative replies, media without text, and
   WhatsApp status broadcasts.
+- Learned notes across handle changes, archive backups, corrections, private
+  chats, provider fallback, skipped replies and partial delivery.
 - Long-term memory recovery from Chroma checkpoints and queued writes,
   SQLite save retries, Qdrant outages, scoped retrieval, cosine score
   thresholds, and MMR reranking.

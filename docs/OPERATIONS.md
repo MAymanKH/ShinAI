@@ -26,7 +26,7 @@ model, Qdrant endpoint and collection on both instances. Give isolated instances
 distinct archive files and collection names. Repeated writes use deterministic
 point IDs, so concurrent indexers can safely retry the same batch.
 
-Credential handling is automatic:
+Credential handling for coordination is automatic.
 
 - Same Telegram/Discord/WhatsApp credential: events, reply triggers, and rate
   limits coordinate across both processes.
@@ -100,16 +100,22 @@ database and leaves any existing files on disk untouched.
 on-demand platform history fetches, remote reply-chain lookups, and WhatsApp
 group-info fetches. A slow fetch logs `context.history_fetch_timeout`,
 `reply_chain.timeout`, or `whatsapp.group_info_timeout` and falls back cleanly
-to local history or marks missing parents unavailable. Long-term memory runs on
-demand through `memory_lookup_tool` rather than automatically on every prompt.
+to local history or marks missing parents unavailable. The main chat prompt
+includes selected learned notes from SQLite. The model searches older exchanges
+on demand through `memory_lookup_tool`.
 
 Prompt building never queries admin or member roles. Moderation and group action
 handlers always fetch live roles before checking permissions.
 
 ## Long-term memory
 
-SQLite holds delivered exchanges, metadata and cached float32 vectors. The
-archive grows independently of short-term history retention. Protect it like
+SQLite holds learned notes, delivered exchanges, metadata and cached float32
+vectors. The bot creates the notes table on first use. Existing exchanges stay
+searchable without a profile backfill. Notes work during a Qdrant outage and
+are included in archive backups. Forgetting a note leaves the original messages
+in chat history, the archive and any existing backups.
+
+The archive grows independently of short-term history retention. Protect it like
 chat logs. Use SQLite's online backup API for a consistent backup, keep copies
 off-host, and monitor available space.
 

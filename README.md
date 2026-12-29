@@ -48,7 +48,7 @@ I wanted an AI that didn't just stand on the sidelines waiting for a command, bu
 - 💬 **Personality System**: Fully customizable bot personality and behavior
 - 🎭 **Social Context**: Recognizes group members across platforms and adapts responses
 - 🔄 **Reply Chain Tracking**: Understands conversation context with deep history retrieval
-- 📝 **Long-term Memory**: Remembers past conversations using vector embeddings via `memory_lookup_tool`
+- 📝 **Long-term Memory**: Keeps important details about people and chats, and searches past conversations on demand
 - 🌐 **Real-Time Web Search**: Web searching, fetching, and scraping capabilities used when needed
 - 🎙️ **Voice Message Transcription**: Audio transcription with Gemini Transcribe 1, Groq Whisper fallback, and local faster-whisper as a last resort
 - 📌 **Sticker Support**: Send stickers as responses with custom mappings
@@ -379,6 +379,7 @@ The AI interacts with chat platforms natively using formal function-calling tool
 | `transcribe_audio` | `message_id` | Transcribes a voice/audio message on demand (Gemini Transcribe -> Groq Whisper -> local Whisper) | All platforms ✅ |
 | `ask_gemini_about_image` | `question`, `message_id` | Inspects photos and static stickers on demand | All platforms with native vision or an eligible Gemini provider |
 | `search_web_tool` | `query` | Live web search with Firecrawl or DuckDuckGo + scraping fallback | All platforms ✅ |
+| `update_memory` | `action`, `scope`, `key`, `value`, `importance`, `query` | Lists, saves, corrects or forgets learned notes | All platforms ✅ |
 | `memory_lookup_tool` | `keywords`, `usernames`, `chat_titles`, `platform`, `time_start`, `time_end`, `limit`, `all_chats`, `include_surrounding` | Searches long-term memory on demand by topic, person, chat, platform, or time range | All platforms ✅ |
 
 #### Stickers & Reactions
@@ -406,7 +407,23 @@ The bot features native moderation capabilities mapped across platforms:
 
 ### Memory & Retrieval System
 
-ShinAI saves delivered replies and completed actions to a dedicated SQLite archive.
+ShinAI keeps a small set of learned notes alongside the conversation archive.
+When someone says “Call me Sam,” the model can save a preferred name with
+`update_memory`. If they later say “I go by Sami now,” the model can replace
+that note. A change of username alone doesn't change who owns the note.
+Chat notes can track shared plans, milestones and recurring jokes.
+
+The bot looks up the speaker by platform and user ID. Details learned in a
+DM stay there. A profile learned in groups can follow the same account across
+groups on that platform. Shared plans stay with the chat where they came up.
+
+The model can mark important milestones and explicit preferences as **core**.
+These take priority over ordinary facts and tentative impressions when space
+is limited. The model can look up older notes on demand. It decides what to
+remember during the conversation. There's no separate summarization job.
+Forgetting a note leaves the original conversation in the archive.
+
+The archive records delivered exchanges like this.
 
 ```text
 [2026-01-30 14:30:00 UTC] [Platform: Discord] [Chat: General]
@@ -415,7 +432,7 @@ Bot replied: steins gate obviously, are you even asking?
 ```
 
 - **Semantic search** uses a separate Qdrant server. A background worker stores normalized embeddings in SQLite before indexing them, using `intfloat/multilingual-e5-large` by default. Compose includes Qdrant.
-- **On-demand lookup tool**: Long-term memory is queried only when the model calls `memory_lookup_tool` (no automatic embedding lookup on every prompt). The tool searches past exchanges by keywords, username, chat title, platform, and time range, preferring the current chat first with four newest results and falling back across chats when needed, or searching across chats directly with `all_chats: true`, titles, or platform filters.
+- **Archive search** runs when the model calls `memory_lookup_tool`. It searches past exchanges by topic, username, chat title, platform or time. The current chat gets priority. Wider searches can include other groups. DMs and records without a known chat type are only available inside their original chat.
 - **Older records**: Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 
 ### Context Awareness & Prompt Structure
@@ -427,7 +444,8 @@ Each AI request sends a static system prompt plus a two-block user prompt (`<con
 | **`<conversation>`** | Up to 30 recent messages (including trigger) + up to 10 missing reply ancestors, targeting 24,000 characters after escaping (4,096 chars per historical message) | One chronological transcript with date separators, `#id`, speaker `[u:...]`, bot `[YOU]`, `↳ #id Name` reply links, mentions, and media labels. Prioritizes full trigger, direct parent, older ancestors, then newest. |
 | **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id [u:id]`, interaction type, and a `People:` list with handles, preferred names, and `[respect]` markers. |
 | **Chat History Search** | Up to `runtime.context.messages_per_chat` scoped messages (default 100) | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
-| **Long-term Memory** | Tool-only (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges are archived before background indexing. |
+| **Learned notes** | Bounded selection on each chat turn | Gives priority to core facts about the speaker and the chat. |
+| **Conversation archive** | On demand (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges are archived before background indexing. |
 | **Live Action Authorization** | Action execution only | Moderation and group management check live admin/owner roles before mutating chat state; prompt building makes no status requests. |
 
 #### Group management

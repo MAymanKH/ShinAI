@@ -34,8 +34,9 @@ is why the application is built inside `asyncio.run`, not at module scope.
    platform/chat/time metadata, `Triggered by: #id [u:id]`, interaction type, and
    a `People:` list with handles, preferred names, and per-member `[respect]` markers).
    Prompt building never queries admin/member statuses;
-   live role checks remain strictly on action execution. Long-term memory is queried on
-   demand via `memory_lookup_tool`.
+   live role checks remain strictly on action execution. The main chat prompt
+   includes a bounded selection of learned notes. The model can search the
+   conversation archive on demand via `memory_lookup_tool`.
 7. `provider_router` checks the total time budget before retry and fallback attempts.
    Gemini delegates key and model selection to `GeminiScheduler`. Both providers
    use `core/chat_tools.py` to declare and dispatch tools. Only the image and
@@ -149,7 +150,23 @@ Long-term memory uses a dedicated SQLite archive in `utils/db.py`. Text, metadat
 and vectors stay recoverable independently of Qdrant. `services/memory_index.py`
 sends only vectors, IDs and searchable fields to Qdrant over HTTP. Search results
 are checked against local filters and hydrated from the archive for reranking.
-Metadata-only lookup and analytics read SQLite directly.
+Metadata-only lookup and analytics read SQLite directly. The dispatcher supplies
+the current platform and chat ID independently of model arguments. Wider searches
+can return other groups, while private or unclassified exchanges stay in their
+original chat. The same restriction applies to neighboring exchanges.
+
+Learned notes share the archive database and bypass the embedding queue.
+The model uses `update_memory` during normal generation. The dispatcher
+derives identity from the triggering message. User notes follow the platform
+account across groups. DM notes stay in their original DM. Chat notes stay in their
+original chat or forum topic. Only the author can edit or forget a note. Core notes outrank facts,
+which outrank tentative impressions. The model can list older keys on demand.
+
+Pending edits belong to the provider response that proposed them. The handler
+applies them after successful delivery and discards them on skips, failure or
+partial delivery. A delivered reaction counts as a reply. Changing or forgetting
+a note leaves the historical exchange intact. Learned content has no role in
+authorization or configured relationships.
 
 ## Design patterns
 
