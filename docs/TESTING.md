@@ -1,7 +1,7 @@
 # Testing
 
 The unit suite is intentionally hermetic: it loads `config.yaml.example`, does
-not contact chat platforms or model APIs, and does not load Chroma, transformer,
+not contact chat platforms or model APIs, and does not require Qdrant, transformer,
 or Whisper models. This keeps verification fast for developers and coding agents.
 
 No module reads configuration at import time, so any module can be imported in a

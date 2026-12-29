@@ -12,7 +12,6 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.coordination.reply_state_ttl_seconds == 86_400
     assert parsed.runtime.typing_action_timeout_seconds == 2
     assert parsed.runtime.context_lookup_timeout_seconds == 5.0
-    assert parsed.runtime.memory_save_queue_size == 256
     assert parsed.runtime.context_messages_per_chat == 100
     assert parsed.runtime.context_prompt_messages == 30
     assert parsed.runtime.context_message_chars == 4_096
@@ -22,8 +21,8 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.embedding.cpu_threads == 2
     assert parsed.runtime.media_max_items == 5
     assert parsed.runtime.media_max_total_bytes == 20_000_000
-    assert parsed.chroma.path == settings.PROJECT_ROOT / "chroma_db"
-    assert parsed.chroma.mode == "embedded"
+    assert parsed.memory.database_path == settings.PROJECT_ROOT / "data/memories.sqlite3"
+    assert parsed.memory.collection == "chat_memories"
     assert parsed.token_usage.database_path == settings.PROJECT_ROOT / "data/token_usage.sqlite3"
     assert parsed.ai.primary in parsed.ai.providers
     assert parsed.transcription.providers == ("gemini", "groq", "local")
@@ -216,7 +215,6 @@ def test_context_store_and_embedding_cpu_thread_settings() -> None:
     )
     assert default_parsed.runtime.context_retention_seconds == 604_800.0
     assert default_parsed.runtime.context_lookup_timeout_seconds == 5.0
-    assert default_parsed.runtime.memory_save_queue_size == 256
     assert default_parsed.embedding.cpu_threads == 2
     assert (
         settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": None})).embedding.cpu_threads
@@ -227,7 +225,6 @@ def test_context_store_and_embedding_cpu_thread_settings() -> None:
         _minimal_raw_config(
             runtime={
                 "context_lookup_timeout_seconds": 3.5,
-                "memory_save_queue_size": 64,
                 "context": {"database_path": None, "retention_seconds": 3600},
             },
             embedding={"cpu_threads": 4},
@@ -236,7 +233,6 @@ def test_context_store_and_embedding_cpu_thread_settings() -> None:
     assert disabled.runtime.context_database_path is None
     assert disabled.runtime.context_retention_seconds == 3600.0
     assert disabled.runtime.context_lookup_timeout_seconds == 3.5
-    assert disabled.runtime.memory_save_queue_size == 64
     assert disabled.embedding.cpu_threads == 4
 
     with pytest.raises(ValueError, match=r"embedding\.cpu_threads"):

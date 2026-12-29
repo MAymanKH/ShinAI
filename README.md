@@ -118,6 +118,10 @@ cp shin_ai/data/stickers_template.py shin_ai/data/stickers.py
 ### 6. Run the Bot
 
 **Option A: Native installation (Python)**
+
+Start a [local Qdrant service](docs/OPERATIONS.md#long-term-memory) for semantic
+recall. The bot can still reply and archive exchanges while Qdrant is offline.
+
 ```bash
 python main.py
 ```
@@ -148,7 +152,7 @@ in step with the parser in `shin_ai/settings.py`, which validates the file at
 startup and fails with an explicit message naming the offending key.
 
 The main sections are `platform`, `logging`, `response`, `transcription`,
-`web_search`, `retrieval`, `embedding`, `chroma`, `runtime`, `coordination`
+`web_search`, `retrieval`, `embedding`, `memory`, `runtime`, `coordination`
 and `ai`.
 
 ### Personality Configuration
@@ -398,7 +402,7 @@ The bot features native moderation capabilities mapped across platforms:
 
 ### Memory & Retrieval System
 
-ShinAI saves delivered replies and completed actions to a vector database.
+ShinAI saves delivered replies and completed actions to a dedicated SQLite archive.
 
 ```text
 [2026-01-30 14:30:00 UTC] [Platform: Discord] [Chat: General]
@@ -406,7 +410,7 @@ User (@username) said: What's your favorite anime?
 Bot replied: steins gate obviously, are you even asking?
 ```
 
-- **Vector Embeddings & ChromaDB**: Delivered exchanges are converted into dense vector representations using `sentence-transformers` (defaulting to the multilingual `intfloat/multilingual-e5-large` model) and saved in the background to ChromaDB.
+- **Semantic search** uses a separate Qdrant server. A background worker stores normalized embeddings in SQLite before indexing them, using `intfloat/multilingual-e5-large` by default. Compose includes Qdrant.
 - **On-demand lookup tool**: Long-term memory is queried only when the model calls `memory_lookup_tool` (no automatic embedding lookup on every prompt). The tool searches past exchanges by keywords, username, chat title, platform, and time range, preferring the current chat first with four newest results and falling back across chats when needed, or searching across chats directly with `all_chats: true`, titles, or platform filters.
 - **Older records**: Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 

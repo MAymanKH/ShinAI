@@ -37,7 +37,9 @@ ENV/
 *.session-journal
 
 # Data persistence directories (should be mounted via volumes)
-chroma_db/
+chroma_db*/
+qdrant_storage/
+*.sqlite3-*
 data/
 
 # Logs and lock files (bind-mount or ship to a log collector instead)

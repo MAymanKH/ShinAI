@@ -7,10 +7,13 @@ can load configuration without importing provider rotation state or platform SDK
 from __future__ import annotations
 
 import math
+import os
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -138,26 +141,18 @@ class EmbeddingSettings:
 
 @dataclass(frozen=True, slots=True)
 class RetrievalSettings:
-    """Relevance gates for semantic lookups, expressed as cosine distance.
-
-    Chroma collections run on squared-L2. For the unit-normalised embeddings
-    this project uses, cosine_distance == squared_l2 / 2 exactly, so these
-    thresholds are applied after converting the reported distance rather than
-    by re-indexing the collections into cosine space.
-    """
+    """Maximum cosine distance for semantic lookups."""
 
     lookup_max_distance: float
 
 
 @dataclass(frozen=True, slots=True)
-class ChromaSettings:
-    mode: str
-    path: Path
-    host: str
-    port: int
-    ssl: bool
-    tenant: str
-    database: str
+class MemorySettings:
+    database_path: Path
+    qdrant_url: str
+    collection: str
+    timeout_seconds: float
+    api_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +193,6 @@ class RuntimeSettings:
     context_database_path: Path | None = None
     context_retention_seconds: float = 604_800.0
     context_lookup_timeout_seconds: float = 5.0
-    memory_save_queue_size: int = 256
     context_prompt_messages: int = 30
     context_prompt_max_chars: int = 24_000
 
@@ -254,7 +248,7 @@ class ShinAISettings:
     transcription: TranscriptionSettings
     embedding: EmbeddingSettings
     retrieval: RetrievalSettings
-    chroma: ChromaSettings
+    memory: MemorySettings
     runtime: RuntimeSettings
     coordination: CoordinationSettings
     request_tracker: RequestTrackerSettings
@@ -767,11 +761,6 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             name="runtime.context_lookup_timeout_seconds",
             default=5.0,
         ),
-        memory_save_queue_size=_positive_int(
-            runtime_raw.get("memory_save_queue_size"),
-            name="runtime.memory_save_queue_size",
-            default=256,
-        ),
         platform_message_cache_size=_positive_int(
             runtime_raw.get("platform_message_cache_size"),
             name="runtime.platform_message_cache_size",
@@ -871,24 +860,31 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         ),
     )
 
-    chroma_raw = raw.get("chroma") or {}
-    chroma_mode = str(chroma_raw.get("mode", "embedded")).strip().lower()
-    if chroma_mode not in {"embedded", "server"}:
-        raise ValueError("chroma.mode must be 'embedded' or 'server'.")
-    chroma_path = Path(str(chroma_raw.get("path", "chroma_db")))
-    if not chroma_path.is_absolute():
-        chroma_path = project_root / chroma_path
-    chroma_host = str(chroma_raw.get("host", "127.0.0.1")).strip()
-    if not chroma_host:
-        raise ValueError("chroma.host cannot be empty.")
-    chroma = ChromaSettings(
-        mode=chroma_mode,
-        path=chroma_path,
-        host=chroma_host,
-        port=_positive_int(chroma_raw.get("port"), name="chroma.port", default=8000),
-        ssl=bool(chroma_raw.get("ssl", False)),
-        tenant=str(chroma_raw.get("tenant", "default_tenant")),
-        database=str(chroma_raw.get("database", "default_database")),
+    memory_raw = raw.get("memory") or {}
+    database = _optional_string(memory_raw.get("database_path", "data/memories.sqlite3"))
+    if not database or database == ":memory:":
+        raise ValueError("memory.database_path must be a persistent SQLite file.")
+    url = os.environ.get("SHINAI_QDRANT_URL") or str(memory_raw.get("qdrant_url", "http://127.0.0.1:6333"))
+    endpoint = urlsplit(url)
+    if (
+        endpoint.scheme not in {"http", "https"}
+        or not endpoint.hostname
+        or endpoint.username
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise ValueError("memory.qdrant_url must be an HTTP(S) endpoint without credentials or query.")
+    collection = str(memory_raw.get("collection", "chat_memories"))
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", collection):
+        raise ValueError("Invalid memory.collection name.")
+    memory = MemorySettings(
+        database_path=project_root / database,
+        qdrant_url=url.rstrip("/"),
+        collection=collection,
+        api_key=_optional_string(memory_raw.get("api_key")),
+        timeout_seconds=_positive_float(
+            memory_raw.get("timeout_seconds"), name="memory.timeout_seconds", default=5
+        ),
     )
 
     ai_raw = raw.get("ai") or {}
@@ -987,7 +983,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         transcription=transcription,
         embedding=embedding,
         retrieval=retrieval,
-        chroma=chroma,
+        memory=memory,
         runtime=runtime,
         coordination=coordination,
         request_tracker=request_tracker,

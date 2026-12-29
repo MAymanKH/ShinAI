@@ -160,10 +160,7 @@ class EmbeddingService:
         return self._model
 
     def _encode_sync(self, texts: str | Sequence[str]):
-        # Normalising is what makes cosine distance recoverable from the
-        # squared-L2 distance Chroma reports (see utils/similarity.py). E5
-        # already normalises; asking explicitly keeps that guarantee if the
-        # configured model is ever swapped for one that does not.
+        # Store unit vectors for cosine search and diversity ranking.
         return self._get_model().encode(
             texts,
             batch_size=self.batch_size,

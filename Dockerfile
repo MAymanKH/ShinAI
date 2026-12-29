@@ -1,7 +1,7 @@
 FROM python:3.13-slim-bookworm
 
 # ffmpeg is required by faster-whisper for audio decoding; build-essential
-# covers source builds for tgcrypto and chromadb's native extensions.
+# covers source builds for tgcrypto.
 # Pinning to the base image's package set keeps rebuilds of the same commit
 # reproducible -- rebase onto a newer python:3.13-slim tag to pick up
 # security updates rather than running apt-get upgrade at build time.

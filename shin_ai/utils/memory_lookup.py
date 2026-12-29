@@ -10,16 +10,17 @@ import json
 import time
 
 from shin_ai.services.embeddings import get_embedding_service
+from shin_ai.services.memory_index import get_index
 from shin_ai.settings import get_settings
-from shin_ai.utils.db import collection_count
+from shin_ai.utils.db import get_archive
 from shin_ai.utils.logger_config import logger
-from shin_ai.utils.memory import _get_memory_collection
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
-    fetch_newest_memories,
+    exact,
     memory_chat_filter,
     sort_memory_results_by_timestamp,
+    timestamp_bound,
 )
 from shin_ai.utils.similarity import (
     select_mmr_indices_async,
@@ -62,22 +63,22 @@ async def _batch_fetch_surrounding(
 
         clauses = []
         if platform and platform != "Unknown":
-            clauses.append({"platform": {"$eq": platform}})
+            clauses.append(exact("platform", platform))
         if chat_id and chat_id != "Unknown":
-            clauses.append({"chat_id": {"$eq": chat_id}})
+            clauses.append(exact("chat_id", chat_id))
         elif chat_title and chat_title != "Unknown":
-            clauses.append({"chat_title": {"$eq": chat_title}})
+            clauses.append(exact("chat_title", chat_title))
         elif user_id and user_id != "Unknown":
-            clauses.append({"user_id": {"$eq": user_id}})
+            clauses.append(exact("user_id", user_id))
 
         window = 86400
         if min_epoch:
-            clauses.append({"timestamp": {"$gte": min_epoch - window}})
+            clauses.append(timestamp_bound("gte", min_epoch - window))
         if max_epoch:
-            clauses.append({"timestamp": {"$lte": max_epoch + window}})
+            clauses.append(timestamp_bound("lte", max_epoch + window))
 
         if clauses:
-            where_filter = clauses[0] if len(clauses) == 1 else {"$and": clauses}
+            where_filter = clauses[0] if len(clauses) == 1 else {"must": clauses}
             tasks.append(_fetch_context_chunk(where_filter, group_results, num_surrounding))
 
     if tasks:
@@ -91,18 +92,9 @@ async def _fetch_context_chunk(
 ) -> None:
     """Fetch surrounding context for a group of results sharing a chat."""
     try:
-        chunk_results = await asyncio.to_thread(
-            _get_memory_collection().get,
-            where=where_filter,
-            limit=500,
-            include=["documents", "metadatas"],
-        )
-
-        docs = chunk_results.get("documents") or []
-        metas = chunk_results.get("metadatas") or []
-
+        pairs = await asyncio.to_thread(get_archive().newest, where_filter, 500)
         candidates = []
-        for doc, meta in zip(docs, metas, strict=False):
+        for doc, meta in pairs:
             if not meta:
                 continue
             candidates.append(
@@ -197,7 +189,7 @@ async def memory_lookup_tool(
         where_filter = base_filter
         if effective_scope:
             scope = memory_chat_filter(*effective_scope)
-            where_filter = {"$and": [scope, base_filter]} if base_filter else scope
+            where_filter = {"must": [scope, base_filter]} if base_filter else scope
 
         used_cross_chat_fallback = False
 
@@ -323,52 +315,44 @@ async def _lookup_with_keywords(
     normalized = " ".join((keywords or "").split())
     if not normalized:
         return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
-    collection = await asyncio.to_thread(_get_memory_collection)
-    count = await collection_count(collection)
-    if count is not None and count <= 0:
-        return []
-
-    query_emb = await get_embedding_service().encode(f"query: {normalized}")
-    query_emb_list = query_emb.tolist()
-    n_results = min(limit * 3, count) if count is not None else limit * 3
-    results = await asyncio.to_thread(
-        collection.query,
-        query_embeddings=[query_emb_list],
-        where=where_filter,
-        n_results=n_results,
-        include=["documents", "distances", "embeddings", "metadatas"],
-    )
-    docs = results.get("documents", [[]])[0]
-    dists = results.get("distances", [[]])[0]
-    embs = results.get("embeddings", [[]])[0]
-    metadata = results.get("metadatas", [[]])[0]
-    filtered = [
-        (doc, emb, meta or {})
-        for doc, dist, emb, meta in zip(docs, dists, embs, metadata, strict=False)
-        if within_distance(dist, get_settings().retrieval.lookup_max_distance)
-    ]
-    if not filtered:
+    archive = get_archive()
+    dimension = await asyncio.to_thread(archive.indexed_dimension)
+    if dimension is None:
         return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
-
-    f_docs, f_embs, f_metas = zip(*filtered, strict=False)
-    selected = await select_mmr_indices_async(query_emb_list, np.array(f_embs), limit)
-    return sort_memory_results_by_timestamp([(f_docs[i], f_metas[i]) for i in selected])
-
-
-async def _lookup_metadata_only(
-    where_filter: dict | None,
-    limit: int,
-) -> list[dict]:
-    """Retrieve the newest memories matching metadata filters, sorted newest-to-oldest."""
-    if where_filter is None:
-        return []
-
+    index = get_index()
     try:
-        pairs = await fetch_newest_memories(_get_memory_collection(), where_filter, limit)
-        return sort_memory_results_by_timestamp(pairs)
-    except Exception as e:
-        logger.error("ChromaDB metadata-only get() failed: %s", e, exc_info=True)
+        if not index.available:
+            raise ConnectionError("Qdrant retry cooldown")
+        query = (await get_embedding_service().encode(f"query: {normalized}")).tolist()
+        if len(query) != dimension:
+            raise ValueError("Query dimension differs from the memory archive")
+        hits = await index.search(query, where_filter, limit * 3)
+    except Exception as error:
+        logger.warning(
+            "Semantic recall unavailable (%s)",
+            type(error).__name__,
+            exc_info=False,
+            extra={"event_name": "memory.search_unavailable"},
+        )
+        if fallback_metadata:
+            return await _lookup_metadata_only(where_filter, limit)
+        raise RuntimeError("Semantic memory temporarily unavailable") from None
+    gate = get_settings().retrieval.lookup_max_distance
+    ids = [key for key, score in hits if within_distance(score, gate)]
+    rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
+    candidates = [rows[key] for key in ids if key in rows]
+    if not candidates:
+        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
+    matrix = np.array([np.frombuffer(row[2], dtype="<f4") for row in candidates])
+    selected = await select_mmr_indices_async(query, matrix, limit)
+    return sort_memory_results_by_timestamp([candidates[i][:2] for i in selected])
+
+
+async def _lookup_metadata_only(where_filter: dict | None, limit: int) -> list[dict]:
+    if not where_filter:
         return []
+    pairs = await asyncio.to_thread(get_archive().newest, where_filter, limit)
+    return sort_memory_results_by_timestamp(pairs)
 
 
 # Tool schema (OpenAI function-calling format)

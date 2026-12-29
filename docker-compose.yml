@@ -1,15 +1,24 @@
 services:
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    restart: unless-stopped
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
   bot:
     build: .
     # Matches the UID the image creates. Mounted files must be readable by it;
     # chown them to 10001 on the host if the container cannot read config.yaml.
     user: "10001:10001"
     container_name: shin_ai_bot
+    environment:
+      SHINAI_QDRANT_URL: http://qdrant:6333
     restart: unless-stopped
     volumes:
       # Data and database persistence
       - ./data:/app/data
-      - ./chroma_db:/app/chroma_db
 
       # Main configuration file (contains all settings and secrets)
       # Make sure config.yaml exists before starting the container
@@ -21,3 +30,6 @@ services:
       # Otherwise docker will create them as directories!
       - ./shin_ai_bot.session:/app/shin_ai_bot.session
       - ./shin_ai_bot.session-journal:/app/shin_ai_bot.session-journal
+
+volumes:
+  qdrant_storage:

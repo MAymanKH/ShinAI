@@ -11,9 +11,8 @@ import hashlib
 import os
 import random
 import time
-from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
-from contextvars import Context, ContextVar
+from collections.abc import Awaitable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,7 +67,7 @@ from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.context_manager import valid_reply_parent
-from shin_ai.utils.logger_config import bind_log_context, content_preview, current_log_context, logger
+from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
 
@@ -82,134 +81,10 @@ class _AdmittedInteraction:
     bot_reply_seq: int = 0
 
 
-@dataclass(slots=True)
-class _PendingMemorySave:
-    enqueued_at: float
-    log_context: dict[str, str]
-    kwargs: dict[str, Any]
-    saver: Callable[..., Awaitable[None]]
-
-
-class MemorySaveQueue:
-    """Bounded background worker for post-response long-term memory persistence."""
-
-    def __init__(self, *, max_pending: int, loop: asyncio.AbstractEventLoop) -> None:
-        if max_pending <= 0:
-            raise ValueError("max_pending must be greater than zero")
-        self.max_pending = max_pending
-        self._loop = loop
-        self._queue: deque[_PendingMemorySave] = deque()
-        self._idle = asyncio.Event()
-        self._idle.set()
-        self._worker: asyncio.Task[None] | None = None
-        self._accepting = True
-
-    @property
-    def pending_count(self) -> int:
-        return len(self._queue)
-
-    def submit(self, job: _PendingMemorySave) -> bool:
-        if not self._accepting:
-            return False
-        if len(self._queue) >= self.max_pending:
-            with bind_log_context(**job.log_context):
-                logger.warning(
-                    "Background memory save dropped (reason=queue_full pending=%d)",
-                    len(self._queue),
-                    extra={
-                        "event_name": "memory.save_dropped",
-                        "event_fields": {"reason": "queue_full", "pending": len(self._queue)},
-                    },
-                )
-            return False
-        self._queue.append(job)
-        self._idle.clear()
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(
-                self._run_worker(), name="shinai-memory-save-worker", context=Context()
-            )
-        return True
-
-    async def _run_worker(self) -> None:
-        while self._queue:
-            job = self._queue.popleft()
-            started = time.monotonic()
-            queue_wait_ms = max(0, round((started - job.enqueued_at) * 1_000))
-            with bind_log_context(**job.log_context):
-                try:
-                    await job.saver(**job.kwargs)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    logger.error(
-                        "Background memory save failed (%s)",
-                        type(error).__name__,
-                        exc_info=False,
-                        extra={
-                            "event_name": "memory.save_failed",
-                            "event_fields": {
-                                "error_type": type(error).__name__,
-                                "queue_wait_ms": queue_wait_ms,
-                            },
-                        },
-                    )
-                else:
-                    duration_ms = max(0, round((time.monotonic() - started) * 1_000))
-                    logger.info(
-                        "Background memory save completed — queue_wait_ms=%d duration_ms=%d pending=%d",
-                        queue_wait_ms,
-                        duration_ms,
-                        len(self._queue),
-                        extra={
-                            "event_name": "memory.save_completed",
-                            "event_fields": {
-                                "queue_wait_ms": queue_wait_ms,
-                                "duration_ms": duration_ms,
-                                "pending": len(self._queue),
-                            },
-                        },
-                    )
-                finally:
-                    if not self._queue:
-                        self._idle.set()
-
-    async def wait_idle(self) -> None:
-        await self._idle.wait()
-
-    async def close(self, *, grace_seconds: float = 30.0) -> None:
-        self._accepting = False
-        worker = self._worker
-        if worker is None:
-            self._idle.set()
-            return
-        try:
-            await asyncio.wait_for(asyncio.shield(worker), timeout=grace_seconds)
-        except (TimeoutError, asyncio.CancelledError) as error:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
-            dropped = len(self._queue) + int(worker.cancelled())
-            if dropped:
-                logger.warning(
-                    "Dropped %d pending background memory save(s) during shutdown",
-                    dropped,
-                    extra={
-                        "event_name": "memory.save_dropped",
-                        "event_fields": {"reason": "shutdown_timeout", "dropped": dropped},
-                    },
-                )
-            if isinstance(error, asyncio.CancelledError):
-                raise
-        finally:
-            self._queue.clear()
-            self._worker = None
-            self._idle.set()
-
-
 RequestOutcome = tuple[RequestStatus, str | None]
 
 
 _interaction_scheduler: InteractionScheduler[_AdmittedInteraction] | None = None
-_memory_save_queue: MemorySaveQueue | None = None
 _shutting_down = False
 _admitted_bot_reply_seq: ContextVar[int | None] = ContextVar("admitted_bot_reply_seq", default=None)
 
@@ -365,59 +240,16 @@ def _get_interaction_scheduler() -> InteractionScheduler[_AdmittedInteraction]:
     return _interaction_scheduler
 
 
-def _get_memory_save_queue() -> MemorySaveQueue:
-    global _memory_save_queue
-    loop = asyncio.get_running_loop()
-    if (
-        _memory_save_queue is None
-        or _memory_save_queue._loop is not loop
-        or not _memory_save_queue._accepting
-    ):
-        _memory_save_queue = MemorySaveQueue(
-            max_pending=get_settings().runtime.memory_save_queue_size,
-            loop=loop,
-        )
-    return _memory_save_queue
-
-
-def _enqueue_interaction_memory_save(*, msg: UnifiedMessage, **kwargs: Any) -> bool:
-    if msg.from_user is None:
-        return False
-    # Keep only the identities needed by the saver. Native messages may retain entire media buffers.
-    kwargs["msg"] = UnifiedMessage(msg.platform, msg.id, msg.chat, msg.from_user)
-    queue = _get_memory_save_queue()
-    return queue.submit(
-        _PendingMemorySave(
-            enqueued_at=time.monotonic(),
-            log_context=current_log_context(),
-            kwargs=kwargs,
-            saver=save_interaction_memory,
-        )
-    )
-
-
-async def wait_for_memory_saves() -> None:
-    """Await completion of queued background memory saves (used by tests/drain)."""
-    queue = _memory_save_queue
-    if queue is not None and queue._loop is asyncio.get_running_loop():
-        await queue.wait_idle()
-
-
-async def shutdown_memory_save_queue(*, grace_seconds: float | None = None) -> None:
-    """Drain queued post-response memory saves before closing embeddings and Chroma."""
-    global _memory_save_queue
-    queue = _memory_save_queue
-    _memory_save_queue = None
-    if queue is None:
-        return
+async def _archive_interaction(**kwargs: Any) -> None:
     try:
-        running_loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    if queue._loop is not running_loop:
-        return
-    grace = get_settings().runtime.shutdown_grace_seconds if grace_seconds is None else grace_seconds
-    await queue.close(grace_seconds=grace)
+        await save_interaction_memory(**kwargs)
+    except Exception as error:
+        logger.error(
+            "Could not archive delivered interaction (%s)",
+            type(error).__name__,
+            exc_info=False,
+            extra={"event_name": "memory.save_failed"},
+        )
 
 
 async def shutdown_interaction_scheduler() -> None:
@@ -1150,7 +982,7 @@ async def _execute_frozen_message(
         typing_session = None
 
         if sent_messages or action_result.completed_actions:
-            _enqueue_interaction_memory_save(
+            await _archive_interaction(
                 platform=platform.platform_name,
                 msg=msg,
                 messages=sent_messages,
@@ -1160,7 +992,6 @@ async def _execute_frozen_message(
                 trigger=_direct_trigger(msg)
                 or ("follow_up" if _should_use_speculative_reply(msg) else "automatic"),
             )
-            await asyncio.sleep(0)
             return "delivered", "partial_delivery" if delivery_failed else None
         if delivery_failed:
             return "failed", "delivery_failed"

@@ -1,36 +1,41 @@
-import asyncio
+import re
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.logger_config import logger
 
 
-async def fetch_newest_memories(collection, where: dict | None, limit: int) -> list[tuple[str, dict]]:
-    """Fetch up to `limit` newest matching memories ordered by timestamp descending."""
-    if where is None or limit <= 0:
-        return []
-    index = await asyncio.to_thread(collection.get, where=where, include=["metadatas"])
-    ids = index.get("ids") or []
-    metas = index.get("metadatas") or []
-    if not ids:
-        return []
-    ranked = sorted(
-        zip(ids, metas, strict=False),
-        key=lambda item: (item[1] or {}).get("timestamp", 0),
-        reverse=True,
-    )
-    selected_ids = [item_id for item_id, _ in ranked[:limit]]
-    result = await asyncio.to_thread(collection.get, ids=selected_ids, include=["documents", "metadatas"])
-    docs_by_id = {
-        item_id: (doc, meta or {})
-        for item_id, doc, meta in zip(
-            result.get("ids") or [],
-            result.get("documents") or [],
-            result.get("metadatas") or [],
-            strict=False,
-        )
-    }
-    return [docs_by_id[item_id] for item_id in selected_ids if item_id in docs_by_id]
+def sql_filter(condition: dict) -> tuple[str, list]:
+    """Compile the subset of Qdrant conditions used for local archive reads."""
+    for group, op in (("must", " AND "), ("should", " OR ")):
+        if group in condition:
+            parts = [sql_filter(item) for item in condition[group]]
+            return "(" + op.join(expr for expr, _ in parts) + ")", [v for _, values in parts for v in values]
+    key = condition["key"]
+    if not re.fullmatch(r"[a-z_]+", key):
+        raise ValueError("Invalid memory field")
+    field = f"json_extract(metadata, '$.{key}')"
+    if "range" in condition:
+        operator, value = next(iter(condition["range"].items()))
+        comparison = {"gte": ">=", "lte": "<="}[operator]
+        return f"{field} {comparison} ?", [value]
+    match = condition["match"]
+    if "any" in match:
+        values = match["any"]
+        return f"{field} IN ({','.join('?' for _ in values)})", values
+    return f"{field} = ?", [match["value"]]
+
+
+def exact(key: str, value: str) -> dict:
+    return {"key": key, "match": {"value": value}}
+
+
+def one_of(key: str, values: set[str]) -> dict:
+    return {"key": key, "match": {"any": sorted(values)}}
+
+
+def timestamp_bound(operator: str, epoch: int) -> dict:
+    return {"key": "timestamp", "range": {operator: epoch}}
 
 
 def normalize_memory_name(value: str) -> str:
@@ -39,9 +44,9 @@ def normalize_memory_name(value: str) -> str:
 
 def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
     return {
-        "$and": [
-            {"platform": platform},
-            {"chat_id": {"$in": sorted({str(chat_id), normalize_chat_id(platform, chat_id)})}},
+        "must": [
+            exact("platform", platform),
+            one_of("chat_id", {str(chat_id), normalize_chat_id(platform, chat_id)}),
         ]
     }
 
@@ -56,11 +61,11 @@ def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...
         # Older records used this placeholder for an absent username.
         legacy.discard("Unknown")
     choices = [
-        {field: {"$in": sorted(legacy)}},
-        {f"{field}_normalized": {"$in": sorted(normalized)}},
-        *({alias: {"$in": sorted(normalized)}} for alias in aliases),
+        one_of(field, legacy),
+        one_of(f"{field}_normalized", normalized),
+        *(one_of(alias, normalized) for alias in aliases),
     ]
-    return {"$or": choices}
+    return {"should": choices}
 
 
 def parse_iso_to_epoch(iso_str: str) -> int | None:
@@ -102,20 +107,18 @@ def build_memory_where_filter(
             where_clauses.append(titles)
 
     if platform:
-        where_clauses.append({"platform": {"$eq": platform.strip().lower()}})
+        where_clauses.append(exact("platform", platform.strip().lower()))
 
     start_epoch = parse_iso_to_epoch(time_start) if time_start else None
     end_epoch = parse_iso_to_epoch(time_end) if time_end else None
 
     if start_epoch is not None:
-        where_clauses.append({"timestamp": {"$gte": start_epoch}})
+        where_clauses.append(timestamp_bound("gte", start_epoch))
     if end_epoch is not None:
-        where_clauses.append({"timestamp": {"$lte": end_epoch}})
+        where_clauses.append(timestamp_bound("lte", end_epoch))
 
-    if len(where_clauses) == 1:
-        return where_clauses[0]
-    if len(where_clauses) > 1:
-        return {"$and": where_clauses}
+    if where_clauses:
+        return {"must": where_clauses}
     return None
 
 

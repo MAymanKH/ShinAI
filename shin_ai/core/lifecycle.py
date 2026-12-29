@@ -76,8 +76,8 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
             _lazy_closer("shin_ai.services.replies", "shutdown_replies_service"),
         ),
         (
-            "memory save queue",
-            _lazy_closer("shin_ai.core.handler", "shutdown_memory_save_queue"),
+            "memory indexer",
+            _lazy_closer("shin_ai.services.memory_index", "stop_indexer"),
         ),
         (
             "audio transcriber",
@@ -94,10 +94,6 @@ def _default_resource_closers() -> tuple[ResourceCloser, ...]:
         (
             "Gemini clients",
             _lazy_closer("shin_ai.providers.gemini", "close_gemini_clients"),
-        ),
-        (
-            "Chroma client",
-            _lazy_closer("shin_ai.utils.db", "close_chroma_client"),
         ),
         (
             "coordination store",

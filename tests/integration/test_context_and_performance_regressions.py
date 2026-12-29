@@ -20,9 +20,10 @@ from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.platforms.telegram import TelegramPlatform
 from shin_ai.platforms.whatsapp import WhatsAppPlatform
 from shin_ai.platforms.whatsapp_mentions import WhatsAppParticipantDirectory
-from shin_ai.services import embeddings, replies, social
+from shin_ai.services import embeddings, memory_index, replies, social
 from shin_ai.services.embeddings import EmbeddingService
 from shin_ai.utils import context_manager, memory, memory_lookup
+from shin_ai.utils.db import Memory, get_archive
 
 
 def _tg_native(msg_id: int, text: str, chat_id: int = -1001, user_id: int = 10, name: str = "Alex"):
@@ -245,34 +246,17 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
     )
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed_service)
 
-    class EmptyCollection:
-        def count(self) -> int:
-            return 0
-
-        def query(self, **_kwargs):
-            raise AssertionError("Empty collection must not be queried")
-
-    monkeypatch.setattr(memory_lookup, "_get_memory_collection", lambda: EmptyCollection())
-
     with embeddings.interaction_embedding_scope():
         empty_res = await memory_lookup._lookup_with_keywords("remember who built this bot", None, 4)
     assert empty_res == []
     assert model.calls == []
 
     # Now make the collection non-empty: concurrent queries in one scope encode ONLY ONCE.
-    class PopulatedCollection:
-        def count(self) -> int:
-            return 5
-
-        def query(self, **_kwargs):
-            return {
-                "documents": [["past memory"]],
-                "distances": [[0.05]],
-                "embeddings": [[[1.0, 0.0]]],
-                "metadatas": [[{"timestamp": 100}]],
-            }
-
-    monkeypatch.setattr(memory_lookup, "_get_memory_collection", lambda: PopulatedCollection())
+    get_archive().insert(
+        [Memory("a", "past memory", {"timestamp": 100}, "passage", np.array([1, 0], dtype="<f4").tobytes())]
+    )
+    index = SimpleNamespace(available=True, search=AsyncMock(return_value=[("a", 0.99)]))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
 
     with embeddings.interaction_embedding_scope():
         first, second = await asyncio.gather(
@@ -392,20 +376,7 @@ async def test_external_context_lookup_timeouts_fall_back_gracefully(monkeypatch
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and_logs_timings(
-    monkeypatch, override_settings, caplog
-) -> None:
-    override_settings(handler, "runtime", memory_save_queue_size=1, shutdown_grace_seconds=2.0)
-
-    save_started = asyncio.Event()
-    save_release = asyncio.Event()
-    saved_prompts: list[str] = []
-
-    async def slow_save(**kwargs) -> None:
-        save_started.set()
-        await save_release.wait()
-        saved_prompts.append(kwargs["original_prompt"])
-
+async def test_delivered_interactions_survive_index_outage(monkeypatch, memory_archive, caplog):
     monkeypatch.setattr(handler, "call_ai_provider", AsyncMock(return_value=("reply text", [])))
     monkeypatch.setattr(
         handler, "execute_pending_actions", AsyncMock(return_value=ActionExecutionResult([], []))
@@ -413,65 +384,26 @@ async def test_background_memory_save_is_non_blocking_bounded_drains_cleanly_and
     monkeypatch.setattr(handler, "execute_text_messages", AsyncMock(return_value=["reply text"]))
     monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value=None))
     monkeypatch.setattr(handler, "stop_typing", AsyncMock(return_value=None))
-    monkeypatch.setattr(handler, "save_interaction_memory", slow_save)
-
     chat = UnifiedChat(1, "Group", "GROUP")
     user = UnifiedUser(2, "alex", "Alex", False)
-    msg1 = UnifiedMessage("telegram", 10, chat, user, text="secret-prompt-one")
-    msg2 = UnifiedMessage("telegram", 11, chat, user, text="secret-prompt-two")
-    msg3 = UnifiedMessage("telegram", 12, chat, user, text="secret-prompt-three")
     platform = SimpleNamespace(platform_name="telegram", coordination_scope="telegram:bg")
-
-    with caplog.at_level("INFO", logger="shin_ai"):
-        # First call returns immediately while slow_save is still blocked!
-        outcome1 = await asyncio.wait_for(
+    for i in range(3):
+        msg = UnifiedMessage("telegram", i, chat, user, text=f"secret-prompt-{i}")
+        outcome = await asyncio.wait_for(
             handler._execute_frozen_message(
                 platform=platform,
-                msg=msg1,
-                prompt=msg1.text or "",
+                msg=msg,
+                prompt=msg.text,
                 conversation="",
                 context_block="",
             ),
             timeout=0.5,
         )
-        assert outcome1 == ("delivered", None)
-        await asyncio.wait_for(save_started.wait(), timeout=0.5)
-        assert saved_prompts == []
-
-        # Second call fills max_pending=1; third call is dropped with memory.save_dropped.
-        await handler._execute_frozen_message(
-            platform=platform,
-            msg=msg2,
-            prompt=msg2.text or "",
-            conversation="",
-            context_block="",
-        )
-        await handler._execute_frozen_message(
-            platform=platform,
-            msg=msg3,
-            prompt=msg3.text or "",
-            conversation="",
-            context_block="",
-        )
-
-        # Graceful drain waits for in-flight + queued saves to finish.
-        drain_task = asyncio.create_task(handler.shutdown_memory_save_queue(grace_seconds=2.0))
-        await asyncio.sleep(0)
-        save_release.set()
-        await drain_task
-
-    assert saved_prompts == ["secret-prompt-one", "secret-prompt-two"]
-    dropped = [r for r in caplog.records if getattr(r, "event_name", None) == "memory.save_dropped"]
-    completed = [r for r in caplog.records if getattr(r, "event_name", None) == "memory.save_completed"]
-    assert len(dropped) == 1
-    assert len(completed) == 2
-    assert all("queue_wait_ms" in r.event_fields and "duration_ms" in r.event_fields for r in completed)
-    assert all("secret-prompt" not in r.getMessage() for r in dropped + completed)
-
-    # Verify lifecycle closes memory save queue before embeddings and Chroma, and closes chat context store.
+        assert outcome == ("delivered", None)
+    assert memory_archive.status() == {"total": 3, "pending": 3, "vectors": 0}
+    assert "secret-prompt" not in caplog.text
     closer_labels = [label for label, _ in lifecycle._default_resource_closers()]
-    assert closer_labels.index("memory save queue") < closer_labels.index("embedding service")
-    assert closer_labels.index("memory save queue") < closer_labels.index("Chroma client")
+    assert closer_labels.index("memory indexer") < closer_labels.index("embedding service")
     assert "chat context store" in closer_labels
 
 
@@ -541,13 +473,8 @@ async def test_save_memory_uses_background_priority_and_logs_timings_without_con
             calls.append(("background", text))
             return np.array([1.0, 0.0], dtype=np.float32)
 
-    class FakeCollection:
-        def add(self, **_kwargs):
-            return None
-
-    monkeypatch.setattr(memory, "get_embedding_service", lambda: PrioritySpyEmbedder())
-    monkeypatch.setattr(memory, "_get_memory_collection", lambda: FakeCollection())
-
+    index = SimpleNamespace(upsert=AsyncMock())
+    monkeypatch.setattr(memory_index, "get_embedding_service", lambda: PrioritySpyEmbedder())
     with caplog.at_level("INFO", logger="shin_ai"):
         await memory.save_memory(
             platform="telegram",
@@ -559,29 +486,26 @@ async def test_save_memory_uses_background_priority_and_logs_timings_without_con
             chat_title="Secret Chat",
         )
 
+    assert calls == []
+    await memory_index.index_batch(get_archive(), index)
     assert len(calls) == 1 and calls[0][0] == "background"
     saved = [r for r in caplog.records if getattr(r, "event_name", None) == "memory.saved"]
     assert len(saved) == 1
-    assert {"platform", "embed_ms", "write_ms", "duration_ms"} <= set(saved[0].event_fields)
+    assert {"platform", "duration_ms"} <= set(saved[0].event_fields)
     assert "confidential-user-prompt" not in saved[0].getMessage()
     assert "confidential-bot-reply" not in saved[0].getMessage()
 
 
 @pytest.mark.asyncio
 async def test_failed_background_write_does_not_report_success(monkeypatch, caplog):
-    collection = MagicMock()
-    collection.add.side_effect = RuntimeError("confidential payload")
-    monkeypatch.setattr(memory, "_get_memory_collection", lambda: collection)
     monkeypatch.setattr(
-        memory,
-        "get_embedding_service",
-        lambda: SimpleNamespace(encode_background=AsyncMock(return_value=np.array([1.0, 0.0]))),
+        handler, "save_interaction_memory", AsyncMock(side_effect=RuntimeError("confidential payload"))
     )
     msg = UnifiedMessage(
         "telegram", 12, UnifiedChat(1, "Group", "GROUP"), UnifiedUser(2, None, "Alex", False)
     )
     with caplog.at_level("INFO", logger="shin_ai"):
-        handler._enqueue_interaction_memory_save(
+        await handler._archive_interaction(
             platform="telegram",
             msg=msg,
             messages=["reply"],
@@ -589,10 +513,9 @@ async def test_failed_background_write_does_not_report_success(monkeypatch, capl
             original_prompt="question",
             reply_text="",
         )
-        await handler.shutdown_memory_save_queue()
     events = [getattr(record, "event_name", None) for record in caplog.records]
     assert "memory.save_failed" in events
-    assert "memory.save_completed" not in events
+    assert "memory.saved" not in events
     assert "confidential payload" not in caplog.text
 
 

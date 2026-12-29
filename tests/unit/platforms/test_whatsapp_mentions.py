@@ -7,8 +7,6 @@ from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import chromadb
-import numpy as np
 import pytest
 
 from shin_ai.core.action_executor import save_interaction_memory
@@ -22,7 +20,7 @@ from shin_ai.platforms.whatsapp_mentions import (
 from shin_ai.platforms.whatsapp_runtime import JID, MessageEvent, WaMessage, build_jid
 from shin_ai.services import social
 from shin_ai.services.native_work import NativeWorkLimiter
-from shin_ai.utils import context_manager, memory
+from shin_ai.utils import context_manager
 
 
 def _make_platform(*, me_pn: str = "201000000000", me_lid: str = "98765432101234", group_info=None):
@@ -305,15 +303,6 @@ async def test_outgoing_backticked_and_uid_prefixed_mentions_resolve_cleanly() -
 
 @pytest.mark.asyncio
 async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_path, monkeypatch) -> None:
-    collection = chromadb.PersistentClient(path=str(tmp_path)).get_or_create_collection("chat_memories")
-    monkeypatch.setattr(memory, "_memory_collection", collection)
-
-    class Embedder:
-        async def encode(self, _text):
-            return np.array([1.0, 0.0])
-
-    monkeypatch.setattr(memory, "get_embedding_service", Embedder)
-
     platform, _ = _make_platform(group_info=_lid_group_info())
     chat = UnifiedChat("120363000111@g.us", "Cairo Friends", "GROUP")
     omar = UnifiedUser("201234567890@s.whatsapp.net", "201234567890", "Omar", False)
@@ -337,7 +326,7 @@ async def test_whatsapp_mention_resolves_memory_recall_and_social_context(tmp_pa
     )
     assert "photography club" in recalled
 
-    # Member identity lookup also resolves a WhatsApp-mentioned member without ChromaDB.
+    # Member identity lookup also resolves a WhatsApp-mentioned member without the vector index.
     monkeypatch.setattr(
         social,
         "MEMBERS",

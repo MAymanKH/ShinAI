@@ -24,7 +24,9 @@ data/
 .__*.lock
 
 # --- Databases ---
-chroma_db/
+chroma_db*/
+qdrant_storage/
+*.sqlite3-*
 chroma_training_db/
 db/
 *.sqlite3

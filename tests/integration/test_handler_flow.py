@@ -402,7 +402,7 @@ def test_random_interjection_while_chat_is_busy_is_skipped_without_duplicate_rep
         monkeypatch.setattr(handler, "execute_text_messages", fake_execute_text)
         monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
         monkeypatch.setattr(handler, "stop_typing", AsyncMock())
-        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+        monkeypatch.setattr(handler, "save_interaction_memory", AsyncMock())
         monkeypatch.setattr(handler.random, "uniform", lambda _a, _b: 0.0)
 
         try:
@@ -525,7 +525,7 @@ def test_already_replied_explicit_reply_to_segment_is_dropped(monkeypatch) -> No
         monkeypatch.setattr(handler, "execute_text_messages", fake_execute_text)
         monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
         monkeypatch.setattr(handler, "stop_typing", AsyncMock())
-        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+        monkeypatch.setattr(handler, "save_interaction_memory", AsyncMock())
 
         # Case 1: entire output re-targets the already-answered message + untagged follow-up.
         monkeypatch.setattr(
@@ -652,7 +652,7 @@ def test_random_interjection_skips_when_bot_replied_after_trigger_but_direct_sti
         monkeypatch.setattr(handler, "execute_text_messages", send)
         monkeypatch.setattr(handler, "start_typing", AsyncMock(return_value="session"))
         monkeypatch.setattr(handler, "stop_typing", AsyncMock())
-        monkeypatch.setattr(handler, "_enqueue_interaction_memory_save", lambda **_kwargs: True)
+        monkeypatch.setattr(handler, "save_interaction_memory", AsyncMock())
 
         tracked: list[tuple[str, str | None]] = []
 

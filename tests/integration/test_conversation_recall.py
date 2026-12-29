@@ -1,6 +1,7 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-import chromadb
 import numpy as np
 import pytest
 
@@ -8,21 +9,13 @@ from shin_ai.core.action_executor import save_interaction_memory
 from shin_ai.core.chat_tools import dispatch_tool
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.utils import memory, memory_lookup
+from shin_ai.utils.db import Memory
 from shin_ai.utils.memory_lookup import memory_lookup_tool
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_memory_lookup_uses_delivered_exchanges_and_respects_chat_scope(tmp_path, monkeypatch):
-    collection = chromadb.PersistentClient(path=str(tmp_path)).get_or_create_collection("chat_memories")
-    monkeypatch.setattr(memory, "_memory_collection", collection)
-
-    class Embedder:
-        async def encode(self, _text):
-            return np.array([1.0, 0.0])
-
-    monkeypatch.setattr(memory, "get_embedding_service", Embedder)
-    monkeypatch.setattr(memory_lookup, "get_embedding_service", Embedder)
     chat = UnifiedChat(20, "Tuesday Club", "GROUP")
     sam = UnifiedUser(3, "SamWriter", "Sam Rivera", False)
     earlier = UnifiedMessage("telegram", 1, chat, sam, text="I organize our weekly watch parties.")
@@ -75,32 +68,31 @@ async def test_memory_lookup_uses_delivered_exchanges_and_respects_chat_scope(tm
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_memory_recency_returns_newest_records_under_load(tmp_path, monkeypatch):
+async def test_memory_recency_returns_newest_records_under_load(memory_archive):
     import time
-
-    collection = chromadb.PersistentClient(path=str(tmp_path)).get_or_create_collection("chat_memories")
-    monkeypatch.setattr(memory, "_memory_collection", collection)
 
     base_ts = int(time.time()) - 3_600
     for i in range(60):
-        collection.add(
-            ids=[f"rec-{i:03d}"],
-            documents=[f"Exchange #{i} from active group."],
-            embeddings=[[1.0, 0.0]],
-            metadatas=[
-                {
-                    "platform": "telegram",
-                    "chat_id": "20",
-                    "chat_title": "Busy Group",
-                    "chat_title_normalized": "busy group",
-                    "chat_type": "GROUP",
-                    "user_id": "7",
-                    "username": "active_user",
-                    "username_normalized": "active_user",
-                    "timestamp": base_ts + i * 10,
-                    "date_string": f"2026-12-03 10:{i:02d}:00 UTC",
-                }
-            ],
+        memory_archive.insert(
+            [
+                Memory(
+                    f"rec-{i:03d}",
+                    f"Exchange #{i} from active group.",
+                    {
+                        "platform": "telegram",
+                        "chat_id": "20",
+                        "chat_title": "Busy Group",
+                        "chat_title_normalized": "busy group",
+                        "chat_type": "GROUP",
+                        "user_id": "7",
+                        "username": "active_user",
+                        "username_normalized": "active_user",
+                        "timestamp": base_ts + i * 10,
+                        "date_string": f"2026-12-03 10:{i:02d}:00 UTC",
+                    },
+                    "passage",
+                )
+            ]
         )
 
     lookup = json.loads(await memory_lookup_tool(usernames=["active_user"], chat_scope=("telegram", 20)))
@@ -112,10 +104,9 @@ async def test_memory_recency_returns_newest_records_under_load(tmp_path, monkey
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_keyword_memory_lookup_encodes_once_per_query(tmp_path, monkeypatch):
-    collection = chromadb.PersistentClient(path=str(tmp_path)).get_or_create_collection("chat_memories")
-    monkeypatch.setattr(memory, "_memory_collection", collection)
-
+async def test_keyword_memory_lookup_encodes_once_per_query(memory_archive, monkeypatch):
+    index = SimpleNamespace(available=True, search=AsyncMock(return_value=[("old-memory", 1.0)]))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     encoded: list[str] = []
 
     class Embedder:
@@ -124,13 +115,17 @@ async def test_keyword_memory_lookup_encodes_once_per_query(tmp_path, monkeypatc
             return np.array([1.0, 0.0])
 
     monkeypatch.setattr(memory_lookup, "get_embedding_service", Embedder)
-    collection.add(
-        ids=["old-memory"],
-        documents=["User (Sam) said: Watch that sci-fi movie.\nBot replied: Added to the list."],
-        embeddings=[[1.0, 0.0]],
-        metadatas=[{"platform": "telegram", "chat_id": "20", "timestamp": 1_000_000}],
+    memory_archive.insert(
+        [
+            Memory(
+                "old-memory",
+                "User (Sam) said: Watch that sci-fi movie.\nBot replied: Added to the list.",
+                {"platform": "telegram", "chat_id": "20", "timestamp": 1000000},
+                "passage",
+                np.array([1, 0], dtype="<f4").tobytes(),
+            )
+        ]
     )
-
     lookup = json.loads(await memory_lookup_tool(keywords="sci-fi movie", chat_scope=("telegram", 20)))
 
     assert lookup["count"] == 1

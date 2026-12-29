@@ -1,10 +1,8 @@
 import asyncio
-import math
 
 import pytest
 
 from shin_ai.utils.similarity import (
-    cosine_distance_from_chroma,
     cosine_similarities,
     select_mmr_indices,
     select_mmr_indices_async,
@@ -12,48 +10,15 @@ from shin_ai.utils.similarity import (
 )
 
 
-def _unit(vector: list[float]) -> list[float]:
-    norm = math.sqrt(sum(value * value for value in vector))
-    return [value / norm for value in vector]
-
-
 class TestDistanceConversion:
-    """Chroma reports squared L2; for unit vectors that is exactly 2x cosine."""
-
-    @pytest.mark.parametrize(
-        ("first", "second"),
-        [
-            ([1.0, 0.0], [1.0, 0.0]),
-            ([1.0, 0.0], [0.0, 1.0]),
-            ([1.0, 0.0], [-1.0, 0.0]),
-            ([1.0, 1.0], [1.0, 0.2]),
-            ([0.3, -0.9, 0.4], [0.8, 0.1, -0.2]),
-        ],
-    )
-    def test_matches_true_cosine_distance(self, first, second) -> None:
-        a, b = _unit(first), _unit(second)
-        squared_l2 = sum((x - y) ** 2 for x, y in zip(a, b, strict=True))
-        cosine = 1.0 - sum(x * y for x, y in zip(a, b, strict=True))
-        assert cosine_distance_from_chroma(squared_l2) == pytest.approx(cosine, abs=1e-9)
-
-    def test_identical_vectors_are_zero_distance(self) -> None:
-        assert cosine_distance_from_chroma(0.0) == 0.0
-
-    def test_opposite_vectors_are_max_distance(self) -> None:
-        # squared L2 of antipodal unit vectors is 4 -> cosine distance 2
-        assert cosine_distance_from_chroma(4.0) == 2.0
-
     def test_gate_is_inclusive_at_the_boundary(self) -> None:
-        assert within_distance(0.32, 0.16) is True
-        assert within_distance(0.33, 0.16) is False
+        assert within_distance(0.84, 0.16)
+        assert not within_distance(0.839, 0.16)
 
-    def test_gate_converts_before_comparing(self) -> None:
-        # A 0.16 cosine gate accepts reported squared-L2 up to 0.32. Applying
-        # the threshold to the raw reported value instead -- the bug this
-        # module exists to prevent -- would accept everything up to 0.16.
-        assert within_distance(0.30, 0.16) is True
-        assert within_distance(0.43, 0.16) is False
-        assert within_distance(0.58, 0.16) is False
+    def test_scores_increase_with_similarity(self) -> None:
+        assert within_distance(1.0, 0.16)
+        assert not within_distance(-1.0, 0.16)
+        assert within_distance(-1.0, 2.0)
 
 
 class TestMMR:

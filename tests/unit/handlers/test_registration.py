@@ -118,8 +118,9 @@ class TestPropagation:
 async def test_analytics_command_modes(registered, monkeypatch, command, chat_type, user_id, delivery):
     monkeypatch.setattr(analytics, "get_settings", lambda: SimpleNamespace(admin_user_id=42))
     monkeypatch.setattr(analytics, "_analytics_cache", None)
-    collection = SimpleNamespace(get=lambda **_: {"ids": ["one"], "metadatas": [{"username": "<name>"}]})
-    monkeypatch.setattr(analytics, "_get_memory_collection", lambda: collection)
+    monkeypatch.setattr(
+        analytics, "get_archive", lambda: SimpleNamespace(all_metadata=lambda: [{"username": "<name>"}])
+    )
     files = []
 
     async def capture_document(document, *, force_document):

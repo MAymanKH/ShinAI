@@ -85,6 +85,9 @@ class Application:
                 "ShinAI started successfully; listening for messages",
                 extra={"event_name": "lifecycle.ready"},
             )
+            from shin_ai.services.memory_index import start_indexer
+
+            start_indexer()
         return self.started
 
     async def shutdown(self) -> None:

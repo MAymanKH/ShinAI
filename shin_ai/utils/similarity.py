@@ -1,16 +1,4 @@
-"""Distance conversion and diversity re-ranking shared by every semantic lookup.
-
-Chroma collections in this project are created without an explicit
-``hnsw:space``, so they run on Chroma's default: **squared L2**. Every
-embedding stored is unit-normalised, and for unit vectors
-
-    ||a - b||^2 = 2 - 2(a . b) = 2 * cosine_distance(a, b)
-
-so a reported distance converts to cosine distance exactly by halving it.
-Relevance gates are expressed in cosine distance because that number is
-interpretable (0 = identical, 1 = orthogonal) and independent of whichever
-space a future collection is built in.
-"""
+"""Cosine relevance and diversity ranking for semantic lookup."""
 
 from __future__ import annotations
 
@@ -20,14 +8,9 @@ from typing import Any
 MAX_COSINE_DISTANCE = 2.0
 
 
-def cosine_distance_from_chroma(distance: float) -> float:
-    """Convert one Chroma squared-L2 distance to cosine distance."""
-    return float(distance) / 2.0
-
-
-def within_distance(distance: float, max_cosine_distance: float) -> bool:
-    """Return whether a Chroma-reported distance passes a cosine-distance gate."""
-    return cosine_distance_from_chroma(distance) <= max_cosine_distance
+def within_distance(score: float, max_cosine_distance: float) -> bool:
+    """Qdrant cosine scores increase with similarity."""
+    return score >= 1.0 - max_cosine_distance
 
 
 def cosine_similarities(query_embedding: Any, matrix: Any) -> Any:

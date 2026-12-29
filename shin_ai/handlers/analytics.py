@@ -12,8 +12,8 @@ from shin_ai.handlers.analytics_report import render_analytics_report
 from shin_ai.handlers.common import COMMAND_HANDLER_GROUP
 from shin_ai.services.token_usage import load_token_usage
 from shin_ai.settings import get_settings
+from shin_ai.utils.db import get_archive
 from shin_ai.utils.logger_config import logger
-from shin_ai.utils.memory import _get_memory_collection
 
 PAGE_SIZE = 20
 MAX_RECENT_ACTIVITY = 100
@@ -109,25 +109,7 @@ async def load_analytics_data():
 
 
 def _compute_analytics_data():
-    metadatas = []
-    batch_size = 5000
-    offset = 0
-    while True:
-        try:
-            batch = _get_memory_collection().get(limit=batch_size, offset=offset, include=["metadatas"])
-            batch_ids = batch.get("ids", [])
-            if not batch_ids:
-                break
-
-            metadatas.extend(meta or {} for meta in batch.get("metadatas") or [])
-
-            if len(batch_ids) < batch_size:
-                break
-            offset += batch_size
-        except Exception:
-            logger.error("Error loading analytics data batch at offset %s", offset)
-            raise
-
+    metadatas = get_archive().all_metadata()
     token_usage = load_token_usage()
 
     if not metadatas:

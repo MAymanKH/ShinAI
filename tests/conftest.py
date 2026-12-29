@@ -93,3 +93,11 @@ def context_store_database(monkeypatch, tmp_path):
     yield path
     history_store.reset_context_buffer()
     request_context.reset_request_context()
+
+
+@pytest.fixture(autouse=True)
+def memory_archive(tmp_path, override_settings):
+    from shin_ai.utils import db
+
+    override_settings(db, "memory", database_path=tmp_path / "memories.sqlite3")
+    return db.get_archive()

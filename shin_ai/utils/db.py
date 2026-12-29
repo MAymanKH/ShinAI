@@ -1,64 +1,171 @@
-"""Lazy Chroma client construction for embedded and shared-server modes."""
+"""Durable conversation archive and transactional queue for the search index."""
 
 from __future__ import annotations
 
-import asyncio
+import json
+import sqlite3
 import threading
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
-import chromadb
-
-from shin_ai.settings import ChromaSettings, get_settings
-
-_client = None
-_client_lock = threading.Lock()
-
-
-def create_chroma_client(settings: ChromaSettings):
-    if settings.mode == "server":
-        return chromadb.HttpClient(
-            host=settings.host,
-            port=settings.port,
-            ssl=settings.ssl,
-            tenant=settings.tenant,
-            database=settings.database,
-        )
-    return chromadb.PersistentClient(
-        path=str(settings.path),
-        tenant=settings.tenant,
-        database=settings.database,
-    )
+from shin_ai.settings import get_settings
+from shin_ai.utils.memory_lookup_filters import sql_filter
 
 
-def get_chroma_client():
-    global _client
-    if _client is None:
-        with _client_lock:
-            if _client is None:
-                settings = ChromaSettings(
-                    mode=get_settings().chroma.mode,
-                    path=get_settings().chroma.path,
-                    host=get_settings().chroma.host,
-                    port=get_settings().chroma.port,
-                    ssl=get_settings().chroma.ssl,
-                    tenant=get_settings().chroma.tenant,
-                    database=get_settings().chroma.database,
-                )
-                _client = create_chroma_client(settings)
-    return _client
+@dataclass(frozen=True, slots=True)
+class Memory:
+    id: str
+    document: str
+    metadata: dict
+    passage: str
+    vector: bytes | None = None
 
 
-async def collection_count(collection) -> int | None:
-    """Return a Chroma collection's document count off the event loop, or None if unavailable."""
-    count_fn = getattr(collection, "count", None)
-    if not callable(count_fn):
-        return None
-    return int(await asyncio.to_thread(count_fn))
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memories(
+    id TEXT PRIMARY KEY,
+    document TEXT NOT NULL,
+    metadata TEXT NOT NULL,
+    passage TEXT NOT NULL,
+    indexed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS pending ON memories(indexed) WHERE indexed=0;
+CREATE INDEX IF NOT EXISTS recent ON memories(json_extract(metadata, '$.timestamp') DESC);
+CREATE INDEX IF NOT EXISTS chat ON memories(
+    json_extract(metadata, '$.platform'), json_extract(metadata, '$.chat_id'),
+    json_extract(metadata, '$.timestamp') DESC
+);
+CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);
+"""
 
 
-async def close_chroma_client() -> None:
-    global _client
-    with _client_lock:
-        current = _client
-        _client = None
-    if current is not None:
-        await asyncio.to_thread(current.close)
+class MemoryArchive:
+    def __init__(self, path: Path, model: str):
+        self.path = path
+        self.model = model
+        self._ready = False
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def connect(self):
+        if not self._ready:
+            with self._lock:
+                if not self._ready:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(self.path)) as db:
+                        db.execute("PRAGMA journal_mode=WAL")
+                        db.executescript(_SCHEMA)
+                    self._ready = True
+        with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
+            yield db
+
+    def _check_spec(self, db, dimension: int) -> None:
+        spec = db.execute("SELECT model, dimension FROM embedding_spec").fetchone()
+        if spec is None:
+            db.execute("INSERT INTO embedding_spec VALUES (?,?)", (self.model, dimension))
+        elif spec != (self.model, dimension):
+            raise ValueError("Embedding model or dimension differs from the archive")
+
+    def insert(self, records: list[Memory]) -> int:
+        """Insert once, preserving the original record on repeated imports."""
+        with self.connect() as db:
+            count = 0
+            dimension = None
+            for record in records:
+                inserted = db.execute(
+                    "INSERT INTO memories(id,document,metadata,passage) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                    (
+                        record.id,
+                        record.document,
+                        json.dumps(record.metadata, ensure_ascii=False),
+                        record.passage,
+                    ),
+                ).rowcount
+                count += inserted
+                if inserted and record.vector is not None:
+                    if dimension is None:
+                        dimension = len(record.vector) // 4
+                        self._check_spec(db, dimension)
+                    if len(record.vector) != dimension * 4 or not dimension:
+                        raise ValueError("Inconsistent vector dimensions")
+                    db.execute("INSERT INTO vectors VALUES(?,?)", (record.id, record.vector))
+            return count
+
+    def pending(self, limit: int) -> list[Memory]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT m.id, document, metadata, passage, vector
+                   FROM memories m LEFT JOIN vectors v ON v.id=m.id
+                   WHERE indexed=0 ORDER BY m.rowid LIMIT ?""",
+                (limit,),
+            )
+            return [Memory(key, doc, json.loads(meta), passage, vec) for key, doc, meta, passage, vec in rows]
+
+    def cache_vectors(self, vectors: dict[str, bytes]) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            dimension = len(next(iter(vectors.values()))) // 4
+            self._check_spec(db, dimension)
+            if not dimension or any(len(v) != dimension * 4 for v in vectors.values()):
+                raise ValueError("Inconsistent vector dimensions")
+            db.executemany("INSERT OR IGNORE INTO vectors VALUES(?,?)", vectors.items())
+
+    def acknowledge(self, ids: list[str]) -> None:
+        with self.connect() as db:
+            db.executemany("UPDATE memories SET indexed=1 WHERE id=?", ((key,) for key in ids))
+
+    def requeue(self) -> None:
+        with self.connect() as db:
+            db.execute("UPDATE memories SET indexed=0 WHERE indexed=1")
+
+    def status(self) -> dict:
+        with self.connect() as db:
+            return {
+                "total": db.execute("SELECT count(*) FROM memories").fetchone()[0],
+                "pending": db.execute("SELECT count(*) FROM memories WHERE indexed=0").fetchone()[0],
+                "vectors": db.execute("SELECT count(*) FROM vectors").fetchone()[0],
+            }
+
+    def indexed_dimension(self) -> int | None:
+        with self.connect() as db:
+            spec = db.execute("SELECT model,dimension FROM embedding_spec").fetchone()
+            if spec and spec[0] != self.model:
+                raise ValueError("Embedding model differs from the archive")
+            return spec[1] if spec else None
+
+    def newest(self, where: dict, limit: int) -> list[tuple[str, dict]]:
+        predicate, args = sql_filter(where)
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT document,metadata FROM memories WHERE {predicate}
+                    ORDER BY json_extract(metadata, '$.timestamp') DESC, rowid DESC LIMIT ?""",
+                [*args, limit],
+            )
+            return [(doc, json.loads(meta)) for doc, meta in rows]
+
+    def candidates(self, ids: list[str], where: dict | None) -> dict[str, tuple[str, dict, bytes]]:
+        predicate, args = sql_filter(where) if where else ("1", [])
+        with self.connect() as db:
+            rows = db.execute(
+                f"""SELECT m.id,document,metadata,vector FROM memories m JOIN vectors v ON m.id=v.id
+                    WHERE m.id IN (SELECT value FROM json_each(?)) AND {predicate}""",
+                [json.dumps(ids), *args],
+            )
+            return {key: (doc, json.loads(meta), vec) for key, doc, meta, vec in rows}
+
+    def all_metadata(self) -> list[dict]:
+        with self.connect() as db:
+            return [json.loads(row[0]) for row in db.execute("SELECT metadata FROM memories")]
+
+
+@lru_cache(maxsize=1)
+def _archive(path: Path, model: str) -> MemoryArchive:
+    return MemoryArchive(path, model)
+
+
+def get_archive() -> MemoryArchive:
+    settings = get_settings()
+    return _archive(settings.memory.database_path, settings.embedding.model)

@@ -18,13 +18,6 @@ dependencies = [
     "protobuf>=6.33.6,<7",
 
     # Vector store and embeddings
-    "chromadb==1.5.5",
-    # Keep the OpenTelemetry family aligned; mixed versions break Chroma imports.
-    "opentelemetry-api==1.40.0",
-    "opentelemetry-sdk==1.40.0",
-    "opentelemetry-proto==1.40.0",
-    "opentelemetry-exporter-otlp-proto-common==1.40.0",
-    "opentelemetry-exporter-otlp-proto-grpc==1.40.0",
     # The +cpu local version needs PyTorch's wheel index; see requirements.txt.
     "torch==2.12.1+cpu",
     "sentence-transformers>=5.7,<6",

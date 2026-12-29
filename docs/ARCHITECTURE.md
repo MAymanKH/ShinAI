@@ -43,13 +43,11 @@ is why the application is built inside `asyncio.run`, not at module scope.
 8. `response_policy` strips model control syntax and rejects action
    meta-commentary.
 9. `action_executor` applies pending actions and sends text. Delivered
-   exchanges are queued onto a bounded background memory save worker so
-   embedding and vector writes do not stall subsequent replies, while
-   interactive embedding queries preempt queued saves. The request tracker
-   records the outcome separately, including skips and delivery failures.
-10. `lifecycle` drains interactions, stops platform ingress, drains pending
-    background memory saves before closing embeddings and Chroma, flushes
-    caches, and closes model workers, HTTP clients, and SQLite handles.
+   exchanges are committed to SQLite off the event loop. A background worker
+   embeds pending records and upserts them in Qdrant.
+10. `lifecycle` drains interactions, stops platform ingress, cancels the indexer
+    before closing embeddings, and releases the remaining services. Pending
+    SQLite rows survive a forced restart.
 
 ## Module ownership
 
@@ -73,7 +71,7 @@ is why the application is built inside `asyncio.run`, not at module scope.
 | Logging | `utils/logger_config.py` | Every admitted interaction has stable correlation fields |
 | Composition | `app.py`, `main.py` | The only place that wires clients, handlers and services together |
 | Configuration | `settings.py` | Parsed once, validated eagerly, read at point of use |
-| Retrieval relevance | `utils/similarity.py` | Chroma reports squared L2; gates are expressed in cosine distance |
+| Retrieval relevance | `utils/similarity.py` | Qdrant scores are cosine similarity. The minimum score is one minus the configured distance. |
 
 ## State boundaries
 
@@ -147,11 +145,11 @@ Request tracking uses a separate SQLite file. Each row contains the latest
 status for one attempt, and the file retains a fixed number of attempts.
 See [how to inspect local requests](OPERATIONS.md#inspect-local-requests).
 
-Chroma long-term memory is separate from the coordination database. Embedded
-mode uses a process-local `PersistentClient`; never point two processes at the
-same embedded directory. Server mode uses `HttpClient`, allowing any number of
-bot processes to share one memory corpus safely. SQLite continues to coordinate
-events, rate limits, replies, and Gemini health in either Chroma mode.
+Long-term memory uses a dedicated SQLite archive in `utils/db.py`. Text, metadata
+and vectors stay recoverable independently of Qdrant. `services/memory_index.py`
+sends only vectors, IDs and searchable fields to Qdrant over HTTP. Search results
+are checked against local filters and hydrated from the archive for reranking.
+Metadata-only lookup and analytics read SQLite directly.
 
 ## Design patterns
 

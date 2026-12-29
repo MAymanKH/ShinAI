@@ -1,57 +1,46 @@
-import asyncio
-import importlib
-import sys
-import types
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import numpy as np
+import pytest
+
+from shin_ai.utils import memory_lookup
+from shin_ai.utils.db import Memory
 
 
-def test_semantic_lookup_converts_candidate_embeddings(monkeypatch) -> None:
-    fake_memory = types.ModuleType("shin_ai.utils.memory")
-    fake_memory._get_memory_collection = lambda: None
-    monkeypatch.setitem(sys.modules, "shin_ai.utils.memory", fake_memory)
+@pytest.mark.asyncio
+async def test_search_rechecks_scope_and_scores_before_reranking(memory_archive, monkeypatch):
+    memory_archive.insert(
+        [
+            Memory(
+                key,
+                key,
+                {"timestamp": i, "platform": "telegram", "chat_id": chat},
+                "",
+                np.array([1, 0], dtype="<f4").tobytes(),
+            )
+            for i, (key, chat) in enumerate([("best", "20"), ("weak", "20"), ("private", "30")])
+        ]
+    )
+    index = SimpleNamespace(
+        available=True, search=AsyncMock(return_value=[("private", 1), ("weak", 0.5), ("best", 0.9)])
+    )
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
+    monkeypatch.setattr(
+        memory_lookup,
+        "get_embedding_service",
+        lambda: SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0]))),
+    )
+    result = json.loads(await memory_lookup.memory_lookup_tool(keywords="query", chat_scope=("telegram", 20)))
+    assert [row["text"] for row in result["results"]] == ["best"]
 
-    fake_numpy = types.ModuleType("numpy")
-    fake_numpy.array = lambda value: ("array", value)
-    monkeypatch.setitem(sys.modules, "numpy", fake_numpy)
 
-    sys.modules.pop("shin_ai.utils.memory_lookup", None)
-    memory_lookup = importlib.import_module("shin_ai.utils.memory_lookup")
-
-    class FakeEmbedding:
-        @staticmethod
-        def tolist():
-            return [1.0, 0.0]
-
-    class FakeEmbeddingService:
-        @staticmethod
-        async def encode(_text):
-            return FakeEmbedding()
-
-    class FakeCollection:
-        @staticmethod
-        def query(**_kwargs):
-            return {
-                "documents": [["first", "second"]],
-                "distances": [[0.1, 0.2]],
-                "embeddings": [[[1.0, 0.0], [0.0, 1.0]]],
-                "metadatas": [[{"timestamp": 2}, {"timestamp": 1}]],
-            }
-
-    async def call_direct(function, *args, **kwargs):
-        return function(*args, **kwargs)
-
-    async def select_first(query, candidates, limit):
-        assert query == [1.0, 0.0]
-        assert candidates == ("array", ([1.0, 0.0], [0.0, 1.0]))
-        assert limit == 1
-        return [0]
-
-    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: FakeEmbeddingService())
-    monkeypatch.setattr(memory_lookup, "_get_memory_collection", lambda: FakeCollection())
-    monkeypatch.setattr(memory_lookup.asyncio, "to_thread", call_direct)
-    monkeypatch.setattr(memory_lookup, "select_mmr_indices_async", select_first)
-
-    result = asyncio.run(memory_lookup._lookup_with_keywords("query", None, 1))
-
-    assert len(result) == 1
-    assert result[0]["text"] == "first"
-    assert result[0]["timestamp_epoch"] == 2
+@pytest.mark.asyncio
+async def test_cooldown_falls_back_to_name_without_embedding(memory_archive, monkeypatch):
+    memory_archive.insert([Memory("a", "reply", {"username": "Sam"}, "", bytes(8))])
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: SimpleNamespace(available=False))
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: pytest.fail("should skip embedding"))
+    result = json.loads(await memory_lookup.memory_lookup_tool(keywords="query", usernames=["Sam"]))
+    assert result["results"][0]["text"] == "reply"
+    assert "unavailable" in json.loads(await memory_lookup.memory_lookup_tool(keywords="query"))["error"]

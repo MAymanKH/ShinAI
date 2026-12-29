@@ -148,17 +148,13 @@ embedding:
   # Max PyTorch CPU threads for embedding inference (set to null to keep PyTorch's default).
   cpu_threads: 2
 
-# Embedded mode is for one process. Concurrent bot processes that must share
-# long-term memory should connect to the same separately-running Chroma server.
-chroma:
-  mode: embedded  # embedded or server
-  path: chroma_db
-  # Server-mode connection settings (ignored in embedded mode):
-  host: 127.0.0.1
-  port: 8000
-  ssl: false
-  tenant: default_tenant
-  database: default_database
+# SQLite is authoritative. Qdrant is a separately hosted, rebuildable search index.
+memory:
+  database_path: data/memories.sqlite3
+  qdrant_url: http://127.0.0.1:6333
+  collection: chat_memories
+  timeout_seconds: 5
+  api_key: null
 
 # --- Runtime bounds ---
 # These limits keep bursts from creating an unbounded number of tasks or retaining media in RAM.
@@ -172,8 +168,6 @@ runtime:
   typing_action_timeout_seconds: 2
   # Seconds per on-demand platform history or reply-chain lookup.
   context_lookup_timeout_seconds: 5
-  # Bounded background queue for post-response long-term memory persistence.
-  memory_save_queue_size: 256
   # Native Discord/WhatsApp message objects can be large; keep only recent items.
   platform_message_cache_size: 500
   # Image/static-sticker bounds apply before media is retained for model calls.

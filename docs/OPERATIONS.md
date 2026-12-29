@@ -21,34 +21,10 @@ The directory must be writable by both service users. SQLite creates `-wal` and
 `-shm` files next to the database, so sharing only the main file is insufficient.
 Keep it on the server's local filesystem rather than a network filesystem.
 
-For isolated memory, give each embedded vector store a different path:
-
-```yaml
-# Instance A
-chroma:
-  path: /srv/shinai/instance-a/chroma_db
-
-# Instance B uses /srv/shinai/instance-b/chroma_db instead.
-```
-
-These embedded stores are independent. Do not point them at one shared directory.
-When instances should share one long-term memory corpus, run one Chroma server
-and configure every bot process with the same connection and database:
-
-```yaml
-chroma:
-  mode: server
-  host: 127.0.0.1
-  port: 8000
-  ssl: false
-  tenant: default_tenant
-  database: default_database
-```
-
-This is independent of SQLite: Chroma owns vector memory, while SQLite owns
-short atomic coordination records. Instances with different platform credentials
-are also compatible with server mode; use different Chroma databases only when
-their long-term memories must remain isolated.
+To share long-term memory, use the same local SQLite archive, embedding
+model, Qdrant endpoint and collection on both instances. Give isolated instances
+distinct archive files and collection names. Repeated writes use deterministic
+point IDs, so concurrent indexers can safely retry the same batch.
 
 Credential handling is automatic:
 
@@ -100,9 +76,8 @@ If memory still grows continuously after traffic stops, check these first:
    `retention_seconds`) can be disabled by setting `database_path: null`.
 4. Embedding inference defaults to two PyTorch CPU threads per process.
    Adjust `embedding.cpu_threads` to fit the available cores or set it to
-   `null` for PyTorch's default. This does not require reindexing Chroma.
-5. Give each process a different `chroma.path`; embedded Chroma is not safe for
-   concurrent writers sharing one directory.
+   `null` for PyTorch's default. This does not require reindexing.
+5. Measure the Qdrant process separately from the bot.
 6. Compare each process separately; SQLite coordination does not combine their
    RSS values or model allocations.
 
@@ -128,19 +103,34 @@ group-info fetches. A slow fetch logs `context.history_fetch_timeout`,
 to local history or marks missing parents unavailable. Long-term memory runs on
 demand through `memory_lookup_tool` rather than automatically on every prompt.
 
-Long-term memory saves run after delivery. Each save gets up to three attempts
-across embedding, collection setup and writing. For temporary connection errors,
-timeouts, rate limits, retryable HTTP responses or database locks, the worker
-waits 250 ms before the second attempt and 1 second before the third. Retries
-reuse the original record ID and any completed embedding. The delays hold up
-later saves in the queue. Individual database calls can take longer.
+## Long-term memory
 
-Look for `memory.save_retry` to see the error type, failed attempt and delay.
-A permanent error or a failed final attempt logs `memory.save_failed` and the
-worker continues with the next save. If the queue fills, the bot logs
-`memory.save_dropped` and skips the new save. Shutdown drains the in-memory
-queue for up to `runtime.shutdown_grace_seconds`. A forced exit can lose
-pending saves.
+SQLite holds delivered exchanges, metadata and cached float32 vectors. The
+archive grows independently of short-term history retention. Protect it like
+chat logs. Use SQLite's online backup API for a consistent backup, keep copies
+off-host, and monitor available space.
+
+For native installs start Qdrant as a separate service. For example, with
+Docker on the bot host, run the following once.
+
+```bash
+docker run -d --name shinai-qdrant --restart unless-stopped \
+  -p 127.0.0.1:6333:6333 -v shinai-qdrant:/qdrant/storage qdrant/qdrant:v1.21.0
+```
+
+For a native binary set `QDRANT__SERVICE__HOST=127.0.0.1` and use a persistent
+working directory. Compose provides its own service and volume with no
+published ports. It overrides `memory.qdrant_url` through `SHINAI_QDRANT_URL`.
+Use a dedicated collection per archive. Keep Qdrant private since the payload
+contains searchable names and chat identifiers.
+
+Each successful SQLite save logs `memory.saved`. A background worker resumes
+pending rows on startup, caches embeddings and marks rows indexed only after
+Qdrant confirms the write. Failed batches remain pending and retry after 30
+seconds. Look for `memory.index_deferred` and `memory.indexed`. A failed SQLite
+write logs `memory.save_failed` and cannot be retried from the archive. During a
+Qdrant outage metadata queries and analytics remain available. Semantic search
+backs off after a failed request. An old `chroma` config block is ignored.
 
 Prompt building never queries admin or member roles; moderation and group action
 handlers always fetch live roles before checking permissions.
@@ -206,7 +196,7 @@ user IDs. Tool events include `fields.tool`, provider events include
 `fields.provider`, `interaction.started` and `interaction.finished` record
 scheduler `queue_wait_ms`, `context.retrieved` breaks down retrieval stage
 latencies, `embedding.completed` reports `wait_ms` and `infer_ms`, and
-`memory.saved` / `memory.save_completed` report persistence timings without
+`memory.saved` reports archive timing without
 logging message text. Filter JSON logs by request ID with this command.
 
 ```bash
@@ -226,13 +216,12 @@ rotation settings.
 
 1. Copy the production config and credentials into the new environment; do not
    copy them into Git.
-2. Back up application data before upgrading Chroma or its pinned version.
+2. Back up application data before upgrading the bot or Qdrant.
 3. Stop one old instance, start one refactored instance, and verify
    `lifecycle.ready`, trigger, provider, tool, and response events.
 4. Confirm the configured SQLite path is absolute and both service users can
    create files in its directory.
-5. Confirm the instances either use different embedded `chroma.path` values or
-   the same healthy server-mode Chroma database.
+5. Confirm the intended archive and Qdrant collection are paired on each instance.
 6. Start the second instance and verify shared-key `/gstats` health and that one
    incoming platform event produces one response.
 7. Watch each process's RSS through at least one Whisper load/idle-exit cycle.
