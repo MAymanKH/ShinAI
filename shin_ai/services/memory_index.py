@@ -13,6 +13,7 @@ from shin_ai.services.embeddings import encode_embedding, get_embedding_service
 from shin_ai.settings import MemorySettings, get_settings
 from shin_ai.utils.db import Memory, MemoryArchive, get_archive
 from shin_ai.utils.logger_config import logger
+from shin_ai.utils.memory_lookup_filters import parse_timestamp_epoch
 
 _FIELDS = {
     "platform": "keyword",
@@ -31,6 +32,20 @@ _RETRY_SECONDS = 30
 def point_id(key: str) -> str:
     # Legacy IDs need not be valid UUIDs. Retries always address the same point.
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "shinai:memory:" + key))
+
+
+def _payload(record: Memory) -> dict:
+    payload = {"memory_id": record.id}
+    for key in _FIELDS:
+        if key not in record.metadata:
+            continue
+        if key == "timestamp":
+            epoch = parse_timestamp_epoch(record.metadata[key])
+            if epoch is not None:
+                payload[key] = epoch
+        else:
+            payload[key] = record.metadata[key]
+    return payload
 
 
 class QdrantIndex:
@@ -98,10 +113,7 @@ class QdrantIndex:
             {
                 "id": point_id(row.id),
                 "vector": np.frombuffer(vectors[row.id], dtype="<f4"),
-                "payload": {
-                    "memory_id": row.id,
-                    **{key: row.metadata[key] for key in _FIELDS if key in row.metadata},
-                },
+                "payload": _payload(row),
             }
             for row in records
         ]

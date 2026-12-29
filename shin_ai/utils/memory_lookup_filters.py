@@ -1,8 +1,41 @@
+import math
 import re
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.logger_config import logger
+
+_MIN_SQLITE_INT = -(1 << 63)
+_MAX_SQLITE_INT = (1 << 63) - 1
+
+
+def parse_timestamp_epoch(value: object) -> int | None:
+    """Coerce a numeric or legacy string timestamp into a signed 64-bit Unix epoch."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        epoch = value
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        epoch = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            epoch = int(text)
+        except ValueError:
+            try:
+                number = float(text)
+            except ValueError:
+                return None
+            if not math.isfinite(number):
+                return None
+            epoch = int(number)
+    else:
+        return None
+    return epoch if _MIN_SQLITE_INT <= epoch <= _MAX_SQLITE_INT else None
 
 
 def sql_filter(condition: dict) -> tuple[str, list]:
@@ -14,11 +47,13 @@ def sql_filter(condition: dict) -> tuple[str, list]:
     key = condition["key"]
     if not re.fullmatch(r"[a-z_]+", key):
         raise ValueError("Invalid memory field")
-    field = f"json_extract(metadata, '$.{key}')"
+    field = "timestamp" if key == "timestamp" else f"json_extract(metadata, '$.{key}')"
     if "range" in condition:
-        operator, value = next(iter(condition["range"].items()))
-        comparison = {"gte": ">=", "lte": "<="}[operator]
-        return f"{field} {comparison} ?", [value]
+        comparisons = {"gte": ">=", "lte": "<="}
+        parts = [f"{field} {comparisons[op]} ?" for op in condition["range"]]
+        values = list(condition["range"].values())
+        expr = " AND ".join(parts)
+        return (f"({expr})" if len(parts) > 1 else expr), values
     match = condition["match"]
     if "any" in match:
         values = match["any"]
@@ -122,14 +157,20 @@ def build_memory_where_filter(
     return None
 
 
+def _timestamp_sort_key(row: tuple[str, dict, int]) -> tuple[bool, int]:
+    epoch = parse_timestamp_epoch(row[1].get("timestamp"))
+    return (epoch is not None, epoch or 0)
+
+
 def sort_memory_results_by_timestamp(rows: list[tuple[str, dict, int]]) -> list[dict]:
     """Keep the SQLite row ID for precise same-second context lookups."""
     results = []
-    for doc, meta, rowid in sorted(rows, key=lambda row: row[1].get("timestamp", 0), reverse=True):
+    for doc, meta, rowid in sorted(rows, key=_timestamp_sort_key, reverse=True):
+        epoch = parse_timestamp_epoch(meta.get("timestamp"))
         entry = {
             "rowid": rowid,
             "timestamp": meta.get("date_string", meta.get("timestamp", "Unknown")),
-            "timestamp_epoch": meta.get("timestamp", 0),
+            "timestamp_epoch": epoch or 0,
             "platform": meta.get("platform", "Unknown"),
             "username": meta.get("username", "Unknown"),
             "user_id": meta.get("user_id", "Unknown"),

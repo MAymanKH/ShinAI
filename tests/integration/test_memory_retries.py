@@ -126,3 +126,43 @@ async def test_upsert_preserves_float32_components(memory_archive):
     index.dimension = 1024
     async with index.client:
         await index.upsert(records, {record.id: record.vector for record in records})
+
+
+async def test_upsert_coerces_numeric_timestamp_payloads_and_omits_invalid(memory_archive):
+    from shin_ai.utils.db import Memory
+
+    vec = np.array([1.0, 0.0], dtype=np.float32).tobytes()
+    records = [
+        Memory("str-ts", "doc", {"platform": "telegram", "timestamp": "9"}, "p", vec),
+        Memory("int-ts", "doc", {"platform": "telegram", "timestamp": 11}, "p", vec),
+        Memory("float-ts", "doc", {"platform": "telegram", "timestamp": 12.9}, "p", vec),
+        Memory("zero-ts", "doc", {"platform": "telegram", "timestamp": "0"}, "p", vec),
+        Memory("bad-ts", "doc", {"platform": "telegram", "timestamp": "invalid"}, "p", vec),
+        Memory("bool-ts", "doc", {"platform": "telegram", "timestamp": True}, "p", vec),
+        Memory("no-ts", "doc", {"platform": "telegram"}, "p", vec),
+    ]
+    captured = {}
+
+    async def server(request):
+        for point in json.loads(request.content)["points"]:
+            captured[point["payload"]["memory_id"]] = point["payload"]
+        return httpx.Response(200, json={"result": {"status": "completed"}})
+
+    index = worker.QdrantIndex(
+        MemorySettings(memory_archive.path, "http://test", "memories", 1),
+        transport=httpx.MockTransport(server),
+    )
+    index.dimension = 2
+    async with index.client:
+        await index.upsert(records, {record.id: record.vector for record in records})
+
+    assert captured["str-ts"]["timestamp"] == 9 and type(captured["str-ts"]["timestamp"]) is int
+    assert captured["int-ts"]["timestamp"] == 11 and type(captured["int-ts"]["timestamp"]) is int
+    assert captured["float-ts"]["timestamp"] == 12 and type(captured["float-ts"]["timestamp"]) is int
+    assert captured["zero-ts"]["timestamp"] == 0 and type(captured["zero-ts"]["timestamp"]) is int
+    assert "timestamp" not in captured["bad-ts"]
+    assert "timestamp" not in captured["bool-ts"]
+    assert "timestamp" not in captured["no-ts"]
+    # Original metadata stays untouched for archive re-import comparisons.
+    assert records[0].metadata["timestamp"] == "9"
+    assert records[4].metadata["timestamp"] == "invalid"

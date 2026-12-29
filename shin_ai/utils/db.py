@@ -14,7 +14,7 @@ from pathlib import Path
 import orjson
 
 from shin_ai.settings import get_settings
-from shin_ai.utils.memory_lookup_filters import exact, sql_filter
+from shin_ai.utils.memory_lookup_filters import exact, parse_timestamp_epoch, sql_filter
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,23 +26,26 @@ class Memory:
     vector: bytes | None = None
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS memories(
-    id TEXT PRIMARY KEY,
-    document TEXT NOT NULL,
-    metadata TEXT NOT NULL,
-    passage TEXT NOT NULL,
-    indexed INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS pending ON memories(indexed) WHERE indexed=0;
-CREATE INDEX IF NOT EXISTS recent ON memories(json_extract(metadata, '$.timestamp') DESC);
-CREATE INDEX IF NOT EXISTS chat ON memories(
-    json_extract(metadata, '$.platform'), json_extract(metadata, '$.chat_id'),
-    json_extract(metadata, '$.timestamp') DESC
-);
-CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);
-CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);
-"""
+_TABLES = (
+    """CREATE TABLE IF NOT EXISTS memories(
+        id TEXT PRIMARY KEY,
+        document TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        passage TEXT NOT NULL,
+        indexed INTEGER NOT NULL DEFAULT 0,
+        timestamp INTEGER
+    )""",
+    "CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL)",
+)
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS pending ON memories(indexed) WHERE indexed=0",
+    "CREATE INDEX IF NOT EXISTS recent ON memories(timestamp DESC)",
+    """CREATE INDEX IF NOT EXISTS chat ON memories(
+        json_extract(metadata, '$.platform'), json_extract(metadata, '$.chat_id'),
+        timestamp DESC
+    )""",
+)
 
 
 class MemoryArchive:
@@ -52,6 +55,47 @@ class MemoryArchive:
         self._ready = False
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _is_initialized(db: sqlite3.Connection) -> bool:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"memories", "vectors", "embedding_spec"}.issubset(tables):
+            return False
+        columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+        if "timestamp" not in columns:
+            return False
+        indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        return {"pending", "recent", "chat"}.issubset(indexes)
+
+    @classmethod
+    def _initialize(cls, db: sqlite3.Connection) -> None:
+        db.execute("PRAGMA journal_mode=WAL")
+        if cls._is_initialized(db):
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            for statement in _TABLES:
+                db.execute(statement)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+            if "timestamp" not in columns:
+                db.execute("ALTER TABLE memories ADD COLUMN timestamp INTEGER")
+                last_rowid = 0
+                while batch := db.execute(
+                    "SELECT rowid, metadata FROM memories WHERE rowid > ? ORDER BY rowid LIMIT 1000",
+                    (last_rowid,),
+                ).fetchall():
+                    last_rowid = batch[-1][0]
+                    updates = [
+                        (epoch, rowid)
+                        for rowid, raw in batch
+                        if (epoch := parse_timestamp_epoch(orjson.loads(raw).get("timestamp"))) is not None
+                    ]
+                    if updates:
+                        db.executemany("UPDATE memories SET timestamp=? WHERE rowid=?", updates)
+                db.execute("DROP INDEX IF EXISTS recent")
+                db.execute("DROP INDEX IF EXISTS chat")
+            for statement in _INDEXES:
+                db.execute(statement)
+
     @contextmanager
     def connect(self):
         if not self._ready:
@@ -59,8 +103,7 @@ class MemoryArchive:
                 if not self._ready:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
                     with closing(sqlite3.connect(self.path)) as db:
-                        db.execute("PRAGMA journal_mode=WAL")
-                        db.executescript(_SCHEMA)
+                        self._initialize(db)
                     self._ready = True
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             yield db
@@ -82,12 +125,14 @@ class MemoryArchive:
             vectors = {}
             for record in records:
                 inserted = db.execute(
-                    "INSERT INTO memories(id,document,metadata,passage) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                    """INSERT INTO memories(id,document,metadata,passage,timestamp)
+                       VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
                     (
                         record.id,
                         record.document,
                         json.dumps(record.metadata, ensure_ascii=False),
                         record.passage,
+                        parse_timestamp_epoch(record.metadata.get("timestamp")),
                     ),
                 ).rowcount
                 if not inserted:
@@ -148,14 +193,17 @@ class MemoryArchive:
         with self.connect() as db:
             rows = db.execute(
                 f"""SELECT document,metadata,rowid FROM memories WHERE {predicate}
-                    ORDER BY json_extract(metadata, '$.timestamp') DESC, rowid DESC LIMIT ?""",
+                    ORDER BY timestamp DESC, rowid DESC LIMIT ?""",
                 [*args, limit],
             )
             return [(doc, json.loads(meta), rowid) for doc, meta, rowid in rows]
 
-    def neighbors(self, result: dict, timestamp: int, rowid: int) -> list[tuple[str, dict]]:
+    def neighbors(
+        self, result: dict, timestamp: int | float | str | None, rowid: int
+    ) -> list[tuple[str, dict]]:
         """Return the preceding and following exchanges in this chat, within one day."""
-        if not timestamp:
+        epoch = parse_timestamp_epoch(timestamp)
+        if not epoch:
             return []
         clauses = []
         if result["platform"] not in ("Unknown", "", None):
@@ -170,14 +218,14 @@ class MemoryArchive:
         neighbors = []
         with self.connect() as db:
             for op, direction in (("<", "DESC"), (">", "ASC")):
-                lo, hi = (timestamp - 86400, timestamp) if op == "<" else (timestamp, timestamp + 86400)
+                lo, hi = (epoch - 86400, epoch) if op == "<" else (epoch, epoch + 86400)
                 row = db.execute(
                     f"""SELECT document,metadata FROM memories WHERE {predicate}
-                        AND json_extract(metadata, '$.timestamp') BETWEEN ? AND ?
-                        AND (json_extract(metadata, '$.timestamp'),rowid) {op} (?,?)
-                        ORDER BY json_extract(metadata, '$.timestamp') {direction}, rowid {direction}
+                        AND timestamp BETWEEN ? AND ?
+                        AND (timestamp,rowid) {op} (?,?)
+                        ORDER BY timestamp {direction}, rowid {direction}
                         LIMIT 1""",
-                    [*args, lo, hi, timestamp, rowid],
+                    [*args, lo, hi, epoch, rowid],
                 ).fetchone()
                 if row:
                     neighbors.append((row[0], json.loads(row[1])))
@@ -194,16 +242,11 @@ class MemoryArchive:
             return {key: (doc, json.loads(meta), rowid, vec) for key, doc, meta, rowid, vec in rows}
 
     def all_metadata(self, *, newest_first: bool = False) -> Generator[dict, None, None]:
+        query = "SELECT metadata FROM memories"
+        if newest_first:
+            # The recent index streams equal timestamps in insertion order.
+            query += " ORDER BY timestamp DESC, rowid ASC"
         with self.connect() as db:
-            query = "SELECT metadata FROM memories"
-            if newest_first:
-                # SQLite orders text above numbers. Use the recent index directly
-                # unless the archive includes legacy timestamps stored as strings.
-                stamp = "json_extract(metadata, '$.timestamp')"
-                latest = db.execute(f"SELECT max({stamp}) FROM memories").fetchone()[0]
-                if isinstance(latest, str):
-                    stamp = f"CAST({stamp} AS INTEGER)"
-                query += f" ORDER BY {stamp} DESC, rowid ASC"
             for (raw,) in db.execute(query):
                 yield orjson.loads(raw)
 
