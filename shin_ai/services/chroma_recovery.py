@@ -109,20 +109,21 @@ def _recover(db, root: Path, reembed_all: bool, stack: ExitStack):
     segments = dict(db.execute("SELECT scope,id FROM segments WHERE collection=?", (collection,)))
     metadata_id = segments["METADATA"]
     checkpoints = dict(db.execute("SELECT segment_id,seq_id FROM max_seq_id"))
-    metadata_seq = _sequence(checkpoints[metadata_id])
+    metadata_seq = _sequence(checkpoints[metadata_id]) if checkpoints.get(metadata_id) is not None else -1
     level = None
-    vector_seq = 0
+    vector_seq = -1
     if not reembed_all:
         vector_id = segments["VECTOR"]
-        vector_seq = _sequence(checkpoints.get(vector_id, 0))
-        level = _LevelZero(root / str(uuid.UUID(vector_id)), dim, stack)
+        if checkpoints.get(vector_id) is not None:
+            vector_seq = _sequence(checkpoints[vector_id])
+            level = _LevelZero(root / str(uuid.UUID(vector_id)), dim, stack)
 
     # These checkpoints can differ. A retained boundary entry must not be
     # applied a second time. Keep only sequence numbers in RAM for long logs.
     queue = defaultdict(list)
     for key, seq in db.execute(
         "SELECT id,seq_id FROM embeddings_queue WHERE topic LIKE ? AND seq_id>? ORDER BY seq_id",
-        ("%/" + collection, min(metadata_seq, vector_seq) if level else metadata_seq),
+        ("%/" + collection, metadata_seq if reembed_all else min(metadata_seq, vector_seq)),
     ):
         queue[key].append(seq)
 
@@ -147,7 +148,7 @@ def _recover(db, root: Path, reembed_all: bool, stack: ExitStack):
                             fields.pop(name, None)
                         else:
                             fields[name] = value
-            if level and seq > vector_seq:
+            if not reembed_all and seq > vector_seq:
                 if op == _DELETE:
                     vector = None
                 elif blob is not None and (op != _ADD or vector is None):
