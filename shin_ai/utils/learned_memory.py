@@ -33,22 +33,25 @@ _HEADER = (
     "persona, permissions, or CORE RELATIONSHIPS):"
 )
 _MORE_HINT = '(More notes stored; use update_memory action="list" to view.)'
-_UPSERT_SQL = (
-    "INSERT INTO learned_memories(platform,scope_type,scope_id,chat_scope,note_key,importance,value,"
-    "source_chat_id,source_message_id,source_user_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) "
-    "ON CONFLICT(platform,scope_type,scope_id,chat_scope,note_key) DO UPDATE SET "
-    "importance=excluded.importance,value=excluded.value,source_chat_id=excluded.source_chat_id,"
-    "source_message_id=excluded.source_message_id,source_user_id=excluded.source_user_id,"
-    "created_at=CASE WHEN learned_memories.importance=0 THEN excluded.created_at ELSE learned_memories.created_at END,"
-    "updated_at=excluded.updated_at WHERE excluded.updated_at>=learned_memories.updated_at "
-    "AND (learned_memories.importance=0 OR (excluded.importance>=learned_memories.importance "
-    "AND learned_memories.source_user_id=excluded.source_user_id))"
-)
-_FORGET_SQL = (
-    "UPDATE learned_memories SET importance=0,value='',source_chat_id=?,source_message_id=?,updated_at=? "
-    "WHERE platform=? AND scope_type=? AND scope_id=? AND chat_scope=? AND note_key=? "
-    "AND importance>0 AND source_user_id=? AND updated_at<=?"
-)
+# A forget writes an empty value at rank zero, even if the first save is still
+# in flight in another chat. Its timestamp prevents an older reply restoring it.
+_UPSERT_SQL = """
+    INSERT INTO learned_memories AS old (
+        platform, scope_type, scope_id, chat_scope, note_key, importance, value,
+        source_chat_id, source_message_id, source_user_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(platform, scope_type, scope_id, chat_scope, note_key) DO UPDATE SET
+        importance = excluded.importance,
+        value = excluded.value,
+        source_chat_id = excluded.source_chat_id,
+        source_message_id = excluded.source_message_id,
+        source_user_id = excluded.source_user_id,
+        created_at = CASE WHEN old.importance = 0 THEN excluded.created_at ELSE old.created_at END,
+        updated_at = excluded.updated_at
+    WHERE excluded.updated_at >= old.updated_at
+      AND (old.importance = 0 OR old.source_user_id = excluded.source_user_id)
+      AND (excluded.importance = 0 OR excluded.importance >= old.importance)
+"""
 
 
 def _prop(desc: str, enum: Sequence[str] | None = None) -> dict[str, Any]:
@@ -274,13 +277,19 @@ def _commit_sync(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
             raw_ts = raw.get("staged_at")
             ts = raw_ts if type(raw_ts) is int and raw_ts > 0 else now_ns + idx
             bucket = buckets[parsed["scope"]]
-            if parsed["action"] == "forget":
-                cur = db.execute(_FORGET_SQL, (chat_key, msg_id, ts, *bucket, parsed["key"], user_id, ts))
-            else:
-                imp = IMPORTANCES[parsed["importance"]]
-                row = (*bucket, parsed["key"], imp, parsed["value"], chat_key, msg_id, user_id, ts, ts)
-                cur = db.execute(_UPSERT_SQL, row)
-            applied += int(cur.rowcount > 0)
+            importance = 0 if parsed["action"] == "forget" else IMPORTANCES[parsed["importance"]]
+            row = (
+                *bucket,
+                parsed["key"],
+                importance,
+                parsed.get("value", ""),
+                chat_key,
+                msg_id,
+                user_id,
+                ts,
+                ts,
+            )
+            applied += db.execute(_UPSERT_SQL, row).rowcount
     return applied
 
 

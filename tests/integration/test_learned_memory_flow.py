@@ -139,7 +139,6 @@ async def test_late_delivery_in_another_group_cannot_restore_a_forgotten_note(in
         assert pending
         return [pending]
 
-    await commit_memory_updates(first, await stage(first, "Sam"))
     delayed = await stage(first, "Sammy")
     await commit_memory_updates(second, await stage(second))
     await commit_memory_updates(first, delayed)
