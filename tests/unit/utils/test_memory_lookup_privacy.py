@@ -97,3 +97,22 @@ async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors
     assert memory_index._FIELDS["chat_type"] == "keyword"
     assert memory_index._payload(_mem("a", 1, kind="GROUP"))["chat_type"] == "GROUP"
     assert "chat_type" not in memory_index._payload(_mem("b", 1))
+
+
+@pytest.mark.asyncio
+async def test_legacy_dm_hits_cannot_fill_the_first_page_of_group_recall(memory_archive, monkeypatch):
+    vector = np.array([1.0, 0.0], dtype="<f4").tobytes()
+    records = [_mem(f"dm-{i}", i, "99", "PRIVATE", vec=vector) for i in range(24)]
+    records.append(_mem("visible", 25, "77", "GROUP", vec=vector))
+    memory_archive.insert(records)
+
+    async def search(query, where, limit):
+        return [(record.id, 1.0) for record in records[:limit]]
+
+    index = SimpleNamespace(available=True, search=search)
+    embed = SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0])))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
+    result = await _lookup(keywords="topic", all_chats=True, viewer_scope=("telegram", 55))
+    assert [row["text"] for row in result["results"]] == ["visible"]
+    embed.encode.assert_awaited_once()

@@ -235,6 +235,11 @@ timestamps as strings in Qdrant. SQLite can order those records locally,
 but Qdrant needs numeric timestamps for time-filtered searches. A fresh
 Chroma import with this release already writes numeric timestamps.
 
+Older Qdrant collections may also lack `chat_type`. SQLite checks visibility
+before returning results. If older private matches crowd out group results
+even after the wider search, rebuilding lets Qdrant filter them earlier.
+Rows missing a chat type in SQLite remain confined to their original chat.
+
 ```bash
 python -m shin_ai.services.memory_admin rebuild
 python -m shin_ai.services.memory_admin verify

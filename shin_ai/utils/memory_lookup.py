@@ -62,10 +62,10 @@ async def memory_lookup_tool(
     limit = max(1, min(limit, 8))
     effective_viewer = viewer_scope if viewer_scope is not None else chat_scope
     effective_scope = None if all_chats else chat_scope
-    sqlite_visibility = memory_visibility_filter(effective_viewer)
-    qdrant_visibility = memory_visibility_filter(effective_viewer, include_untyped=True)
 
     try:
+        sqlite_visibility = memory_visibility_filter(effective_viewer)
+        qdrant_visibility = memory_visibility_filter(effective_viewer, include_untyped=True)
         base_filter = build_memory_where_filter(
             usernames=usernames,
             chat_titles=chat_titles,
@@ -75,9 +75,7 @@ async def memory_lookup_tool(
         )
         scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
         scoped_filter = _and_filters(scope_filter, base_filter)
-        current_chat_confined = bool(
-            scope_filter and sqlite_visibility and scope_filter in sqlite_visibility.get("should", ())
-        )
+        current_chat_confined = effective_scope is not None and effective_scope == effective_viewer
 
         used_cross_chat_fallback = False
 
@@ -91,7 +89,6 @@ async def memory_lookup_tool(
                     limit,
                     fallback_metadata=bool(active_filter and (usernames or chat_titles)),
                     qdrant_filter=vec_filter,
-                    search_limit=limit * 6 if enforce and sqlite_visibility else limit * 3,
                 )
             return await _fetch_metadata_rows(row_filter, limit) if active_filter else []
 
@@ -200,7 +197,6 @@ async def _fetch_keyword_rows(
     *,
     fallback_metadata: bool,
     qdrant_filter: dict | None,
-    search_limit: int,
 ) -> list[tuple[str, dict, int]]:
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
@@ -219,7 +215,15 @@ async def _fetch_keyword_rows(
         query = (await get_embedding_service().encode(f"query: {normalized}")).tolist()
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
-        hits = await index.search(query, qdrant_filter, search_limit)
+        gate = get_settings().retrieval.lookup_max_distance
+        # Old points lack chat_type. Widen once if local privacy checks remove a full page.
+        sizes = (limit * 6, limit * 24) if qdrant_filter != where_filter else (limit * 3,)
+        for size in sizes:
+            hits = await index.search(query, qdrant_filter, size)
+            ids = [key for key, score in hits if within_distance(score, gate)]
+            rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
+            if rows or len(ids) < size:
+                break
     except Exception as error:
         logger.warning(
             "Semantic recall unavailable (%s)",
@@ -230,9 +234,6 @@ async def _fetch_keyword_rows(
         if fallback_metadata:
             return await _fetch_metadata_rows(where_filter, limit)
         raise RuntimeError("Semantic memory temporarily unavailable") from None
-    gate = get_settings().retrieval.lookup_max_distance
-    ids = [key for key, score in hits if within_distance(score, gate)]
-    rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
     candidates = [rows[key] for key in ids if key in rows]
     if not candidates:
         return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []

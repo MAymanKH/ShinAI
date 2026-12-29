@@ -64,6 +64,8 @@ def normalize_memory_name(value: str) -> str:
 
 
 def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
+    if not platform.strip() or chat_id is None or isinstance(chat_id, bool) or not str(chat_id).strip():
+        raise ValueError("Missing archive chat identity")
     platform, raw = platform.strip().lower(), str(chat_id).strip()
     return {"must": [exact("platform", platform), one_of("chat_id", {raw, normalize_chat_id(platform, raw)})]}
 
@@ -74,14 +76,10 @@ def memory_visibility_filter(
     """Allow known public groups or the viewer's exact chat (plus untyped points in Qdrant)."""
     if viewer_scope is None:
         return None
-    clauses: list[dict] = [one_of("chat_type", _PUBLIC_GROUP_CHAT_TYPES)]
+    clauses = [memory_chat_filter(*viewer_scope), one_of("chat_type", _PUBLIC_GROUP_CHAT_TYPES)]
     if include_untyped:
         clauses.append({"is_empty": {"key": "chat_type"}})
-    platform, chat_id = viewer_scope
-    raw_id = "" if chat_id is None or isinstance(chat_id, bool) else str(chat_id).strip()
-    if isinstance(platform, str) and platform.strip() and raw_id:
-        clauses.insert(0, memory_chat_filter(platform, raw_id))
-    return clauses[0] if len(clauses) == 1 else {"should": clauses}
+    return {"should": clauses}
 
 
 def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
