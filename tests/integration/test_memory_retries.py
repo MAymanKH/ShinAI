@@ -103,3 +103,26 @@ async def test_worker_starts_with_pending_rows_and_recovers_without_new_messages
         assert index.upsert.await_count == 2
     finally:
         await worker.stop_indexer()
+
+
+async def test_upsert_preserves_float32_components(memory_archive):
+    from shin_ai.utils.db import Memory
+
+    matrix = np.random.default_rng(17).standard_normal((8, 1024), dtype=np.float32)
+    matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
+    records = [Memory(str(i), "doc", {}, "passage", row.tobytes()) for i, row in enumerate(matrix)]
+
+    async def server(request):
+        assert request.headers["content-type"] == "application/json"
+        points = json.loads(request.content)["points"]
+        received = np.asarray([p["vector"] for p in points], dtype=np.float32)
+        assert received.tobytes() == matrix.tobytes()
+        return httpx.Response(200, json={"result": {"status": "completed"}})
+
+    index = worker.QdrantIndex(
+        MemorySettings(memory_archive.path, "http://test", "memories", 1),
+        transport=httpx.MockTransport(server),
+    )
+    index.dimension = 1024
+    async with index.client:
+        await index.upsert(records, {record.id: record.vector for record in records})

@@ -7,7 +7,7 @@ import time
 import uuid
 
 import httpx
-import numpy as np
+import orjson
 
 from shin_ai.services.embeddings import encode_embedding, get_embedding_service
 from shin_ai.settings import MemorySettings, get_settings
@@ -56,7 +56,10 @@ class QdrantIndex:
             raise ConnectionError("Qdrant retry cooldown")
         try:
             async with asyncio.timeout(self.timeout):
-                response = await self.client.request(method, path, json=body)
+                content = orjson.dumps(body, option=orjson.OPT_SERIALIZE_NUMPY) if body is not None else None
+                response = await self.client.request(
+                    method, path, content=content, headers={"Content-Type": "application/json"}
+                )
                 if response.status_code in allowed:
                     return None
                 response.raise_for_status()
@@ -88,11 +91,13 @@ class QdrantIndex:
             self.dimension = dimension
 
     async def upsert(self, records: list[Memory], vectors: dict[str, bytes]) -> None:
+        import numpy as np
+
         await self.ensure_collection(len(vectors[records[0].id]) // 4)
         points = [
             {
                 "id": point_id(row.id),
-                "vector": np.frombuffer(vectors[row.id], dtype="<f4").tolist(),
+                "vector": np.frombuffer(vectors[row.id], dtype="<f4"),
                 "payload": {
                     "memory_id": row.id,
                     **{key: row.metadata[key] for key in _FIELDS if key in row.metadata},
@@ -132,6 +137,8 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
     vectors = {row.id: row.vector for row in records if row.vector is not None}
     missing = [row for row in records if row.vector is None]
     if missing:
+        import numpy as np
+
         texts = [row.passage for row in missing]
         encoded = await encode_embedding(
             get_embedding_service(), texts[0] if len(texts) == 1 else texts, background=True

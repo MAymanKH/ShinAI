@@ -22,6 +22,7 @@ dependencies = [
     "torch==2.12.1+cpu",
     "sentence-transformers>=5.7,<6",
     "numpy>=1.26,<3",
+    "orjson>=3.10,<4",
 
     # AI providers
     "google-genai>=2.17,<3",
