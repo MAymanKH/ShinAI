@@ -73,6 +73,7 @@ def test_streamed_report_matches_full_history_including_ties(memory_archive, mon
         )
         for i in reversed(range(125))
     ]
+    records.append(record("legacy", str(int(now.timestamp()) - 90 * 86400), user_id="old"))
     records.append(record("undated", "invalid", user_id="other"))
     memory_archive.insert(records)
     monkeypatch.setattr(analytics, "load_token_usage", lambda: ())

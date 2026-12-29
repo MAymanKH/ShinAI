@@ -194,11 +194,16 @@ class MemoryArchive:
             return {key: (doc, json.loads(meta), rowid, vec) for key, doc, meta, rowid, vec in rows}
 
     def all_metadata(self, *, newest_first: bool = False) -> Generator[dict, None, None]:
-        query = "SELECT metadata FROM memories"
-        if newest_first:
-            # The recent index streams equal timestamps in insertion order.
-            query += " ORDER BY json_extract(metadata, '$.timestamp') DESC, rowid ASC"
         with self.connect() as db:
+            query = "SELECT metadata FROM memories"
+            if newest_first:
+                # SQLite orders text above numbers. Use the recent index directly
+                # unless the archive includes legacy timestamps stored as strings.
+                stamp = "json_extract(metadata, '$.timestamp')"
+                latest = db.execute(f"SELECT max({stamp}) FROM memories").fetchone()[0]
+                if isinstance(latest, str):
+                    stamp = f"CAST({stamp} AS INTEGER)"
+                query += f" ORDER BY {stamp} DESC, rowid ASC"
             for (raw,) in db.execute(query):
                 yield orjson.loads(raw)
 
