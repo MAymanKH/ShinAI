@@ -83,7 +83,10 @@ dependency that resolves in CI resolves in the image.
 - The full trigger matrix in `handlers/common.py`: private chats, mentions, the
   `يالبوت` keyword, reply chains, speculative replies, media without text, and
   WhatsApp status broadcasts.
-- Cosine-distance conversion and the MMR diversity re-ranker.
+- Long-term memory recovery from Chroma checkpoints and queued writes,
+  SQLite save retries, Qdrant outages, scoped retrieval, cosine score
+  thresholds, and MMR reranking.
+- Streaming analytics totals, recent activity limits, and report ordering.
 - Which platforms the composition root registers, and that one platform failing
   to register or start does not take out the others.
 - That every adapter implements the full `PlatformAdapter` surface and declares

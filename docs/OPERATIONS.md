@@ -81,7 +81,7 @@ If memory still grows continuously after traffic stops, check these first:
 6. Compare each process separately; SQLite coordination does not combine their
    RSS values or model allocations.
 
-## Recent chat history and queued memory saves
+## Recent chat history
 
 Telegram and WhatsApp persist recent chat history in `runtime.context.database_path`
 (`data/chat_context.sqlite3` by default), while Discord fetches live channel
@@ -146,7 +146,8 @@ published ports. It overrides `memory.qdrant_url` through `SHINAI_QDRANT_URL`.
 Use a dedicated collection per archive. Keep Qdrant private since the payload
 contains searchable names and chat identifiers.
 
-Each successful SQLite save logs `memory.saved`. A background worker resumes
+ShinAI retries a busy or locked SQLite save twice with the same exchange ID.
+Each successful save logs `memory.saved`. A background worker resumes
 pending rows on startup, caches embeddings and marks rows indexed only after
 Qdrant confirms the write. Failed batches remain pending and retry after 30
 seconds. Look for `memory.index_deferred` and `memory.indexed`. A failed SQLite
@@ -175,8 +176,10 @@ file. If making another copy, use a filesystem snapshot or GNU
 
    Check the document, recovered vector and missing vector counts. The source
    must be a trusted local Chroma 1.5.x directory with one `chat_memories`
-   collection. The importer reads SQLite, the label maps, header and level-zero
-   vectors. It skips graph links and unrelated collections. It replays retained
+   collection. Before Chroma's first vector checkpoint, the importer recovers
+   vectors from the SQLite queue alone. For larger collections it also reads
+   the label maps, header and level-zero vectors. It skips graph links and
+   unrelated collections. It replays retained
    log operations beyond each segment's checkpoint, so the total can differ
    from a raw metadata table count. Invalid or missing vectors are queued for
    re-embedding. Vector validation checks layout, mapping, finiteness and unit
@@ -220,6 +223,11 @@ If Qdrant data is lost, keep the archive, choose a new `memory.collection`,
 and run the following with bot writers stopped. Rebuild marks all archive
 rows pending, reuses cached vectors and never deletes existing Qdrant data.
 After an interruption resume with `sync`.
+
+Use the same procedure if an earlier release already indexed legacy
+timestamps as strings in Qdrant. SQLite can order those records locally,
+but Qdrant needs numeric timestamps for time-filtered searches. A fresh
+Chroma import with this release already writes numeric timestamps.
 
 ```bash
 python -m shin_ai.services.memory_admin rebuild
