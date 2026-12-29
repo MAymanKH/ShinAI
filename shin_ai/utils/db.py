@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -162,9 +163,10 @@ class MemoryArchive:
             )
             return {key: (doc, json.loads(meta), vec) for key, doc, meta, vec in rows}
 
-    def all_metadata(self) -> list[dict]:
-        with self.connect() as db:
-            return [json.loads(row[0]) for row in db.execute("SELECT metadata FROM memories")]
+    def all_metadata(self) -> Iterator[dict]:
+        with self.connect() as db, closing(db.execute("SELECT metadata FROM memories")) as rows:
+            for (raw,) in rows:
+                yield json.loads(raw)
 
 
 @lru_cache(maxsize=1)
