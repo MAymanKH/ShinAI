@@ -232,11 +232,16 @@ class MemoryArchive:
         return neighbors
 
     def candidates(self, ids: list[str], where: dict | None) -> dict[str, tuple[str, dict, int, bytes]]:
+        if not ids:
+            return {}
         predicate, args = sql_filter(where) if where else ("1", [])
         with self.connect() as db:
             rows = db.execute(
-                f"""SELECT m.id,document,metadata,m.rowid,vector FROM memories m JOIN vectors v ON m.id=v.id
-                    WHERE m.id IN (SELECT value FROM json_each(?)) AND {predicate}""",
+                f"""SELECT m.id, m.document, m.metadata, m.rowid, v.vector
+                    FROM json_each(?) j
+                    CROSS JOIN memories m ON m.id = j.value
+                    JOIN vectors v ON m.id = v.id
+                    WHERE {predicate}""",
                 [json.dumps(ids), *args],
             )
             return {key: (doc, json.loads(meta), rowid, vec) for key, doc, meta, rowid, vec in rows}

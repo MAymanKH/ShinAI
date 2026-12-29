@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,7 +8,11 @@ import pytest
 
 from shin_ai.utils import memory_lookup
 from shin_ai.utils.db import Memory
-from shin_ai.utils.memory_lookup_filters import sort_memory_results_by_timestamp
+from shin_ai.utils.memory_lookup_filters import (
+    build_memory_where_filter,
+    memory_chat_filter,
+    sort_memory_results_by_timestamp,
+)
 
 
 @pytest.mark.asyncio
@@ -97,3 +102,93 @@ async def test_memory_lookup_handles_mixed_timestamps_ranges_and_neighbors(memor
     assert [row["text"] for row in payload["results"]] == ["eleven", "ten"]
     # Neighbor of ten on the lower side is legacy string "9"; "bad" is never included.
     assert [row["text"] for row in payload["results"][1]["surrounding_interactions"]] == ["nine"]
+
+
+def test_candidates_work_is_bounded_by_ids_while_rechecking_local_filters(memory_archive, monkeypatch):
+    vec = np.array([1.0, 0.0], dtype="<f4").tobytes()
+    scoped_rows = [
+        Memory(
+            f"chat-{i}",
+            f"doc-{i}",
+            {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 1_000 + i},
+            "",
+            vec,
+        )
+        for i in range(2_000)
+    ]
+    memory_archive.insert(
+        [
+            *scoped_rows,
+            Memory(
+                "wrong-chat",
+                "private",
+                {"platform": "telegram", "chat_id": "30", "username": "alice", "timestamp": 2_500},
+                "",
+                vec,
+            ),
+            Memory(
+                "wrong-user",
+                "other-user",
+                {"platform": "telegram", "chat_id": "20", "username": "bob", "timestamp": 2_500},
+                "",
+                vec,
+            ),
+            Memory(
+                "too-old",
+                "old",
+                {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 10},
+                "",
+                vec,
+            ),
+            Memory(
+                "no-vector",
+                "unvectorized",
+                {"platform": "telegram", "chat_id": "20", "username": "alice", "timestamp": 2_500},
+                "",
+            ),
+        ]
+    )
+
+    where = {
+        "must": [
+            memory_chat_filter("telegram", 20),
+            build_memory_where_filter(usernames=["alice"], time_start="1970-01-01T00:16:40Z"),
+        ]
+    }
+    ids = [
+        "chat-10",
+        "chat-500",
+        "chat-1999",
+        "wrong-chat",
+        "wrong-user",
+        "too-old",
+        "no-vector",
+        "missing-id",
+    ]
+
+    ticks = 0
+    original_connect = memory_archive.connect
+
+    @contextmanager
+    def counted_connect():
+        with original_connect() as db:
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            db.set_progress_handler(progress, 10)
+            try:
+                yield db
+            finally:
+                db.set_progress_handler(None, 0)
+
+    monkeypatch.setattr(memory_archive, "connect", counted_connect)
+    matched = memory_archive.candidates(ids, where)
+
+    assert set(matched) == {"chat-10", "chat-500", "chat-1999"}
+    assert memory_archive.candidates([], where) == {}
+    # Driving from json_each performs O(len(ids)) PK probes (~30 callbacks),
+    # whereas scanning 2,000 scoped chat rows exceeds 2,000 callbacks.
+    assert ticks < 200
