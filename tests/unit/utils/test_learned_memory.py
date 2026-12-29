@@ -258,7 +258,7 @@ async def test_no_eviction_bounded_topk_list_query_and_prompt_safety(memory_arch
 
     rendered = await load_learned_memory_context(msg)
     assert len(rendered) <= MAX_AUTO_CONTEXT_CHARS
-    assert rendered.count("\n- [") <= MAX_AUTO_USER_NOTES
+    assert rendered.count("Speaker - [") == MAX_AUTO_USER_NOTES
     assert 'action="list"' in rendered
 
     raw_list, staged, status = await stage_memory_update(

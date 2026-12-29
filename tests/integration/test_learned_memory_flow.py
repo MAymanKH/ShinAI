@@ -145,3 +145,68 @@ async def test_late_delivery_in_another_group_cannot_restore_a_forgotten_note(in
     assert await load_learned_memory_context(second) == ""
     await commit_memory_updates(first, await stage(first, "Sami"))
     assert "Sami" in await load_learned_memory_context(second)
+
+
+async def test_model_can_correct_a_core_name_without_downgrading_it(interaction):
+    platform, msg = interaction
+
+    async def edit(value, **options):
+        args = dict(action="remember", scope="user", key="name", value=value, **options)
+        return await dispatch_tool("test", "update_memory", args, (platform, msg))
+
+    _, name = await edit("Sam", importance="core")
+    await commit_memory_updates(msg, [name])
+    reason, rejected = await edit("guess", importance="impression")
+    assert rejected is None and "core" in reason
+    _, correction = await edit("Sami")
+    await commit_memory_updates(msg, [correction])
+    assert "[core] name: Sami" in await load_learned_memory_context(msg)
+
+
+async def test_another_speaker_cannot_cancel_a_chat_note_or_claim_its_key(interaction):
+    platform, msg = interaction
+    alice = replace(msg, chat=UnifiedChat(-1, "Club", "GROUP"))
+    bob = replace(alice, from_user=UnifiedUser(75, "bob", "Bob", False))
+    args = dict(scope="chat", key="meetup")
+    create = dict(args, action="remember", value="Friday")
+    forget = dict(args, action="forget")
+
+    _, pending = await dispatch_tool("test", "update_memory", create, (platform, alice))
+    _, cancellation = await dispatch_tool("test", "update_memory", forget, (platform, bob))
+    if cancellation:
+        await commit_memory_updates(bob, [cancellation])
+    await commit_memory_updates(alice, [pending])
+    assert "Friday" in await load_learned_memory_context(bob)
+    for request in (forget, dict(create, value="Monday")):
+        _, rejected = await dispatch_tool("test", "update_memory", request, (platform, bob))
+        assert rejected is None
+
+
+async def test_list_finds_notes_in_the_original_language(interaction):
+    platform, msg = interaction
+    args = dict(action="remember", scope="user", key="practice", value="Übung im Café")
+    _, note = await dispatch_tool("test", "update_memory", args, (platform, msg))
+    await commit_memory_updates(msg, [note])
+    result, _ = await dispatch_tool(
+        "test", "update_memory", {"action": "list", "query": "üBUNG"}, interaction
+    )
+    assert "practice" in result
+
+
+async def test_speaker_impressions_cannot_crowd_out_core_chat_memories(interaction):
+    platform, msg = interaction
+    group = replace(msg, chat=UnifiedChat(-1, "Club", "GROUP"))
+    for scope, weight, count in (("user", "impression", 32), ("chat", "core", 3)):
+        for start in range(0, count, 8):
+            pending = []
+            for i in range(start, min(start + 8, count)):
+                args = dict(
+                    action="remember", scope=scope, importance=weight, key=f"{scope}_{i}", value="x" * 230
+                )
+                _, note = await dispatch_tool("test", "update_memory", args, (platform, group))
+                pending.append(note)
+            await commit_memory_updates(group, pending)
+    context = await load_learned_memory_context(group)
+    listed, _ = await dispatch_tool("test", "update_memory", {"action": "list"}, (platform, group))
+    for key in ("chat_0", "chat_1", "chat_2"):
+        assert key in context and key in listed

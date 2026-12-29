@@ -9,7 +9,8 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from itertools import zip_longest
+from typing import Any, NamedTuple
 
 from shin_ai.core.transcript import escape_conversation_tags, sanitize_single_line
 from shin_ai.platforms.models import UnifiedMessage
@@ -59,33 +60,39 @@ _UPSERT_SQL = """
       AND (old.importance = 0 OR old.source_user_id = excluded.source_user_id)
       AND (excluded.importance = 0 OR excluded.importance >= old.importance)
 """
+# Chat forgets only tombstone an active note owned by the caller, so an absent-key
+# forget cannot block another user's in-flight create or claim an existing tombstone.
+_FORGET_CHAT_SQL = """
+    UPDATE learned_memories
+    SET importance = 0,
+        value = '',
+        source_chat_id = ?,
+        source_message_id = ?,
+        updated_at = ?
+    WHERE platform = ?
+      AND scope_type = ?
+      AND scope_id = ?
+      AND chat_scope = ?
+      AND note_key = ?
+      AND importance > 0
+      AND source_user_id = ?
+      AND ? >= updated_at
+"""
 
 
-@dataclass(frozen=True, slots=True)
-class _MemoryBucket:
+class _MemoryBucket(NamedTuple):
     platform: str
     scope_type: str
     scope_id: str
     chat_scope: str
 
-    def sql_params(self) -> tuple[str, str, str, str]:
-        return (self.platform, self.scope_type, self.scope_id, self.chat_scope)
-
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedScope:
-    platform: str
     chat_key: str
     user_id: str
     user: _MemoryBucket | None
     chat: _MemoryBucket
-
-    def bucket_for(self, scope: str) -> _MemoryBucket | None:
-        if scope == "user":
-            return self.user
-        if scope == "chat":
-            return self.chat
-        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +175,6 @@ def _resolve_scope(msg: UnifiedMessage) -> _ResolvedScope | None:
     user_bucket = _MemoryBucket(platform, "user", user_id, chat_key if is_dm else "") if user_id else None
     chat_bucket = _MemoryBucket(platform, "chat", chat_key, chat_key)
     return _ResolvedScope(
-        platform=platform,
         chat_key=chat_key,
         user_id=user_id,
         user=user_bucket,
@@ -215,14 +221,15 @@ def _parse_write(args: dict[str, Any]) -> tuple[dict[str, Any] | None, str | Non
 def _query_bucket(
     db: sqlite3.Connection, bucket: _MemoryBucket | None, limit: int, query: str | None = None
 ) -> tuple[list[_LearnedNote], bool]:
-    if bucket is None or not bucket.scope_id or limit < 0:
+    if bucket is None or not limit:
         return [], False
-    filter_sql = " AND (instr(lower(note_key), ?) > 0 OR instr(lower(value), ?) > 0)" if query else ""
-    params: list[Any] = [
-        *bucket.sql_params(),
-        *([query.lower(), query.lower()] if query else []),
-        limit + 1,
-    ]
+    filter_sql = ""
+    params: list[Any] = list(bucket)
+    if query:
+        db.create_function("casefold", 1, str.casefold, deterministic=True)
+        filter_sql = " AND (instr(note_key, ?) > 0 OR instr(casefold(value), ?) > 0)"
+        params.extend([query.casefold()] * 2)
+    params.append(limit + 1)
     rows = db.execute(
         f"SELECT note_key, importance, value FROM learned_memories "
         f"WHERE platform=? AND scope_type=? AND scope_id=? AND chat_scope=? AND importance>0{filter_sql} "
@@ -240,37 +247,41 @@ def _query_bucket(
     return notes, len(rows) > limit
 
 
-def _fit_section(header: str, notes: Sequence[_LearnedNote], budget: int) -> tuple[list[str], bool]:
-    if not notes or budget <= len(header):
-        return [], bool(notes)
-    lines, used = [header], len(header)
-    for note in notes:
-        line = f"- [{note.importance}] {note.key}: {note.value}"
-        if used + 1 + len(line) > budget:
-            return (lines, True) if len(lines) > 1 else ([], True)
-        lines.append(line)
-        used += 1 + len(line)
-    return lines, False
+def _ranked_notes(
+    resolved: _ResolvedScope, user_limit: int, chat_limit: int, query: str | None = None
+) -> tuple[list[tuple[str, _LearnedNote]], bool]:
+    with get_archive().connect() as db:
+        users, more_users = _query_bucket(db, resolved.user, user_limit, query)
+        chats, more_chats = _query_bucket(db, resolved.chat, chat_limit, query)
+    # Interleave before the stable sort so equal-priority notes share the budget.
+    ranked = []
+    for user, chat in zip_longest(users, chats):
+        if user:
+            ranked.append(("user", user))
+        if chat:
+            ranked.append(("chat", chat))
+    ranked.sort(key=lambda pair: IMPORTANCES[pair[1].importance], reverse=True)
+    return ranked, more_users or more_chats
 
 
 def _load_context_sync(msg: UnifiedMessage) -> str:
     resolved = _resolve_scope(msg)
     if resolved is None:
         return ""
-    with get_archive().connect() as db:
-        user_notes, has_more_user = _query_bucket(db, resolved.user, MAX_AUTO_USER_NOTES)
-        chat_notes, has_more_chat = _query_bucket(db, resolved.chat, MAX_AUTO_CHAT_NOTES)
-    if not user_notes and not chat_notes:
+    ranked, more = _ranked_notes(resolved, MAX_AUTO_USER_NOTES, MAX_AUTO_CHAT_NOTES)
+    if not ranked:
         return ""
-    usable_chars = MAX_AUTO_CONTEXT_CHARS - len(_HEADER) - len(_MORE_HINT) - 2
-    user_budget = int(usable_chars * 0.6) if (user_notes and chat_notes) else usable_chars
-    user_lines, user_trimmed = _fit_section("About current speaker:", user_notes, user_budget)
-    chat_budget = usable_chars - (len("\n".join(user_lines)) + 1 if user_lines else 0)
-    chat_lines, chat_trimmed = _fit_section("About this chat:", chat_notes, chat_budget)
-    if not user_lines and not chat_lines:
-        return ""
-    lines = [_HEADER, *user_lines, *chat_lines]
-    if has_more_user or has_more_chat or user_trimmed or chat_trimmed:
+
+    lines = [_HEADER]
+    remaining = MAX_AUTO_CONTEXT_CHARS - len(_HEADER) - len(_MORE_HINT) - 1
+    for scope, note in ranked:
+        label = "Speaker" if scope == "user" else "Chat"
+        line = f"{label} - [{note.importance}] {note.key}: {note.value}"
+        if len(line) + 1 > remaining:
+            break
+        lines.append(line)
+        remaining -= len(line) + 1
+    if more or len(lines) - 1 < len(ranked):
         lines.append(_MORE_HINT)
     return "\n".join(lines)
 
@@ -285,38 +296,41 @@ async def load_learned_memory_context(msg: UnifiedMessage) -> str:
 
 
 def _list_notes_sync(resolved: _ResolvedScope, scope: str | None, query: str | None) -> str:
+    ranked, more = _ranked_notes(
+        resolved,
+        user_limit=0 if scope == "chat" else MAX_LIST_RESULTS,
+        chat_limit=0 if scope == "user" else MAX_LIST_RESULTS,
+        query=query,
+    )
     found: dict[str, list[dict[str, str]]] = {"user": [], "chat": []}
-    remaining = MAX_LIST_RESULTS
-    truncated = False
-    with get_archive().connect() as db:
-        for scope_name in SCOPES:
-            if scope not in (None, scope_name):
-                continue
-            notes, has_more = _query_bucket(db, resolved.bucket_for(scope_name), remaining, query)
-            remaining -= len(notes)
-            truncated = truncated or has_more
-            found[scope_name].extend(
-                {"key": note.key, "importance": note.importance, "value": note.value} for note in notes
-            )
+    for name, note in ranked[:MAX_LIST_RESULTS]:
+        found[name].append({"key": note.key, "importance": note.importance, "value": note.value})
     return _json_payload(
         status="ok",
         action="list",
         user_notes=found["user"],
         chat_notes=found["chat"],
-        truncated=truncated,
+        truncated=more or len(ranked) > MAX_LIST_RESULTS,
     )
+
+
+def _lookup_note_meta_sync(bucket: _MemoryBucket, key: str) -> tuple[int, str] | None:
+    with get_archive().connect() as db:
+        row = db.execute(
+            "SELECT importance, source_user_id FROM learned_memories "
+            "WHERE platform=? AND scope_type=? AND scope_id=? AND chat_scope=? AND note_key=? AND importance>0",
+            (*bucket, key),
+        ).fetchone()
+    return (int(row[0]), str(row[1])) if row is not None else None
 
 
 async def stage_memory_update(
     msg: UnifiedMessage, args: dict[str, Any]
 ) -> tuple[str, dict[str, Any] | None, str]:
     """Validate an update_memory tool call and either list notes or stage a pending write."""
-    if not is_eligible_author(msg):
-        return (
-            _json_payload(status="rejected", error="Memory updates require a non-anonymous user."),
-            None,
-            "rejected",
-        )
+    resolved = _resolve_scope(msg)
+    if resolved is None or resolved.user is None:
+        return _json_payload(status="rejected", error="Missing chat or speaker identity."), None, "rejected"
     if args.get("action") == "list":
         scope, query = args.get("scope"), args.get("query")
         if scope is not None and scope not in SCOPES:
@@ -325,9 +339,6 @@ async def stage_memory_update(
             not isinstance(query, str) or not 1 <= len(query.strip()) <= MAX_QUERY_CHARS
         ):
             return f"query must be 1-{MAX_QUERY_CHARS} chars.", None, "invalid_args"
-        resolved = _resolve_scope(msg)
-        if resolved is None:
-            return "Unable to resolve memory scope.", None, "rejected"
         try:
             clean_query = query.strip() if isinstance(query, str) else None
             return await asyncio.to_thread(_list_notes_sync, resolved, scope, clean_query), None, "ok"
@@ -338,17 +349,28 @@ async def stage_memory_update(
     pending, error = _parse_write(args)
     if error or pending is None:
         return error or "Invalid update_memory arguments.", None, "invalid_args"
-    resolved = _resolve_scope(msg)
-    if resolved is None or resolved.bucket_for(pending["scope"]) is None:
-        return "Unable to resolve memory scope.", None, "rejected"
+    bucket = resolved.user if pending["scope"] == "user" else resolved.chat
+    try:
+        existing = await asyncio.to_thread(_lookup_note_meta_sync, bucket, pending["key"])
+    except Exception as error:
+        logger.warning("Learned memory lookup failed (%s)", type(error).__name__)
+        return _json_payload(status="error", error="Learned memory unavailable."), None, "error"
+    if existing:
+        rank, owner = existing
+        if owner != resolved.user_id:
+            reason = "Only the original author can change or forget this chat note."
+            return _json_payload(status="rejected", error=reason), None, "rejected"
+        if pending["action"] == "remember" and IMPORTANCES[pending["importance"]] < rank:
+            if args.get("importance") is not None:
+                reason = f"Cannot downgrade an existing {IMPORTANCE_NAMES[rank]} note."
+                return _json_payload(status="rejected", error=reason), None, "rejected"
+            pending["importance"] = IMPORTANCE_NAMES[rank]
     pending["staged_at"] = time.time_ns()
     reply = {field: pending[field] for field in ("action", "scope", "key", "importance") if field in pending}
     return _json_payload(status="staged", **reply), pending, "ok"
 
 
 def _commit_sync(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
-    if not actions or not is_eligible_author(msg):
-        return 0
     resolved = _resolve_scope(msg)
     if resolved is None or resolved.user is None:
         return 0
@@ -363,14 +385,26 @@ def _commit_sync(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
             parsed, error = _parse_write(raw)
             if error or parsed is None:
                 continue
-            bucket = resolved.bucket_for(parsed["scope"])
-            if bucket is None:
-                continue
+            bucket = resolved.user if parsed["scope"] == "user" else resolved.chat
             raw_timestamp = raw.get("staged_at")
             timestamp_ns = raw_timestamp if type(raw_timestamp) is int and raw_timestamp > 0 else now_ns + idx
+            if parsed["action"] == "forget" and parsed["scope"] == "chat":
+                applied += db.execute(
+                    _FORGET_CHAT_SQL,
+                    (
+                        resolved.chat_key,
+                        message_id,
+                        timestamp_ns,
+                        *bucket,
+                        parsed["key"],
+                        resolved.user_id,
+                        timestamp_ns,
+                    ),
+                ).rowcount
+                continue
             importance = 0 if parsed["action"] == "forget" else IMPORTANCES[parsed["importance"]]
             row = (
-                *bucket.sql_params(),
+                *bucket,
                 parsed["key"],
                 importance,
                 parsed.get("value", ""),
