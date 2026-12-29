@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import time
 import uuid
 from datetime import datetime
@@ -8,6 +9,19 @@ from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.db import Memory, get_archive
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import normalize_memory_name
+
+_RETRY_DELAYS = (0.25, 1.0)
+_retry_sleep = asyncio.sleep
+_SQLITE_LOCK_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+_SQLITE_LOCK_MESSAGES = ("database is locked", "database table is locked", "database is busy")
+
+
+def _is_sqlite_lock_error(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in _SQLITE_LOCK_CODES
+    message = str(error).lower()
+    return any(reason in message for reason in _SQLITE_LOCK_MESSAGES)
 
 
 async def save_memory(
@@ -91,7 +105,29 @@ async def save_memory(
     # do not flatten vector separation; time and chat are filtered via metadata.
     searchable_text = f"passage: User ({speaker}) said: {prompt}\nBot replied: {response}"
     record = Memory(mem_id, memory_text, meta, searchable_text)
-    await asyncio.to_thread(get_archive().insert, [record])
+    for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
+        try:
+            await asyncio.to_thread(get_archive().insert, [record])
+            break
+        except sqlite3.OperationalError as error:
+            if delay is None or not _is_sqlite_lock_error(error):
+                raise
+            delay_ms = round(delay * 1_000)
+            logger.warning(
+                "Retrying memory save after %s (attempt=%d delay_ms=%d)",
+                type(error).__name__,
+                attempt,
+                delay_ms,
+                extra={
+                    "event_name": "memory.save_retry",
+                    "event_fields": {
+                        "error_type": type(error).__name__,
+                        "attempt": attempt,
+                        "delay_ms": delay_ms,
+                    },
+                },
+            )
+            await _retry_sleep(delay)
     wake_indexer()
     duration_ms = round((time.monotonic() - started) * 1000)
     logger.info(
