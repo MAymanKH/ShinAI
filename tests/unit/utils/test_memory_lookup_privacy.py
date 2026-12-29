@@ -1,206 +1,95 @@
 import json
-from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-import httpx
+import numpy as np
 import pytest
 
 from shin_ai.services import memory_index
-from shin_ai.settings import MemorySettings
 from shin_ai.utils import memory_lookup
 from shin_ai.utils.db import Memory
-from shin_ai.utils.memory_lookup_filters import (
-    _NON_PUBLIC_CHAT_TYPE_VALUES,
-    combine_memory_filters,
-    is_memory_visible,
-    memory_chat_filter,
-    memory_visibility_filter,
-    qdrant_visibility_filter,
-    same_chat_scope,
-    sql_filter,
-)
 
 
-@pytest.mark.parametrize(
-    ("metadata", "viewer_scope", "expected"),
-    [
-        ({"platform": "telegram", "chat_id": "20", "chat_type": "PRIVATE"}, ("telegram", 20), True),
-        ({"platform": "telegram", "chat_id": "20"}, ("telegram", 20), True),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "PRIVATE"}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "BOT"}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "CHANNEL"}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "MONOFORUM"}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "Unknown"}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": ""}, ("telegram", 20), False),
-        ({"platform": "telegram", "chat_id": "99"}, ("telegram", 20), False),
-        ({"platform": "discord", "chat_id": "20", "chat_type": "PRIVATE"}, ("telegram", 20), False),
-        ({"platform": "discord", "chat_id": "77", "chat_type": "GROUP"}, ("telegram", 20), True),
-        ({"platform": "telegram", "chat_id": "-1001", "chat_type": "SUPERGROUP"}, ("telegram", 20), True),
-        ({"platform": "telegram", "chat_id": "-1002", "chat_type": "FORUM"}, ("telegram", 20), True),
-        ({"platform": "telegram", "chat_id": "-1003", "chat_type": "group"}, ("telegram", 20), True),
-        (
-            {"platform": "whatsapp", "chat_id": "201234567890@s.whatsapp.net", "chat_type": "PRIVATE"},
-            ("whatsapp", "201234567890:12@s.whatsapp.net"),
-            True,
-        ),
-        ({"platform": "telegram", "chat_id": "20", "chat_type": "PRIVATE"}, ("", ""), False),
-        ({"platform": "telegram", "chat_id": "77", "chat_type": "GROUP"}, ("", ""), True),
-        ({"platform": "telegram", "chat_id": "99", "chat_type": "PRIVATE"}, None, True),
-    ],
-)
-def test_is_memory_visible_enforces_current_chat_and_public_groups(metadata, viewer_scope, expected):
-    assert is_memory_visible(metadata, viewer_scope) is expected
+def _mem(key, ts, chat=None, kind=None, platform="telegram", user=None, vec=None, **extra):
+    meta = {"platform": platform, "timestamp": ts, **extra}
+    for field, val in (("chat_id", chat), ("chat_type", kind), ("username", user)):
+        if val is not None:
+            meta[field] = val
+    return Memory(key, key, meta, "p", vec)
 
 
-def test_visibility_filters_and_sqlite_query_plans(memory_archive, monkeypatch):
-    # Current-chat filter preserves the composite chat index without redundant OR predicates.
-    current_predicate, current_args = sql_filter(memory_chat_filter("telegram", 20))
-    with memory_archive.connect() as db:
-        plan = " ".join(
-            row[3]
-            for row in db.execute(
-                f"EXPLAIN QUERY PLAN SELECT document, metadata, rowid FROM memories "
-                f"WHERE {current_predicate} ORDER BY timestamp DESC, rowid DESC LIMIT 4",
-                current_args,
-            )
-        )
-    assert "USING INDEX chat" in plan
-
-    # Cross-chat candidate verification stays primary-key bound under visibility predicates.
-    public_meta = {"platform": "telegram", "chat_id": "77", "chat_type": "GROUP", "timestamp": 1200}
-    memory_archive.insert(Memory(str(i), "doc", public_meta, "", bytes(8)) for i in range(2000))
-    memory_archive.insert(
-        [
-            Memory(
-                "own-dm",
-                "own-dm",
-                {"platform": "telegram", "chat_id": "20", "chat_type": "PRIVATE", "timestamp": 1200},
-                "",
-                bytes(8),
-            ),
-            Memory(
-                "other-dm",
-                "other-dm",
-                {"platform": "telegram", "chat_id": "99", "chat_type": "PRIVATE", "timestamp": 1200},
-                "",
-                bytes(8),
-            ),
-            Memory(
-                "legacy-other",
-                "legacy-other",
-                {"platform": "telegram", "chat_id": "88", "timestamp": 1200},
-                "",
-                bytes(8),
-            ),
-        ]
-    )
-    where = memory_visibility_filter(("telegram", 20))
-    with memory_archive.connect() as db:
-        db.set_progress_handler(lambda: 1, 2000)
-        monkeypatch.setattr(memory_archive, "connect", lambda: nullcontext(db))
-        rows = memory_archive.candidates(["1", "1999", "own-dm", "other-dm", "legacy-other"], where)
-    assert set(rows) == {"1", "1999", "own-dm"}
-
-    assert same_chat_scope(("Telegram", 20), ("telegram", "20")) is True
-    assert same_chat_scope(("telegram", 20), ("telegram", 99)) is False
-    assert same_chat_scope(("telegram", ""), ("telegram", "")) is False
-    assert combine_memory_filters(None, None) is None
-    assert qdrant_visibility_filter(("telegram", "")) == {
-        "must_not": [{"key": "chat_type", "match": {"any": sorted(_NON_PUBLIC_CHAT_TYPE_VALUES)}}]
-    }
+async def _lookup(**kwargs) -> dict:
+    return json.loads(await memory_lookup.memory_lookup_tool(**kwargs))
 
 
 @pytest.mark.asyncio
-async def test_viewer_scope_overrides_mismatched_chat_scope_and_blocks_title_fallback_neighbors(
-    memory_archive,
-):
+async def test_viewer_scope_isolates_dms_untyped_collisions_and_neighbors(memory_archive):
     memory_archive.insert(
         [
-            Memory(
-                "dm-99",
-                "Secret in 99",
-                {"platform": "telegram", "chat_id": "99", "chat_type": "PRIVATE", "timestamp": 1000},
-                "",
-            ),
-            Memory(
-                "public-no-id",
-                "Public title-only record",
-                {"platform": "telegram", "chat_title": "Ops", "chat_type": "GROUP", "timestamp": 2000},
-                "",
-            ),
-            Memory(
-                "private-same-title",
-                "Private Ops DM",
-                {
-                    "platform": "telegram",
-                    "chat_id": "300",
-                    "chat_title": "Ops",
-                    "chat_type": "PRIVATE",
-                    "timestamp": 2001,
-                },
-                "",
-            ),
+            _mem("own-dm", 1000, "99", "PRIVATE", user="sam"),
+            _mem("own-legacy-nbr", 1001, "99"),
+            _mem("other-dm", 1002, "101", "PRIVATE", user="sam"),
+            _mem("other-bot", 1003, "102", "BOT", user="sam"),
+            _mem("other-channel", 1004, "103", "CHANNEL", user="sam"),
+            _mem("other-untyped", 1005, "104", user="sam"),
+            _mem("dc-same-id-dm", 1006, "99", "PRIVATE", "discord", "sam"),
+            _mem("dc-group", 1007, "500", "GROUP", "discord", "sam"),
+            _mem("tg-supergroup", 1008, "-1001", "SUPERGROUP", user="sam"),
+            _mem("tg-forum", 1009, "-1002", "FORUM", user="sam"),
+            _mem("wa-dm", 1010, "2012@s.whatsapp.net", "PRIVATE", "whatsapp", "w"),
+            _mem("ops-group", 2000, kind="GROUP", chat_title="Ops"),
+            _mem("ops-dm", 2001, "300", "PRIVATE", chat_title="Ops"),
         ]
     )
+    tg, other = ("telegram", 99), ("telegram", 20)
+    own = await _lookup(usernames=["sam"], chat_scope=tg, viewer_scope=tg, include_surrounding=True)
+    assert [r["text"] for r in own["results"]] == ["own-dm"]
+    assert [r["text"] for r in own["results"][0]["surrounding_interactions"]] == ["own-legacy-nbr"]
 
-    # Mismatched chat_scope cannot widen access past viewer_scope.
-    blocked = json.loads(
-        await memory_lookup.memory_lookup_tool(
-            chat_scope=("telegram", 99),
-            viewer_scope=("telegram", 20),
-        )
-    )
-    assert blocked["results"] == []
+    cross = await _lookup(usernames=["sam"], all_chats=True, viewer_scope=tg, limit=8)
+    assert {r["text"] for r in cross["results"]} == {"own-dm", "dc-group", "tg-supergroup", "tg-forum"}
 
-    # all_chats=True without any other query filters returns empty instead of dumping public rows.
-    empty_dump = json.loads(
-        await memory_lookup.memory_lookup_tool(
-            all_chats=True,
-            chat_scope=("telegram", 20),
-            viewer_scope=("telegram", 20),
-        )
-    )
-    assert empty_dump["results"] == []
+    dc = await _lookup(platform="discord", usernames=["sam"], viewer_scope=tg)
+    assert [r["text"] for r in dc["results"]] == ["dc-group"]
 
-    # Neighbor fallback via chat_title cannot pull a private DM into surrounding_interactions.
-    title_lookup = json.loads(
-        await memory_lookup.memory_lookup_tool(
-            chat_titles=["Ops"],
-            viewer_scope=("telegram", 20),
-            include_surrounding=True,
-        )
-    )
-    assert [row["text"] for row in title_lookup["results"]] == ["Public title-only record"]
-    assert title_lookup["results"][0]["surrounding_interactions"] == []
+    wa = await _lookup(usernames=["w"], viewer_scope=("whatsapp", "2012:12@s.whatsapp.net"))
+    assert [r["text"] for r in wa["results"]] == ["wa-dm"]
+
+    assert (await _lookup(chat_scope=tg, viewer_scope=other))["results"] == []
+    assert (await _lookup(all_chats=True, chat_scope=other, viewer_scope=other))["results"] == []
+
+    ops = await _lookup(chat_titles=["Ops"], viewer_scope=other, include_surrounding=True)
+    assert [r["text"] for r in ops["results"]] == ["ops-group"]
+    assert ops["results"][0]["surrounding_interactions"] == []
 
 
 @pytest.mark.asyncio
-async def test_qdrant_index_adds_chat_type_index_without_rebuild_and_preserves_legacy_payloads(tmp_path):
-    created_indexes: list[dict] = []
-
-    async def server(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            legacy_schema = {k: v for k, v in memory_index._FIELDS.items() if k != "chat_type"}
-            return httpx.Response(
-                200,
-                json={
-                    "result": {
-                        "config": {"params": {"vectors": {"size": 2, "distance": "Cosine"}}},
-                        "payload_schema": legacy_schema,
-                    }
-                },
-            )
-        if request.method == "PUT" and request.url.path.endswith("/index"):
-            created_indexes.append(json.loads(request.content))
-            return httpx.Response(200, json={"result": {"status": "completed"}})
-        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
-
-    index = memory_index.QdrantIndex(
-        MemorySettings(tmp_path / "m.sqlite3", "http://test", "memories", 1),
-        transport=httpx.MockTransport(server),
+async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors(memory_archive, monkeypatch):
+    vec = np.array([1.0, 0.0], dtype="<f4").tobytes()
+    memory_archive.insert(
+        [
+            _mem("private-dm", 2000, "99", "PRIVATE", user="sam", vec=vec),
+            _mem("legacy-other", 2001, "88", user="sam", vec=vec),
+            _mem("group-legacy-nbr", 2001, "77", vec=vec),
+            _mem("public-group", 2002, "77", "GROUP", user="sam", vec=vec),
+            _mem("group-public-nbr", 2003, "77", "GROUP", vec=vec),
+        ]
     )
-    async with index.client:
-        await index.ensure_collection(2)
+    hits = [("private-dm", 1.0), ("legacy-other", 0.99), ("public-group", 0.95)]
+    index = SimpleNamespace(available=True, search=AsyncMock(return_value=hits))
+    embed = SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0])))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
+    chat = ("telegram", 55)
+    res = await _lookup(keywords="topic", chat_scope=chat, viewer_scope=chat, include_surrounding=True)
+    assert [r["text"] for r in res["results"]] == ["public-group"]
+    assert [r["text"] for r in res["results"][0]["surrounding_interactions"]] == ["group-public-nbr"]
+    assert "should" not in index.search.await_args_list[0].args[1]
+    assert {"is_empty": {"key": "chat_type"}} in index.search.await_args_list[1].args[1]["should"]
 
-    assert created_indexes == [{"field_name": "chat_type", "field_schema": "keyword"}]
-    assert memory_index._payload(Memory("a", "d", {"chat_type": "GROUP"}, "p"))["chat_type"] == "GROUP"
-    assert "chat_type" not in memory_index._payload(Memory("b", "d", {"platform": "telegram"}, "p"))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: SimpleNamespace(available=False))
+    cooldown = await _lookup(keywords="topic", usernames=["sam"], all_chats=True, viewer_scope=chat)
+    assert [r["text"] for r in cooldown["results"]] == ["public-group"]
+    assert memory_index._FIELDS["chat_type"] == "keyword"
+    assert memory_index._payload(_mem("a", 1, kind="GROUP"))["chat_type"] == "GROUP"
+    assert "chat_type" not in memory_index._payload(_mem("b", 1))

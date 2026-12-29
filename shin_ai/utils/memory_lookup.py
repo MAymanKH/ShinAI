@@ -17,12 +17,9 @@ from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
-    combine_memory_filters,
-    is_memory_visible,
+    matches_memory_filter,
     memory_chat_filter,
     memory_visibility_filter,
-    qdrant_visibility_filter,
-    same_chat_scope,
     sort_memory_rows_by_timestamp,
 )
 from shin_ai.utils.similarity import (
@@ -64,10 +61,10 @@ async def memory_lookup_tool(
 
     # Clamp limit
     limit = max(1, min(limit, 8))
-    effective_viewer_scope = viewer_scope if viewer_scope is not None else chat_scope
+    effective_viewer = viewer_scope if viewer_scope is not None else chat_scope
     effective_scope = None if all_chats else chat_scope
-    sqlite_visibility = memory_visibility_filter(effective_viewer_scope)
-    qdrant_visibility = qdrant_visibility_filter(effective_viewer_scope)
+    sqlite_visibility = memory_visibility_filter(effective_viewer)
+    qdrant_visibility = memory_visibility_filter(effective_viewer, include_untyped=True)
 
     try:
         base_filter = build_memory_where_filter(
@@ -77,39 +74,32 @@ async def memory_lookup_tool(
             time_start=time_start,
             time_end=time_end,
         )
-        scoped_filter = combine_memory_filters(
-            memory_chat_filter(*effective_scope) if effective_scope else None,
-            base_filter,
+        scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
+        scoped_filter = _and_filters(scope_filter, base_filter)
+        current_chat_confined = bool(
+            scope_filter and sqlite_visibility and scope_filter in sqlite_visibility.get("should", ())
         )
-        current_chat_confined = same_chat_scope(effective_scope, effective_viewer_scope)
 
         used_cross_chat_fallback = False
 
-        async def _run_lookup(
-            active_filter: dict | None,
-            *,
-            enforce_visibility: bool,
-        ) -> list[tuple[str, dict, int]]:
-            row_visibility = sqlite_visibility if enforce_visibility else None
-            vec_visibility = qdrant_visibility if enforce_visibility else None
+        async def _run_lookup(active_filter: dict | None, *, enforce: bool) -> list[tuple[str, dict, int]]:
+            row_filter = _and_filters(active_filter, sqlite_visibility) if enforce else active_filter
             if keywords:
+                vec_filter = _and_filters(active_filter, qdrant_visibility) if enforce else active_filter
                 return await _fetch_keyword_rows(
                     keywords,
-                    active_filter,
+                    row_filter,
                     limit,
-                    fallback_metadata=bool(usernames or chat_titles),
-                    sqlite_visibility=row_visibility,
-                    qdrant_visibility=vec_visibility,
+                    fallback_metadata=bool(active_filter and (usernames or chat_titles)),
+                    qdrant_filter=vec_filter,
+                    search_limit=limit * 6 if enforce and sqlite_visibility else limit * 3,
                 )
-            return await _fetch_metadata_rows(active_filter, limit, visibility=row_visibility)
+            return await _fetch_metadata_rows(row_filter, limit) if active_filter else []
 
-        rows = await _run_lookup(scoped_filter, enforce_visibility=not current_chat_confined)
+        rows = await _run_lookup(scoped_filter, enforce=not current_chat_confined)
         if not rows and effective_scope and ((keywords and keywords.strip()) or (usernames and base_filter)):
             used_cross_chat_fallback = True
-            rows = await _run_lookup(base_filter, enforce_visibility=True)
-
-        if effective_viewer_scope is not None:
-            rows = [row for row in rows if is_memory_visible(row[1], effective_viewer_scope)]
+            rows = await _run_lookup(base_filter, enforce=True)
 
         scope_label = (
             "cross_chat_fallback"
@@ -133,7 +123,7 @@ async def memory_lookup_tool(
                 logger.exception("Failed to fetch surrounding memories")
                 continue
             for neighbor_doc, neighbor_meta in neighbors:
-                if not is_memory_visible(neighbor_meta, effective_viewer_scope):
+                if sqlite_visibility and not matches_memory_filter(neighbor_meta, sqlite_visibility):
                     continue
                 if neighbor_doc in seen_text:
                     continue
@@ -179,6 +169,10 @@ async def memory_lookup_tool(
         return json.dumps({"error": f"Memory lookup failed: {e!s}"}, ensure_ascii=False)
 
 
+def _and_filters(left: dict | None, right: dict | None) -> dict | None:
+    return {"must": [left, right]} if left and right else (left or right)
+
+
 def _format_memory_result(doc: str, meta: dict) -> dict:
     return {
         "timestamp": meta.get("date_string", meta.get("timestamp", "Unknown")),
@@ -206,30 +200,19 @@ async def _fetch_keyword_rows(
     limit: int,
     *,
     fallback_metadata: bool = False,
-    sqlite_visibility: dict | None = None,
-    qdrant_visibility: dict | None = None,
+    qdrant_filter: dict | None = None,
+    search_limit: int | None = None,
 ) -> list[tuple[str, dict, int]]:
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
 
     normalized = " ".join((keywords or "").split())
     if not normalized:
-        return (
-            await _fetch_metadata_rows(where_filter, limit, visibility=sqlite_visibility)
-            if fallback_metadata
-            else []
-        )
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     archive = get_archive()
     dimension = await asyncio.to_thread(archive.indexed_dimension)
     if dimension is None:
-        return (
-            await _fetch_metadata_rows(where_filter, limit, visibility=sqlite_visibility)
-            if fallback_metadata
-            else []
-        )
-    qdrant_filter = combine_memory_filters(where_filter, qdrant_visibility)
-    sqlite_filter = combine_memory_filters(where_filter, sqlite_visibility)
-    search_limit = limit * 6 if sqlite_visibility is not None else limit * 3
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     index = get_index()
     try:
         if not index.available:
@@ -237,7 +220,9 @@ async def _fetch_keyword_rows(
         query = (await get_embedding_service().encode(f"query: {normalized}")).tolist()
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
-        hits = await index.search(query, qdrant_filter, search_limit)
+        hits = await index.search(
+            query, where_filter if qdrant_filter is None else qdrant_filter, search_limit or limit * 3
+        )
     except Exception as error:
         logger.warning(
             "Semantic recall unavailable (%s)",
@@ -246,33 +231,23 @@ async def _fetch_keyword_rows(
             extra={"event_name": "memory.search_unavailable"},
         )
         if fallback_metadata:
-            return await _fetch_metadata_rows(where_filter, limit, visibility=sqlite_visibility)
+            return await _fetch_metadata_rows(where_filter, limit)
         raise RuntimeError("Semantic memory temporarily unavailable") from None
     gate = get_settings().retrieval.lookup_max_distance
     ids = [key for key, score in hits if within_distance(score, gate)]
-    rows = await asyncio.to_thread(archive.candidates, ids, sqlite_filter) if ids else {}
+    rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
     candidates = [rows[key] for key in ids if key in rows]
     if not candidates:
-        return (
-            await _fetch_metadata_rows(where_filter, limit, visibility=sqlite_visibility)
-            if fallback_metadata
-            else []
-        )
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
     selected = await select_mmr_indices_async(query, matrix, limit)
     return sort_memory_rows_by_timestamp([candidates[i][:3] for i in selected])
 
 
-async def _fetch_metadata_rows(
-    where_filter: dict | None,
-    limit: int,
-    *,
-    visibility: dict | None = None,
-) -> list[tuple[str, dict, int]]:
+async def _fetch_metadata_rows(where_filter: dict | None, limit: int) -> list[tuple[str, dict, int]]:
     if not where_filter:
         return []
-    effective_filter = combine_memory_filters(where_filter, visibility)
-    return await asyncio.to_thread(get_archive().newest, effective_filter, limit)
+    return await asyncio.to_thread(get_archive().newest, where_filter, limit)
 
 
 # Tool schema (OpenAI function-calling format)
@@ -286,8 +261,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
             "Search the bot's long-term conversation memory with flexible filters "
             "(keywords, usernames, chat titles, platform, time range, or surrounding context). "
             "Use this when past conversations, people, or named groups matter and are not "
-            "already visible in <conversation>. Results are limited to the current chat and "
-            "public group chats."
+            "already visible in <conversation>. Results are limited to the current chat and public group chats."
         ),
         "parameters": {
             "type": "object",
@@ -346,10 +320,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                 },
                 "all_chats": {
                     "type": "boolean",
-                    "description": (
-                        "Set true to search across the current chat and public group chats on all "
-                        "platforms instead of preferring the current chat first."
-                    ),
+                    "description": "Set true to search across the current chat and public group chats on all platforms instead of preferring the current chat first.",
                 },
             },
             "required": [],
