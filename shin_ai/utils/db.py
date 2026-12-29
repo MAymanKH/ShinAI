@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -65,18 +65,21 @@ class MemoryArchive:
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             yield db
 
-    def _check_spec(self, db, dimension: int) -> None:
+    def _check_vectors(self, db, vectors: dict[str, bytes]) -> None:
+        dimension = len(next(iter(vectors.values()))) // 4
+        if not dimension or any(len(v) != dimension * 4 for v in vectors.values()):
+            raise ValueError("Inconsistent vector dimensions")
         spec = db.execute("SELECT model, dimension FROM embedding_spec").fetchone()
         if spec is None:
             db.execute("INSERT INTO embedding_spec VALUES (?,?)", (self.model, dimension))
         elif spec != (self.model, dimension):
             raise ValueError("Embedding model or dimension differs from the archive")
 
-    def insert(self, records: list[Memory]) -> int:
+    def insert(self, records: Iterable[Memory]) -> int:
         """Insert once, preserving the original record on repeated imports."""
         with self.connect() as db:
             count = 0
-            dimension = None
+            vectors = {}
             for record in records:
                 inserted = db.execute(
                     "INSERT INTO memories(id,document,metadata,passage) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -95,12 +98,10 @@ class MemoryArchive:
                         raise ValueError("Memory ID already belongs to a different exchange")
                 count += inserted
                 if inserted and record.vector is not None:
-                    if dimension is None:
-                        dimension = len(record.vector) // 4
-                        self._check_spec(db, dimension)
-                    if len(record.vector) != dimension * 4 or not dimension:
-                        raise ValueError("Inconsistent vector dimensions")
-                    db.execute("INSERT INTO vectors VALUES(?,?)", (record.id, record.vector))
+                    vectors[record.id] = record.vector
+            if vectors:
+                self._check_vectors(db, vectors)
+                db.executemany("INSERT INTO vectors VALUES(?,?)", vectors.items())
             return count
 
     def pending(self, limit: int) -> list[Memory]:
@@ -116,10 +117,7 @@ class MemoryArchive:
     def cache_vectors(self, vectors: dict[str, bytes]) -> None:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            dimension = len(next(iter(vectors.values()))) // 4
-            self._check_spec(db, dimension)
-            if not dimension or any(len(v) != dimension * 4 for v in vectors.values()):
-                raise ValueError("Inconsistent vector dimensions")
+            self._check_vectors(db, vectors)
             db.executemany("INSERT OR IGNORE INTO vectors VALUES(?,?)", vectors.items())
 
     def acknowledge(self, ids: list[str]) -> None:

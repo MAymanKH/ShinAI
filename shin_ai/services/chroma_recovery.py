@@ -51,6 +51,7 @@ class _LevelZero:
         forward, reverse = meta["id_to_label"], meta["label_to_id"]
         if len(forward) != len(reverse) or any(reverse.get(v) != k for k, v in forward.items()):
             raise ValueError("Inconsistent HNSW label maps. Use --reembed-all.")
+        del meta, forward  # Release the full ID map before building the offset table.
         self.file = stack.enter_context((segment / "data_level0.bin").open("rb"))
         self.offsets = {}
         for i in range(count):
@@ -181,8 +182,7 @@ def import_chroma(root: Path, archive: MemoryArchive, *, dry_run=False, reembed_
         db.execute("BEGIN")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("Source SQLite quick_check failed")
-        for batch in batched(_recover(db, root, reembed_all, stack), 512):
-            records = list(batch)
+        for records in batched(_recover(db, root, reembed_all, stack), 512):
             stats["documents"] += len(records)
             recovered = sum(row.vector is not None for row in records)
             stats["recovered_vectors"] += recovered

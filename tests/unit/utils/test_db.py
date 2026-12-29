@@ -37,3 +37,17 @@ def test_filters_are_parameterized_and_match_aliases_and_time(memory_archive):
     assert [doc for doc, _, _ in memory_archive.newest(where, 5)] == ["test"]
     with pytest.raises(ValueError, match="Invalid memory field"):
         memory_archive.newest({"key": "x') OR 1 --", "match": {"value": "abc"}}, 1)
+
+
+def test_mixed_vector_dimensions_roll_back_the_whole_batch(memory_archive):
+    rows = [Memory("a", "first", {}, "", bytes(8)), Memory("b", "second", {}, "", bytes(4))]
+    with pytest.raises(ValueError, match="dimension"):
+        memory_archive.insert(rows)
+    assert memory_archive.status()["total"] == 0
+    assert memory_archive.indexed_dimension() is None
+
+    memory_archive.insert([Memory(row.id, row.document, {}, "") for row in rows])
+    with pytest.raises(ValueError, match="dimension"):
+        memory_archive.cache_vectors({row.id: row.vector for row in rows})
+    assert memory_archive.status()["vectors"] == 0
+    assert memory_archive.indexed_dimension() is None
