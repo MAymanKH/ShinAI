@@ -290,6 +290,30 @@ def _cosine_distance(value: Any, *, name: str, default: float) -> float:
     return parsed
 
 
+_QDRANT_URL_ERROR = "memory.qdrant_url must be an HTTP(S) endpoint without credentials or query."
+
+
+def _validate_qdrant_url(url: str) -> str:
+    try:
+        endpoint = urlsplit(url)
+        port = endpoint.port
+    except ValueError:
+        raise ValueError(_QDRANT_URL_ERROR) from None
+    if (
+        endpoint.scheme not in {"http", "https"}
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.password is not None
+        or "@" in endpoint.netloc
+        or (port is not None and not 1 <= port <= 65535)
+        or endpoint.netloc.endswith(":")
+        or endpoint.query
+        or endpoint.fragment
+    ):
+        raise ValueError(_QDRANT_URL_ERROR)
+    return url.rstrip("/")
+
+
 def _optional_string(value: Any) -> str | None:
     if value is None:
         return None
@@ -864,22 +888,15 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     database = _optional_string(memory_raw.get("database_path", "data/memories.sqlite3"))
     if not database or database == ":memory:":
         raise ValueError("memory.database_path must be a persistent SQLite file.")
-    url = os.environ.get("SHINAI_QDRANT_URL") or str(memory_raw.get("qdrant_url", "http://127.0.0.1:6333"))
-    endpoint = urlsplit(url)
-    if (
-        endpoint.scheme not in {"http", "https"}
-        or not endpoint.hostname
-        or endpoint.username
-        or endpoint.query
-        or endpoint.fragment
-    ):
-        raise ValueError("memory.qdrant_url must be an HTTP(S) endpoint without credentials or query.")
+    url = _validate_qdrant_url(
+        os.environ.get("SHINAI_QDRANT_URL") or str(memory_raw.get("qdrant_url", "http://127.0.0.1:6333"))
+    )
     collection = str(memory_raw.get("collection", "chat_memories"))
     if not re.fullmatch(r"[A-Za-z0-9_-]+", collection):
         raise ValueError("Invalid memory.collection name.")
     memory = MemorySettings(
         database_path=project_root / database,
-        qdrant_url=url.rstrip("/"),
+        qdrant_url=url,
         collection=collection,
         api_key=_optional_string(memory_raw.get("api_key")),
         timeout_seconds=_positive_float(

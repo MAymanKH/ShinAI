@@ -1,3 +1,5 @@
+import traceback
+
 import pytest
 
 from shin_ai import settings
@@ -239,3 +241,77 @@ def test_context_store_and_embedding_cpu_thread_settings() -> None:
         settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": 0}))
     with pytest.raises(ValueError, match=r"embedding\.cpu_threads"):
         settings.parse_settings(_minimal_raw_config(embedding={"cpu_threads": True}))
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        ("http://127.0.0.1:6333", "http://127.0.0.1:6333"),
+        ("http://127.0.0.1:6333/", "http://127.0.0.1:6333"),
+        ("https://qdrant.example.com", "https://qdrant.example.com"),
+        ("https://qdrant.example.com:6333/prefix/", "https://qdrant.example.com:6333/prefix"),
+        ("http://[::1]:6333", "http://[::1]:6333"),
+        ("http://[::1]", "http://[::1]"),
+        ("http://localhost:1", "http://localhost:1"),
+        ("http://localhost:65535", "http://localhost:65535"),
+    ],
+)
+def test_memory_qdrant_url_accepts_valid_endpoints(
+    monkeypatch: pytest.MonkeyPatch, raw_url: str, expected: str
+) -> None:
+    monkeypatch.delenv("SHINAI_QDRANT_URL", raising=False)
+    parsed = settings.parse_settings(_minimal_raw_config(memory={"qdrant_url": raw_url}))
+    assert parsed.memory.qdrant_url == expected
+
+
+@pytest.mark.parametrize(
+    ("bad_url", "secret"),
+    [
+        ("http://:supersecret@localhost", "supersecret"),
+        ("http://:supersecret@localhost:6333", "supersecret"),
+        ("http://:supersecret@localhost:nan", "supersecret"),
+        ("http://@localhost", None),
+        ("http://:@localhost", None),
+        ("http://alice@localhost", "alice"),
+        ("http://alice:@localhost", "alice"),
+        ("http://alice:supersecret@localhost:6333", "supersecret"),
+        ("http://alice:supersecret@[::1", "supersecret"),
+        ("http://localhost:nan", None),
+        ("http://localhost:supersecret", "supersecret"),
+        ("http://localhost:0", None),
+        ("http://localhost:-1", None),
+        ("http://localhost:65536", None),
+        ("http://localhost:+80", None),
+        ("http://localhost:80:80", None),
+        ("http://localhost:", None),
+        ("http://[::1]:", None),
+        ("http://[::1]:nan", None),
+        ("http://[::1]:0", None),
+        ("http://[::1]:65536", None),
+        ("ftp://localhost:6333", None),
+        ("http://localhost:6333?token=supersecret", "supersecret"),
+        ("http://localhost:6333#supersecret", "supersecret"),
+    ],
+)
+def test_memory_qdrant_url_rejects_userinfo_and_invalid_ports_without_leaking_credentials(
+    monkeypatch: pytest.MonkeyPatch, bad_url: str, secret: str | None
+) -> None:
+    monkeypatch.delenv("SHINAI_QDRANT_URL", raising=False)
+    with pytest.raises(ValueError, match=r"memory\.qdrant_url") as exc_info:
+        settings.parse_settings(_minimal_raw_config(memory={"qdrant_url": bad_url}))
+    rendered = "".join(traceback.format_exception(exc_info.value))
+    assert exc_info.value.__cause__ is None
+    if secret is not None:
+        assert secret not in str(exc_info.value)
+        assert secret not in rendered
+
+
+def test_memory_qdrant_url_env_override_is_validated_without_leaking_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SHINAI_QDRANT_URL", "http://:envsecret@localhost:nan")
+    with pytest.raises(ValueError, match=r"memory\.qdrant_url") as exc_info:
+        settings.parse_settings(_minimal_raw_config())
+    rendered = "".join(traceback.format_exception(exc_info.value))
+    assert "envsecret" not in str(exc_info.value)
+    assert "envsecret" not in rendered
