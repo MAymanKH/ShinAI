@@ -199,18 +199,27 @@ class MemoryArchive:
             return [(doc, json.loads(meta), rowid) for doc, meta, rowid in rows]
 
     def neighbors(
-        self, result: dict, timestamp: int | float | str | None, rowid: int
+        self,
+        metadata: dict,
+        rowid: int | float | str | None,
+        legacy_rowid: int | None = None,
     ) -> list[tuple[str, dict]]:
         """Return the preceding and following exchanges in this chat, within one day."""
-        epoch = parse_timestamp_epoch(timestamp)
+        if legacy_rowid is not None:
+            raw_timestamp, target_rowid = rowid, legacy_rowid
+        else:
+            raw_timestamp, target_rowid = metadata.get("timestamp"), rowid
+        epoch = parse_timestamp_epoch(raw_timestamp)
         if not epoch:
             return []
         clauses = []
-        if result["platform"] not in ("Unknown", "", None):
-            clauses.append(exact("platform", result["platform"]))
+        platform = metadata.get("platform")
+        if platform not in ("Unknown", "", None):
+            clauses.append(exact("platform", platform))
         for field in ("chat_id", "chat_title", "user_id"):
-            if result[field] and result[field] != "Unknown":
-                clauses.append(exact(field, result[field]))
+            value = metadata.get(field)
+            if value and value != "Unknown":
+                clauses.append(exact(field, value))
                 break
         else:
             return []
@@ -225,7 +234,7 @@ class MemoryArchive:
                         AND (timestamp,rowid) {op} (?,?)
                         ORDER BY timestamp {direction}, rowid {direction}
                         LIMIT 1""",
-                    [*args, lo, hi, epoch, rowid],
+                    [*args, lo, hi, epoch, target_rowid],
                 ).fetchone()
                 if row:
                     neighbors.append((row[0], json.loads(row[1])))

@@ -162,24 +162,9 @@ def _timestamp_sort_key(row: tuple[str, dict, int]) -> tuple[bool, int]:
     return (epoch is not None, epoch or 0)
 
 
-def sort_memory_results_by_timestamp(rows: list[tuple[str, dict, int]]) -> list[dict]:
-    """Keep the SQLite row ID for precise same-second context lookups."""
-    results = []
-    for doc, meta, rowid in sorted(rows, key=_timestamp_sort_key, reverse=True):
-        epoch = parse_timestamp_epoch(meta.get("timestamp"))
-        entry = {
-            "rowid": rowid,
-            "timestamp": meta.get("date_string", meta.get("timestamp", "Unknown")),
-            "timestamp_epoch": epoch or 0,
-            "platform": meta.get("platform", "Unknown"),
-            "username": meta.get("username", "Unknown"),
-            "user_id": meta.get("user_id", "Unknown"),
-            "chat_title": meta.get("chat_title", "Unknown"),
-            "chat_id": meta.get("chat_id", "Unknown"),
-            "text": doc,
-        }
-        results.append(entry)
-    return results
+def sort_memory_rows_by_timestamp(rows: list[tuple[str, dict, int]]) -> list[tuple[str, dict, int]]:
+    """Order raw archive rows newest-first while preserving tie order."""
+    return sorted(rows, key=_timestamp_sort_key, reverse=True)
 
 
 def build_filter_summary(

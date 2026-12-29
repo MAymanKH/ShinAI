@@ -11,7 +11,7 @@ from shin_ai.utils.db import Memory
 from shin_ai.utils.memory_lookup_filters import (
     build_memory_where_filter,
     memory_chat_filter,
-    sort_memory_results_by_timestamp,
+    sort_memory_rows_by_timestamp,
 )
 
 
@@ -52,7 +52,7 @@ async def test_cooldown_falls_back_to_name_without_embedding(memory_archive, mon
     assert "unavailable" in json.loads(await memory_lookup.memory_lookup_tool(keywords="query"))["error"]
 
 
-def test_sort_memory_results_by_timestamp_handles_mixed_types():
+def test_sort_memory_rows_by_timestamp_handles_mixed_types_and_edge_formatting():
     rows = [
         ("nine", {"timestamp": "9"}, 1),
         ("invalid", {"timestamp": "invalid"}, 2),
@@ -63,8 +63,8 @@ def test_sort_memory_results_by_timestamp_handles_mixed_types():
         ("twelve", {"timestamp": "12"}, 7),
         ("bool_ts", {"timestamp": True}, 8),
     ]
-    sorted_rows = sort_memory_results_by_timestamp(rows)
-    assert [row["text"] for row in sorted_rows] == [
+    sorted_rows = sort_memory_rows_by_timestamp(rows)
+    assert [doc for doc, _, _ in sorted_rows] == [
         "twelve",
         "eleven",
         "float_ts",
@@ -74,11 +74,11 @@ def test_sort_memory_results_by_timestamp_handles_mixed_types():
         "missing",
         "bool_ts",
     ]
-    assert [row["timestamp_epoch"] for row in sorted_rows] == [12, 11, 10, 9, 0, 0, 0, 0]
-    assert all(type(row["timestamp_epoch"]) is int for row in sorted_rows)
-    assert sorted_rows[0]["timestamp"] == "12"
-    assert sorted_rows[1]["timestamp"] == "1970-01-01 00:00:11 UTC"
-    assert sorted_rows[6]["timestamp"] == "Unknown"
+    formatted = [memory_lookup._format_memory_result(doc, meta) for doc, meta, _ in sorted_rows]
+    assert formatted[0]["timestamp"] == "12"
+    assert formatted[1]["timestamp"] == "1970-01-01 00:00:11 UTC"
+    assert formatted[6]["timestamp"] == "Unknown"
+    assert all("rowid" not in item and "timestamp_epoch" not in item for item in formatted)
 
 
 @pytest.mark.asyncio
@@ -192,3 +192,109 @@ def test_candidates_work_is_bounded_by_ids_while_rechecking_local_filters(memory
     # Driving from json_each performs O(len(ids)) PK probes (~30 callbacks),
     # whereas scanning 2,000 scoped chat rows exceeds 2,000 callbacks.
     assert ticks < 200
+
+
+@pytest.mark.asyncio
+async def test_neighbors_accepts_raw_metadata_and_lookup_preserves_public_shape(memory_archive):
+    long_primary = "P" * 750
+    long_neighbor = "N" * 560
+    memory_archive.insert(
+        [
+            Memory(
+                "third",
+                "third-match",
+                {"platform": "telegram", "chat_id": "20", "timestamp": 999},
+                "",
+            ),
+            Memory(
+                "first",
+                long_primary,
+                {"platform": "telegram", "chat_id": "20", "timestamp": 1000},
+                "",
+            ),
+            Memory(
+                "second",
+                "same-second-match",
+                {
+                    "platform": "telegram",
+                    "chat_id": "20",
+                    "timestamp": 1000,
+                    "date_string": "1970-01-01 00:16:40 UTC",
+                    "username": "sam",
+                    "user_id": "7",
+                    "chat_title": "Club",
+                },
+                "",
+            ),
+            Memory(
+                "after",
+                long_neighbor,
+                {"platform": "telegram", "chat_id": "20", "timestamp": 1001},
+                "",
+            ),
+            Memory(
+                "title-before",
+                "title-prev",
+                {"chat_title": "Ops", "timestamp": "2000"},
+                "",
+            ),
+            Memory(
+                "title-target",
+                "title-mid",
+                {"platform": "Unknown", "chat_id": "", "chat_title": "Ops", "timestamp": "2000"},
+                "",
+            ),
+            Memory(
+                "title-after",
+                "title-next",
+                {"chat_title": "Ops", "timestamp": 2001},
+                "",
+            ),
+        ]
+    )
+
+    title_rows = memory_archive.newest({"key": "chat_title", "match": {"value": "Ops"}}, 5)
+    target_meta, target_rowid = next((meta, rowid) for doc, meta, rowid in title_rows if doc == "title-mid")
+    assert [doc for doc, _ in memory_archive.neighbors(target_meta, target_rowid)] == [
+        "title-prev",
+        "title-next",
+    ]
+    assert memory_archive.neighbors({"platform": "telegram", "timestamp": 2000}, target_rowid) == []
+
+    payload = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            chat_scope=("telegram", 20),
+            time_end="1970-01-01T00:16:40Z",
+            limit=3,
+            include_surrounding=True,
+        )
+    )
+    results = payload["results"]
+    assert len(results) == 3
+
+    # Same-second rows preserve newest-rowid-first order from archive.newest.
+    assert results[0]["text"] == "same-second-match"
+    assert results[1]["text"] == long_primary[:700]
+    assert results[2]["text"] == "third-match"
+
+    expected_keys = {"timestamp", "platform", "username", "user_id", "chat_title", "chat_id", "text"}
+    assert set(results[0]) == expected_keys | {"surrounding_interactions"}
+    assert set(results[1]) == expected_keys | {"surrounding_interactions"}
+    assert set(results[2]) == expected_keys
+
+    # Missing fields fall back to "Unknown" at the formatting edge.
+    assert results[1]["timestamp"] == 1000
+    assert results[1]["username"] == "Unknown"
+    assert results[1]["user_id"] == "Unknown"
+    assert results[1]["chat_title"] == "Unknown"
+
+    # Full untruncated primary doc deduplicates against neighbors of adjacent results.
+    assert results[0]["surrounding_interactions"] == [
+        {
+            "timestamp": "Unknown",
+            "username": "Unknown",
+            "text": long_neighbor[:500],
+            "is_result_interaction": False,
+        }
+    ]
+    assert results[1]["surrounding_interactions"] == []

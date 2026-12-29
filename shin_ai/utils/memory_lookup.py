@@ -18,7 +18,7 @@ from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
     memory_chat_filter,
-    sort_memory_results_by_timestamp,
+    sort_memory_rows_by_timestamp,
 )
 from shin_ai.utils.similarity import (
     select_mmr_indices_async,
@@ -75,17 +75,17 @@ async def memory_lookup_tool(
 
         used_cross_chat_fallback = False
 
-        async def _run_lookup(active_filter: dict | None) -> list[dict]:
+        async def _run_lookup(active_filter: dict | None) -> list[tuple[str, dict, int]]:
             if keywords:
-                return await _lookup_with_keywords(
+                return await _fetch_keyword_rows(
                     keywords, active_filter, limit, fallback_metadata=bool(usernames or chat_titles)
                 )
-            return await _lookup_metadata_only(active_filter, limit)
+            return await _fetch_metadata_rows(active_filter, limit)
 
-        results = await _run_lookup(where_filter)
-        if not results and effective_scope and (keywords or usernames):
+        rows = await _run_lookup(where_filter)
+        if not rows and effective_scope and (keywords or usernames):
             used_cross_chat_fallback = True
-            results = await _run_lookup(base_filter)
+            rows = await _run_lookup(base_filter)
 
         scope_label = (
             "cross_chat_fallback"
@@ -94,31 +94,26 @@ async def memory_lookup_tool(
         )
         summary = build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
         active_filters = sorted(summary)
-        seen_text = {r["text"] for r in results}
+        seen_text = {doc for doc, _, _ in rows}
+        results = []
         surrounding_count = 0
-        for i, result in enumerate(results):
-            rowid = result.pop("rowid")
-            timestamp = result.pop("timestamp_epoch")
-            result["text"] = result["text"][:700]
+        for i, (doc, meta, rowid) in enumerate(rows):
+            result = _format_memory_result(doc, meta)
+            results.append(result)
             if not include_surrounding or i >= 2:
                 continue
             result["surrounding_interactions"] = []
             try:
-                neighbors = await asyncio.to_thread(get_archive().neighbors, result, timestamp, rowid)
+                neighbors = await asyncio.to_thread(get_archive().neighbors, meta, rowid)
             except Exception:
                 logger.exception("Failed to fetch surrounding memories")
                 continue
-            for doc, meta in neighbors:
-                if doc in seen_text:
+            for neighbor_doc, neighbor_meta in neighbors:
+                if neighbor_doc in seen_text:
                     continue
-                seen_text.add(doc)
+                seen_text.add(neighbor_doc)
                 result["surrounding_interactions"].append(
-                    {
-                        "timestamp": meta.get("date_string", "Unknown"),
-                        "username": meta.get("username", "Unknown"),
-                        "text": doc[:500],
-                        "is_result_interaction": False,
-                    }
+                    _format_surrounding_memory(neighbor_doc, neighbor_meta)
                 )
                 surrounding_count += 1
 
@@ -158,23 +153,44 @@ async def memory_lookup_tool(
         return json.dumps({"error": f"Memory lookup failed: {e!s}"}, ensure_ascii=False)
 
 
-async def _lookup_with_keywords(
+def _format_memory_result(doc: str, meta: dict) -> dict:
+    return {
+        "timestamp": meta.get("date_string", meta.get("timestamp", "Unknown")),
+        "platform": meta.get("platform", "Unknown"),
+        "username": meta.get("username", "Unknown"),
+        "user_id": meta.get("user_id", "Unknown"),
+        "chat_title": meta.get("chat_title", "Unknown"),
+        "chat_id": meta.get("chat_id", "Unknown"),
+        "text": doc[:700],
+    }
+
+
+def _format_surrounding_memory(doc: str, meta: dict) -> dict:
+    return {
+        "timestamp": meta.get("date_string", "Unknown"),
+        "username": meta.get("username", "Unknown"),
+        "text": doc[:500],
+        "is_result_interaction": False,
+    }
+
+
+async def _fetch_keyword_rows(
     keywords: str,
     where_filter: dict | None,
     limit: int,
     *,
     fallback_metadata: bool = False,
-) -> list[dict]:
+) -> list[tuple[str, dict, int]]:
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
 
     normalized = " ".join((keywords or "").split())
     if not normalized:
-        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     archive = get_archive()
     dimension = await asyncio.to_thread(archive.indexed_dimension)
     if dimension is None:
-        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     index = get_index()
     try:
         if not index.available:
@@ -191,24 +207,40 @@ async def _lookup_with_keywords(
             extra={"event_name": "memory.search_unavailable"},
         )
         if fallback_metadata:
-            return await _lookup_metadata_only(where_filter, limit)
+            return await _fetch_metadata_rows(where_filter, limit)
         raise RuntimeError("Semantic memory temporarily unavailable") from None
     gate = get_settings().retrieval.lookup_max_distance
     ids = [key for key, score in hits if within_distance(score, gate)]
     rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
     candidates = [rows[key] for key in ids if key in rows]
     if not candidates:
-        return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
+        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
     selected = await select_mmr_indices_async(query, matrix, limit)
-    return sort_memory_results_by_timestamp([candidates[i][:3] for i in selected])
+    return sort_memory_rows_by_timestamp([candidates[i][:3] for i in selected])
 
 
-async def _lookup_metadata_only(where_filter: dict | None, limit: int) -> list[dict]:
+async def _fetch_metadata_rows(where_filter: dict | None, limit: int) -> list[tuple[str, dict, int]]:
     if not where_filter:
         return []
     pairs = await asyncio.to_thread(get_archive().newest, where_filter, limit)
-    return sort_memory_results_by_timestamp(pairs)
+    return sort_memory_rows_by_timestamp(pairs)
+
+
+async def _lookup_with_keywords(
+    keywords: str,
+    where_filter: dict | None,
+    limit: int,
+    *,
+    fallback_metadata: bool = False,
+) -> list[dict]:
+    rows = await _fetch_keyword_rows(keywords, where_filter, limit, fallback_metadata=fallback_metadata)
+    return [_format_memory_result(doc, meta) for doc, meta, _ in rows]
+
+
+async def _lookup_metadata_only(where_filter: dict | None, limit: int) -> list[dict]:
+    rows = await _fetch_metadata_rows(where_filter, limit)
+    return [_format_memory_result(doc, meta) for doc, meta, _ in rows]
 
 
 # Tool schema (OpenAI function-calling format)
