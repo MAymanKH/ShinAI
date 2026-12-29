@@ -18,6 +18,7 @@ from shin_ai.utils.memory_lookup_filters import parse_timestamp_epoch
 _FIELDS = {
     "platform": "keyword",
     "chat_id": "keyword",
+    "chat_type": "keyword",
     "username": "keyword",
     "username_normalized": "keyword",
     "display_name_normalized": "keyword",
