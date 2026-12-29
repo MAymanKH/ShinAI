@@ -25,24 +25,12 @@ from shin_ai.utils.chat_identity import normalize_thread_id
 from shin_ai.utils.logger_config import logger
 
 _TELEGRAM_MAX_GET_MESSAGES_IDS = 200
-# Native Telegram placeholder/system accounts: invalid 0, Telegram service (777000),
-# Channel_Bot (136817688), and GroupAnonymousBot (1087968824).
-_TELEGRAM_ANONYMOUS_USER_IDS = frozenset({0, 777000, 136817688, 1087968824})
+# Telegram service, Channel_Bot and GroupAnonymousBot use shared sender IDs.
+_TELEGRAM_SYSTEM_IDS = {777000, 136817688, 1087968824}
 
 
-def _is_anonymous_telegram_user_id(user_id: int | str | None) -> bool:
-    if user_id is None or isinstance(user_id, bool):
-        return True
-    if isinstance(user_id, int):
-        return user_id <= 0 or user_id in _TELEGRAM_ANONYMOUS_USER_IDS
-    raw = str(user_id).strip()
-    if not raw:
-        return True
-    try:
-        numeric_id = int(raw)
-    except ValueError:
-        return raw.startswith("-")
-    return numeric_id <= 0 or numeric_id in _TELEGRAM_ANONYMOUS_USER_IDS
+def _is_anonymous_telegram_user_id(user_id: int) -> bool:
+    return user_id <= 0 or user_id in _TELEGRAM_SYSTEM_IDS
 
 
 def _slice_utf16(text: str, offset: int, length: int) -> str:

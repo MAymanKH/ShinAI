@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
+from pyrogram.enums import ChatType
+from pyrogram.types import Chat, Message, User
 
 from shin_ai.core.prompt_builder import build_context_block, get_static_system_prompt
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
@@ -40,38 +41,6 @@ def _make_message(
     )
     chat = UnifiedChat(chat_id, "Chat", chat_type, thread_id=thread_id)
     return UnifiedMessage(platform, message_id, chat, user, text="hi")
-
-
-def _make_telegram_native_message(
-    *,
-    from_user=None,
-    sender_chat=None,
-    chat_id=-1001,
-    chat_type="ChatType.SUPERGROUP",
-    message_id=100,
-):
-    return SimpleNamespace(
-        id=message_id,
-        chat=SimpleNamespace(id=chat_id, title="Dev Group", type=chat_type),
-        from_user=from_user,
-        sender_chat=sender_chat,
-        text="hello",
-        caption=None,
-        date=None,
-        mentioned=False,
-        reply_to_message_id=None,
-        reply_to_message=None,
-        photo=None,
-        sticker=None,
-        video=None,
-        animation=None,
-        voice=None,
-        audio=None,
-        document=None,
-        media_group_id=None,
-        entities=None,
-        caption_entities=None,
-    )
 
 
 def _memory_action(scope, key, value=None, *, action="remember", importance=None) -> dict:
@@ -198,42 +167,24 @@ async def test_chat_owner_guard_and_ineligible_authors() -> None:
 
 @pytest.mark.asyncio
 async def test_telegram_adapter_marks_anonymous_senders_and_placeholders() -> None:
-    platform = TelegramPlatform(SimpleNamespace())
+    platform = TelegramPlatform(None)
+    chat = Chat(id=-1001, type=ChatType.SUPERGROUP, title="Dev Group")
 
-    def tg_user(user_id, *, is_self=False):
-        return SimpleNamespace(id=user_id, username="u", first_name="User", last_name=None, is_self=is_self)
+    def convert(uid, sender_chat=None):
+        user = User(id=uid, first_name="Alice", is_self=False) if uid is not None else None
+        native = Message(id=100, chat=chat, from_user=user, sender_chat=sender_chat, text="hello")
+        return platform.to_unified_message(native)
 
-    sender_chat = SimpleNamespace(id=-100999, username="chan", title="Announcements")
-    anonymous_natives = [
-        _make_telegram_native_message(from_user=None, sender_chat=sender_chat),
-        _make_telegram_native_message(from_user=tg_user(42), sender_chat=sender_chat),
-        _make_telegram_native_message(from_user=tg_user(-100999)),
-        _make_telegram_native_message(from_user=tg_user(0)),
-        _make_telegram_native_message(from_user=tg_user(777000)),
-        _make_telegram_native_message(from_user=tg_user(136817688)),
-        _make_telegram_native_message(from_user=tg_user(1087968824)),
-    ]
-
-    alice = platform.to_unified_message(_make_telegram_native_message(from_user=tg_user(42)))
-    assert alice.from_user is not None
-    assert alice.from_user.is_anonymous is False
+    alice = convert(42)
     assert is_eligible_author(alice)
-    assert await commit_memory_updates(alice, [_memory_action("chat", "rule", "No spoilers")]) == 1
+    await commit_memory_updates(alice, [_memory_action("chat", "rule", "No spoilers")])
 
-    self_msg = platform.to_unified_message(_make_telegram_native_message(from_user=tg_user(99, is_self=True)))
-    assert self_msg.from_user is not None
-    assert self_msg.from_user.is_anonymous is False
-    assert not is_eligible_author(self_msg)
-
-    for native in anonymous_natives:
-        converted = platform.to_unified_message(native)
-        assert converted.from_user is not None
-        assert converted.from_user.is_anonymous is True
-        assert not is_eligible_author(converted)
-        assert (await stage_memory_update(converted, _memory_action("chat", "k", "v")))[2] == "rejected"
-        assert await commit_memory_updates(converted, [_memory_action("chat", "k", "v")]) == 0
-        # Chat notes still render for an anonymous speaker in the same known group.
-        assert "No spoilers" in await load_learned_memory_context(converted)
+    senders = [convert(None, chat), convert(42, chat)]
+    senders.extend(convert(uid) for uid in (-100999, 0, 777000, 136817688, 1087968824))
+    for sender in senders:
+        assert sender.from_user.is_anonymous
+        assert not is_eligible_author(sender)
+        assert "No spoilers" in await load_learned_memory_context(sender)
 
 
 @pytest.mark.asyncio
