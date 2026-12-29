@@ -10,11 +10,14 @@ _MAX_TIMESTAMP_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
 
 def parse_timestamp_epoch(value: object) -> int | None:
     """Coerce an int, finite float, or integer string into a valid Unix epoch."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return None
-    try:
-        epoch = int(value)
-    except (ValueError, OverflowError):
+    if type(value) is int:  # Stored epochs are already integers. Exclude JSON booleans.
+        epoch = value
+    elif isinstance(value, (float, str)):
+        try:
+            epoch = int(value)
+        except (ValueError, OverflowError):
+            return None
+    else:
         return None
     return epoch if _MIN_TIMESTAMP_EPOCH <= epoch <= _MAX_TIMESTAMP_EPOCH else None
 
