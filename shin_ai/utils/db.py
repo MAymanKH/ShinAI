@@ -43,11 +43,9 @@ _TABLES = (
         scope_id TEXT NOT NULL,
         chat_scope TEXT NOT NULL,
         note_key TEXT NOT NULL,
-        category TEXT NOT NULL,
-        confidence TEXT NOT NULL,
+        importance INTEGER NOT NULL,
         value TEXT NOT NULL,
         source_chat_id TEXT NOT NULL,
-        source_chat_type TEXT NOT NULL,
         source_message_id TEXT NOT NULL,
         source_user_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -62,8 +60,8 @@ _INDEXES = (
         json_extract(metadata, '$.platform'), json_extract(metadata, '$.chat_id'),
         timestamp DESC
     )""",
-    """CREATE INDEX IF NOT EXISTS learned_memories_scope ON learned_memories(
-        platform, scope_type, scope_id, chat_scope, updated_at DESC
+    """CREATE INDEX IF NOT EXISTS learned_memories_rank ON learned_memories(
+        platform, scope_type, scope_id, chat_scope, importance DESC, updated_at DESC, note_key ASC
     )""",
 )
 
