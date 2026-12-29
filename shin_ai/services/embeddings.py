@@ -102,18 +102,6 @@ def _consume_shared_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
-def _combine_batch_results(chunks: list[Any]) -> Any:
-    if len(chunks) == 1:
-        return chunks[0]
-    if all(isinstance(chunk, list) for chunk in chunks):
-        return [item for chunk in chunks for item in chunk]
-    if all(isinstance(chunk, tuple) for chunk in chunks):
-        return tuple(item for chunk in chunks for item in chunk)
-    import numpy as np
-
-    return np.concatenate(chunks, axis=0)
-
-
 class EmbeddingService:
     """Loads one model and bounds native inference workspace concurrency."""
 
@@ -287,11 +275,13 @@ class EmbeddingService:
 
         # Re-acquire the priority limiter per inference batch so interactive queries
         # preempt long background batches without splitting downstream bulk writes.
-        chunks = []
-        for offset in range(0, len(texts), self.batch_size):
-            chunk = texts[offset : offset + self.batch_size]
-            chunks.append(await self.encode(chunk, priority=EMBEDDING_PRIORITY_BACKGROUND))
-        return _combine_batch_results(chunks)
+        chunks = [
+            await self.encode(texts[offset : offset + self.batch_size], priority=EMBEDDING_PRIORITY_BACKGROUND)
+            for offset in range(0, len(texts), self.batch_size)
+        ]
+        import numpy as np
+
+        return np.concatenate(chunks, axis=0)
 
     async def close(self) -> None:
         await self._limiter.close()

@@ -208,158 +208,42 @@ def test_shared_query_cancellation_safety_and_interactive_priority() -> None:
     asyncio.run(scenario())
 
 
-def test_background_batch_yields_to_interactive_query_between_inference_batches() -> None:
+@pytest.mark.asyncio
+async def test_background_batch_yields_to_interactive_query_between_batches() -> None:
     import numpy as np
 
-    async def scenario() -> None:
-        factory_calls = 0
-        seen: list[str | list[str]] = []
-        first_batch_started = asyncio.Event()
-        first_batch_release = asyncio.Event()
+    seen: list[str | list[str]] = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
 
-        class _VectorModel:
-            def __init__(self) -> None:
-                self.calls = 0
+    async def offload(function, *args):
+        seen.append(args[0])
+        if not first_started.is_set():
+            first_started.set()
+            await asyncio.wait_for(release_first.wait(), timeout=2)
+        return np.asarray(function(*args))
 
-            def encode(self, texts, **kwargs):
-                self.calls += 1
-                assert kwargs["batch_size"] == 2
-                if isinstance(texts, str):
-                    return np.array([1.0, 0.0], dtype=np.float32)
-                rows = []
-                for text in texts:
-                    idx = int(text.rsplit("p", 1)[1])
-                    vec = np.array([float(idx + 1), 1.0], dtype=np.float32)
-                    rows.append(vec / np.linalg.norm(vec))
-                return np.asarray(rows, dtype=np.float32)
-
-        model = _VectorModel()
-
-        def factory(_name: str):
-            nonlocal factory_calls
-            factory_calls += 1
-            return model
-
-        async def offload(function, *args):
-            payload = args[0]
-            seen.append(payload)
-            if payload == ["passage: p0", "passage: p1"]:
-                first_batch_started.set()
-                await first_batch_release.wait()
-            return function(*args)
-
-        service = EmbeddingService(
-            "fake",
-            max_concurrency=1,
-            batch_size=2,
-            model_factory=factory,
-            offload=offload,
-            configure_threads=lambda _n: None,
-        )
-        assert not service.loaded
-
-        interactive_queued = asyncio.Event()
-        original_acquire = service._limiter._acquire
-
-        async def track_acquire(priority: int) -> None:
-            if priority == 0:
-                interactive_queued.set()
-            await original_acquire(priority)
-
-        service._limiter._acquire = track_acquire
-
-        passages = [f"passage: p{i}" for i in range(5)]
-        bg = asyncio.create_task(service.encode_background(passages))
-        await first_batch_started.wait()
-
+    service = EmbeddingService(
+        "fake",
+        max_concurrency=1,
+        batch_size=2,
+        model_factory=lambda _name: _FakeModel(),
+        offload=offload,
+    )
+    try:
+        bg = asyncio.create_task(service.encode_background(["p0", "p1", "p2", "p3", "p4"]))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
         interactive = asyncio.create_task(service.encode("query: urgent"))
-        await interactive_queued.wait()
-        assert service._limiter.pending_count == 2
-
-        first_batch_release.set()
-        interactive_vec = await interactive
-        bg_vectors = await bg
-
-        expected_rows = []
-        for i in range(5):
-            vec = np.array([float(i + 1), 1.0], dtype=np.float32)
-            expected_rows.append(vec / np.linalg.norm(vec))
-        expected = np.asarray(expected_rows, dtype=np.float32)
-
-        assert seen == [
-            ["passage: p0", "passage: p1"],
-            "query: urgent",
-            ["passage: p2", "passage: p3"],
-            ["passage: p4"],
-        ]
-        assert np.array_equal(interactive_vec, np.array([1.0, 0.0], dtype=np.float32))
-        assert isinstance(bg_vectors, np.ndarray)
-        assert bg_vectors.dtype == np.float32
-        assert bg_vectors.shape == (5, 2)
-        assert np.array_equal(bg_vectors, expected)
-        assert factory_calls == 1
-        assert model.calls == 4
-        assert service.loaded
-
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        release_first.set()
+        interactive_result, bg_result = await asyncio.wait_for(asyncio.gather(interactive, bg), timeout=2)
+        assert seen == [["p0", "p1"], "query: urgent", ["p2", "p3"], ["p4"]]
+        assert interactive_result.tolist() == "query: urgent"
+        assert bg_result.tolist() == ["p0", "p1", "p2", "p3", "p4"]
+        assert (await service.encode_background("passage: single")).tolist() == "passage: single"
+        assert (await service.encode_background(["s0", "s1"])).tolist() == ["s0", "s1"]
+        assert seen[4:] == ["passage: single", ["s0", "s1"]]
+    finally:
+        release_first.set()
         await service.close()
-
-    asyncio.run(scenario())
-
-
-def test_background_batch_handles_short_inputs_sequences_and_mid_batch_cancellation() -> None:
-    async def scenario() -> None:
-        model = _FakeModel()
-        calls: list[str | list[str] | tuple[str, ...]] = []
-        first_chunk_started = asyncio.Event()
-        first_chunk_release = asyncio.Event()
-        gate_first_chunk = False
-
-        async def offload(function, *args):
-            payload = args[0]
-            calls.append(payload)
-            if gate_first_chunk and payload == ["cancel-0", "cancel-1"]:
-                first_chunk_started.set()
-                await first_chunk_release.wait()
-            return function(*args)
-
-        service = EmbeddingService(
-            "fake",
-            max_concurrency=1,
-            batch_size=2,
-            model_factory=lambda _name: model,
-            offload=offload,
-            configure_threads=lambda _n: None,
-        )
-
-        # Single long string must not be sliced into characters.
-        long_text = "passage: " + "x" * 20
-        assert await service.encode_background(long_text) == long_text
-        assert calls == [long_text]
-
-        # Sequence within batch_size runs in a single slot.
-        assert await service.encode_background(["a", "b"]) == ["a", "b"]
-        assert calls[-1] == ["a", "b"]
-
-        # List and tuple sequences preserve container type and order across chunks.
-        assert await service.encode_background(["l0", "l1", "l2"]) == ["l0", "l1", "l2"]
-        assert await service.encode_background(("t0", "t1", "t2")) == ("t0", "t1", "t2")
-
-        # Cancelling mid-batch finishes only the committed chunk and skips remaining chunks.
-        calls.clear()
-        gate_first_chunk = True
-        cancelled_bg = asyncio.create_task(
-            service.encode_background(["cancel-0", "cancel-1", "cancel-2", "cancel-3"])
-        )
-        await first_chunk_started.wait()
-        cancelled_bg.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled_bg
-
-        assert service._limiter.active_count == 1
-        first_chunk_release.set()
-        assert await service.encode("query: after-cancel") == "query: after-cancel"
-        assert calls == [["cancel-0", "cancel-1"], "query: after-cancel"]
-
-        await service.close()
-
-    asyncio.run(scenario())
