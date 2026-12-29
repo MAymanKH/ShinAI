@@ -16,6 +16,7 @@ from shin_ai.services.token_usage import load_token_usage
 from shin_ai.settings import get_settings
 from shin_ai.utils.db import get_archive
 from shin_ai.utils.logger_config import logger
+from shin_ai.utils.memory_lookup_filters import parse_timestamp_epoch
 
 PAGE_SIZE = 20
 MAX_RECENT_ACTIVITY = 100
@@ -117,7 +118,7 @@ def _compute_analytics_data():
                 elif username != "Unknown" and chat_key not in chat_label_by_id:
                     private_usernames_by_chat[chat_key][username] += 1
 
-            timestamp = _safe_int(meta.get("timestamp", 0), 0)
+            timestamp = parse_timestamp_epoch(meta.get("timestamp")) or 0
             if timestamp:
                 elapsed = current_time - timestamp
                 last_1h_interactions += elapsed <= 3600

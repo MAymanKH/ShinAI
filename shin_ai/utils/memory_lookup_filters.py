@@ -1,41 +1,22 @@
-import math
 import re
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.logger_config import logger
 
-_MIN_SQLITE_INT = -(1 << 63)
-_MAX_SQLITE_INT = (1 << 63) - 1
+_MIN_TIMESTAMP_EPOCH = -62135596800  # 0001-01-01T00:00:00Z
+_MAX_TIMESTAMP_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
 
 
 def parse_timestamp_epoch(value: object) -> int | None:
-    """Coerce a numeric or legacy string timestamp into a signed 64-bit Unix epoch."""
-    if value is None or isinstance(value, bool):
+    """Coerce an int, finite float, or integer string into a valid Unix epoch."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
-    if isinstance(value, int):
-        epoch = value
-    elif isinstance(value, float):
-        if not math.isfinite(value):
-            return None
+    try:
         epoch = int(value)
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text:
-            return None
-        try:
-            epoch = int(text)
-        except ValueError:
-            try:
-                number = float(text)
-            except ValueError:
-                return None
-            if not math.isfinite(number):
-                return None
-            epoch = int(number)
-    else:
+    except (ValueError, OverflowError):
         return None
-    return epoch if _MIN_SQLITE_INT <= epoch <= _MAX_SQLITE_INT else None
+    return epoch if _MIN_TIMESTAMP_EPOCH <= epoch <= _MAX_TIMESTAMP_EPOCH else None
 
 
 def sql_filter(condition: dict) -> tuple[str, list]:

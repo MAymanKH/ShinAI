@@ -8,6 +8,7 @@ from html import escape
 from io import BytesIO
 
 from shin_ai.services.token_usage import TokenUsageRecord
+from shin_ai.utils.memory_lookup_filters import parse_timestamp_epoch
 
 _DAY = timedelta(days=1)
 _DAYS = 30
@@ -262,11 +263,8 @@ def _value(meta: dict, key: str) -> str:
 
 
 def _time(meta: dict, as_of_ts: float) -> datetime | None:
-    try:
-        stamp = int(meta.get("timestamp", 0))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return datetime.fromtimestamp(stamp, UTC) if 0 < stamp <= as_of_ts else None
+    stamp = parse_timestamp_epoch(meta.get("timestamp"))
+    return datetime.fromtimestamp(stamp, UTC) if stamp and 0 < stamp <= as_of_ts else None
 
 
 def _chat_type(meta, platform, chat_id, user_id, guild_id):

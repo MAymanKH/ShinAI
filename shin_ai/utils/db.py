@@ -56,43 +56,28 @@ class MemoryArchive:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _is_initialized(db: sqlite3.Connection) -> bool:
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"memories", "vectors", "embedding_spec"}.issubset(tables):
-            return False
-        columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
-        if "timestamp" not in columns:
-            return False
-        indexes = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-        return {"pending", "recent", "chat"}.issubset(indexes)
+    def _has_timestamp_column(db: sqlite3.Connection) -> bool:
+        return any(row[1] == "timestamp" for row in db.execute("PRAGMA table_info(memories)"))
 
     @classmethod
     def _initialize(cls, db: sqlite3.Connection) -> None:
         db.execute("PRAGMA journal_mode=WAL")
-        if cls._is_initialized(db):
-            return
+        for statement in _TABLES:
+            db.execute(statement)
         with db:
-            db.execute("BEGIN IMMEDIATE")
-            for statement in _TABLES:
-                db.execute(statement)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
-            if "timestamp" not in columns:
-                db.execute("ALTER TABLE memories ADD COLUMN timestamp INTEGER")
-                last_rowid = 0
-                while batch := db.execute(
-                    "SELECT rowid, metadata FROM memories WHERE rowid > ? ORDER BY rowid LIMIT 1000",
-                    (last_rowid,),
-                ).fetchall():
-                    last_rowid = batch[-1][0]
-                    updates = [
-                        (epoch, rowid)
-                        for rowid, raw in batch
-                        if (epoch := parse_timestamp_epoch(orjson.loads(raw).get("timestamp"))) is not None
-                    ]
-                    if updates:
-                        db.executemany("UPDATE memories SET timestamp=? WHERE rowid=?", updates)
-                db.execute("DROP INDEX IF EXISTS recent")
-                db.execute("DROP INDEX IF EXISTS chat")
+            if not cls._has_timestamp_column(db):
+                db.execute("BEGIN IMMEDIATE")
+                # Another process may have upgraded the archive while we waited.
+                if not cls._has_timestamp_column(db):
+                    db.create_function(
+                        "_timestamp_epoch",
+                        1,
+                        lambda raw: parse_timestamp_epoch(orjson.loads(raw).get("timestamp")),
+                    )
+                    db.execute("ALTER TABLE memories ADD COLUMN timestamp INTEGER")
+                    db.execute("UPDATE memories SET timestamp = _timestamp_epoch(metadata)")
+                    db.execute("DROP INDEX IF EXISTS recent")
+                    db.execute("DROP INDEX IF EXISTS chat")
             for statement in _INDEXES:
                 db.execute(statement)
 
@@ -198,18 +183,9 @@ class MemoryArchive:
             )
             return [(doc, json.loads(meta), rowid) for doc, meta, rowid in rows]
 
-    def neighbors(
-        self,
-        metadata: dict,
-        rowid: int | float | str | None,
-        legacy_rowid: int | None = None,
-    ) -> list[tuple[str, dict]]:
+    def neighbors(self, metadata: dict, rowid: int) -> list[tuple[str, dict]]:
         """Return the preceding and following exchanges in this chat, within one day."""
-        if legacy_rowid is not None:
-            raw_timestamp, target_rowid = rowid, legacy_rowid
-        else:
-            raw_timestamp, target_rowid = metadata.get("timestamp"), rowid
-        epoch = parse_timestamp_epoch(raw_timestamp)
+        epoch = parse_timestamp_epoch(metadata.get("timestamp"))
         if not epoch:
             return []
         clauses = []
@@ -234,7 +210,7 @@ class MemoryArchive:
                         AND (timestamp,rowid) {op} (?,?)
                         ORDER BY timestamp {direction}, rowid {direction}
                         LIMIT 1""",
-                    [*args, lo, hi, epoch, target_rowid],
+                    [*args, lo, hi, epoch, rowid],
                 ).fetchone()
                 if row:
                     neighbors.append((row[0], json.loads(row[1])))
@@ -244,6 +220,7 @@ class MemoryArchive:
         if not ids:
             return {}
         predicate, args = sql_filter(where) if where else ("1", [])
+        # CROSS JOIN keeps the short list of IDs first, avoiding a scan of the whole chat.
         with self.connect() as db:
             rows = db.execute(
                 f"""SELECT m.id, m.document, m.metadata, m.rowid, v.vector
