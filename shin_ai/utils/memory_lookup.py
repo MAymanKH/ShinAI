@@ -17,10 +17,8 @@ from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
-    exact,
     memory_chat_filter,
     sort_memory_results_by_timestamp,
-    timestamp_bound,
 )
 from shin_ai.utils.similarity import (
     select_mmr_indices_async,
@@ -28,122 +26,6 @@ from shin_ai.utils.similarity import (
 )
 
 
-async def _batch_fetch_surrounding(
-    results: list[dict],
-    num_surrounding: int = 3,
-) -> None:
-    """Batch-fetch surrounding interactions by grouping same-chat results."""
-    if not results:
-        return
-
-    # Group results by (platform, chat) so we can do one query per group
-    groups: dict[tuple, list[dict]] = {}
-    for r in results:
-        key = (r.get("platform") or "", r.get("chat_id") or r.get("chat_title") or "")
-        if key not in groups:
-            groups[key] = []
-        groups[key].append(r)
-
-    tasks = []
-    max_queries = 5
-
-    for _key, group_results in groups.items():
-        if len(tasks) >= max_queries:
-            break
-
-        platform = group_results[0].get("platform")
-        chat_id = group_results[0].get("chat_id")
-        chat_title = group_results[0].get("chat_title")
-        user_id = group_results[0].get("user_id")
-
-        # Compute covering time range
-        epochs = [r.get("timestamp_epoch", 0) for r in group_results]
-        min_epoch = min(epochs)
-        max_epoch = max(epochs)
-
-        clauses = []
-        if platform and platform != "Unknown":
-            clauses.append(exact("platform", platform))
-        if chat_id and chat_id != "Unknown":
-            clauses.append(exact("chat_id", chat_id))
-        elif chat_title and chat_title != "Unknown":
-            clauses.append(exact("chat_title", chat_title))
-        elif user_id and user_id != "Unknown":
-            clauses.append(exact("user_id", user_id))
-
-        window = 86400
-        if min_epoch:
-            clauses.append(timestamp_bound("gte", min_epoch - window))
-        if max_epoch:
-            clauses.append(timestamp_bound("lte", max_epoch + window))
-
-        if clauses:
-            where_filter = clauses[0] if len(clauses) == 1 else {"must": clauses}
-            tasks.append(_fetch_context_chunk(where_filter, group_results, num_surrounding))
-
-    if tasks:
-        await asyncio.gather(*tasks)
-
-
-async def _fetch_context_chunk(
-    where_filter: dict,
-    results: list[dict],
-    num_surrounding: int,
-) -> None:
-    """Fetch surrounding context for a group of results sharing a chat."""
-    try:
-        pairs = await asyncio.to_thread(get_archive().newest, where_filter, 500)
-        candidates = []
-        for doc, meta in pairs:
-            if not meta:
-                continue
-            candidates.append(
-                {
-                    "timestamp": meta.get("timestamp", 0),
-                    "date_string": meta.get("date_string", "Unknown"),
-                    "username": meta.get("username", "Unknown"),
-                    "text": doc,
-                }
-            )
-
-        candidates.sort(key=lambda x: x["timestamp"])
-
-        for result in results:
-            target_ts = result.get("timestamp_epoch", 0)
-            if not target_ts or not candidates:
-                result["surrounding_interactions"] = []
-                continue
-
-            closest_idx = 0
-            min_diff = float("inf")
-            for i, cand in enumerate(candidates):
-                diff = abs(cand["timestamp"] - target_ts)
-                if diff < min_diff:
-                    min_diff = diff
-                    closest_idx = i
-
-            start_idx = max(0, closest_idx - num_surrounding)
-            end_idx = min(len(candidates), closest_idx + num_surrounding + 1)
-
-            surrounding = []
-            for i in range(start_idx, end_idx):
-                cand = candidates[i]
-                surrounding.append(
-                    {
-                        "timestamp": cand["date_string"],
-                        "username": cand["username"],
-                        "text": cand["text"],
-                        "is_result_interaction": (i == closest_idx),
-                    }
-                )
-            result["surrounding_interactions"] = surrounding
-    except Exception as e:
-        logger.error("Failed to fetch batch surrounding context: %s", e, exc_info=True)
-        for result in results:
-            result.setdefault("surrounding_interactions", [])
-
-
-# Core lookup function
 async def memory_lookup_tool(
     keywords: str | None = None,
     usernames: list[str] | None = None,
@@ -210,68 +92,42 @@ async def memory_lookup_tool(
             if used_cross_chat_fallback
             else ("current_chat" if effective_scope else "cross_chat")
         )
-        active_filters = sorted(
-            build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
-        )
-
-        if not results:
-            duration_ms = round((time.monotonic() - started) * 1_000)
-            logger.info(
-                "Memory lookup finished — mode=%s scope=%s results=0 duration_ms=%d filters=%s",
-                "keywords" if keywords else "metadata_only",
-                scope_label,
-                duration_ms,
-                ",".join(active_filters) or "none",
-                extra={
-                    "event_name": "memory.lookup",
-                    "event_fields": {
-                        "mode": "keywords" if keywords else "metadata_only",
-                        "scope": scope_label,
-                        "filters": active_filters,
-                        "result_count": 0,
-                        "surrounding_count": 0,
-                        "duration_ms": duration_ms,
-                    },
-                },
-            )
-            return json.dumps(
-                {
-                    "query_filters": build_filter_summary(
-                        keywords, usernames, chat_titles, platform, time_start, time_end
-                    ),
-                    "results": [],
-                    "message": "No memories matched the given filters.",
-                },
-                ensure_ascii=False,
-            )
-
-        if include_surrounding:
-            await _batch_fetch_surrounding(results[:2], num_surrounding=1)
+        summary = build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
+        active_filters = sorted(summary)
         seen_text = {r["text"] for r in results}
         surrounding_count = 0
-        for r in results:
-            r["text"] = r["text"][:700]
-            r.pop("timestamp_epoch", None)
-            if "surrounding_interactions" in r:
-                neighbors = []
-                for neighbor in r["surrounding_interactions"]:
-                    if neighbor["text"] not in seen_text:
-                        seen_text.add(neighbor["text"])
-                        neighbor["text"] = neighbor["text"][:500]
-                        neighbors.append(neighbor)
-                r["surrounding_interactions"] = neighbors
-                surrounding_count += len(neighbors)
+        for i, result in enumerate(results):
+            rowid = result.pop("rowid")
+            timestamp = result.pop("timestamp_epoch")
+            result["text"] = result["text"][:700]
+            if not include_surrounding or i >= 2:
+                continue
+            result["surrounding_interactions"] = []
+            try:
+                neighbors = await asyncio.to_thread(get_archive().neighbors, result, timestamp, rowid)
+            except Exception:
+                logger.exception("Failed to fetch surrounding memories")
+                continue
+            for doc, meta in neighbors:
+                if doc in seen_text:
+                    continue
+                seen_text.add(doc)
+                result["surrounding_interactions"].append(
+                    {
+                        "timestamp": meta.get("date_string", "Unknown"),
+                        "username": meta.get("username", "Unknown"),
+                        "text": doc[:500],
+                        "is_result_interaction": False,
+                    }
+                )
+                surrounding_count += 1
 
-        payload = json.dumps(
-            {
-                "query_filters": build_filter_summary(
-                    keywords, usernames, chat_titles, platform, time_start, time_end
-                ),
-                "count": len(results),
-                "results": results,
-            },
-            ensure_ascii=False,
-        )
+        response = {"query_filters": summary, "results": results}
+        if results:
+            response["count"] = len(results)
+        else:
+            response["message"] = "No memories matched the given filters."
+        payload = json.dumps(response, ensure_ascii=False)
         duration_ms = round((time.monotonic() - started) * 1_000)
         logger.info(
             "Memory lookup finished — mode=%s scope=%s results=%d neighbors=%d chars=%d duration_ms=%d filters=%s",
@@ -343,9 +199,9 @@ async def _lookup_with_keywords(
     candidates = [rows[key] for key in ids if key in rows]
     if not candidates:
         return await _lookup_metadata_only(where_filter, limit) if fallback_metadata else []
-    matrix = np.array([np.frombuffer(row[2], dtype="<f4") for row in candidates])
+    matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
     selected = await select_mmr_indices_async(query, matrix, limit)
-    return sort_memory_results_by_timestamp([candidates[i][:2] for i in selected])
+    return sort_memory_results_by_timestamp([candidates[i][:3] for i in selected])
 
 
 async def _lookup_metadata_only(where_filter: dict | None, limit: int) -> list[dict]:

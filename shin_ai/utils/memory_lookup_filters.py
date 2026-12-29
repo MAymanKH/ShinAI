@@ -122,19 +122,12 @@ def build_memory_where_filter(
     return None
 
 
-def sort_memory_results_by_timestamp(pairs: list[tuple[str, dict]]) -> list[dict]:
-    """
-    Sort (doc, meta) pairs newest-to-oldest and format each as a result dict
-    with all metadata fields visible to the bot.
-    """
-
-    def ts(pair):
-        return pair[1].get("timestamp", 0) if pair[1] else 0
-
-    sorted_pairs = sorted(pairs, key=ts, reverse=True)
+def sort_memory_results_by_timestamp(rows: list[tuple[str, dict, int]]) -> list[dict]:
+    """Keep the SQLite row ID for precise same-second context lookups."""
     results = []
-    for doc, meta in sorted_pairs:
+    for doc, meta, rowid in sorted(rows, key=lambda row: row[1].get("timestamp", 0), reverse=True):
         entry = {
+            "rowid": rowid,
             "timestamp": meta.get("date_string", meta.get("timestamp", "Unknown")),
             "timestamp_epoch": meta.get("timestamp", 0),
             "platform": meta.get("platform", "Unknown"),

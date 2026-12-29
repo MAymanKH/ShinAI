@@ -34,6 +34,6 @@ def test_filters_are_parameterized_and_match_aliases_and_time(memory_archive):
     where = build_memory_where_filter(
         usernames=["D'Arcy"], platform="Discord", time_start="1970-01-01T00:01:00Z"
     )
-    assert [doc for doc, _ in memory_archive.newest(where, 5)] == ["test"]
+    assert [doc for doc, _, _ in memory_archive.newest(where, 5)] == ["test"]
     with pytest.raises(ValueError, match="Invalid memory field"):
         memory_archive.newest({"key": "x') OR 1 --", "match": {"value": "abc"}}, 1)

@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from shin_ai.settings import get_settings
-from shin_ai.utils.memory_lookup_filters import sql_filter
+from shin_ai.utils.memory_lookup_filters import exact, sql_filter
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,25 +143,55 @@ class MemoryArchive:
                 raise ValueError("Embedding model differs from the archive")
             return spec[1] if spec else None
 
-    def newest(self, where: dict, limit: int) -> list[tuple[str, dict]]:
+    def newest(self, where: dict, limit: int) -> list[tuple[str, dict, int]]:
         predicate, args = sql_filter(where)
         with self.connect() as db:
             rows = db.execute(
-                f"""SELECT document,metadata FROM memories WHERE {predicate}
+                f"""SELECT document,metadata,rowid FROM memories WHERE {predicate}
                     ORDER BY json_extract(metadata, '$.timestamp') DESC, rowid DESC LIMIT ?""",
                 [*args, limit],
             )
-            return [(doc, json.loads(meta)) for doc, meta in rows]
+            return [(doc, json.loads(meta), rowid) for doc, meta, rowid in rows]
 
-    def candidates(self, ids: list[str], where: dict | None) -> dict[str, tuple[str, dict, bytes]]:
+    def neighbors(self, result: dict, timestamp: int, rowid: int) -> list[tuple[str, dict]]:
+        """Return the preceding and following exchanges in this chat, within one day."""
+        if not timestamp:
+            return []
+        clauses = []
+        if result["platform"] not in ("Unknown", "", None):
+            clauses.append(exact("platform", result["platform"]))
+        for field in ("chat_id", "chat_title", "user_id"):
+            if result[field] and result[field] != "Unknown":
+                clauses.append(exact(field, result[field]))
+                break
+        else:
+            return []
+        predicate, args = sql_filter({"must": clauses})
+        neighbors = []
+        with self.connect() as db:
+            for op, direction in (("<", "DESC"), (">", "ASC")):
+                lo, hi = (timestamp - 86400, timestamp) if op == "<" else (timestamp, timestamp + 86400)
+                row = db.execute(
+                    f"""SELECT document,metadata FROM memories WHERE {predicate}
+                        AND json_extract(metadata, '$.timestamp') BETWEEN ? AND ?
+                        AND (json_extract(metadata, '$.timestamp'),rowid) {op} (?,?)
+                        ORDER BY json_extract(metadata, '$.timestamp') {direction}, rowid {direction}
+                        LIMIT 1""",
+                    [*args, lo, hi, timestamp, rowid],
+                ).fetchone()
+                if row:
+                    neighbors.append((row[0], json.loads(row[1])))
+        return neighbors
+
+    def candidates(self, ids: list[str], where: dict | None) -> dict[str, tuple[str, dict, int, bytes]]:
         predicate, args = sql_filter(where) if where else ("1", [])
         with self.connect() as db:
             rows = db.execute(
-                f"""SELECT m.id,document,metadata,vector FROM memories m JOIN vectors v ON m.id=v.id
+                f"""SELECT m.id,document,metadata,m.rowid,vector FROM memories m JOIN vectors v ON m.id=v.id
                     WHERE m.id IN (SELECT value FROM json_each(?)) AND {predicate}""",
                 [json.dumps(ids), *args],
             )
-            return {key: (doc, json.loads(meta), vec) for key, doc, meta, vec in rows}
+            return {key: (doc, json.loads(meta), rowid, vec) for key, doc, meta, rowid, vec in rows}
 
     def all_metadata(self) -> Iterator[dict]:
         with self.connect() as db, closing(db.execute("SELECT metadata FROM memories")) as rows:

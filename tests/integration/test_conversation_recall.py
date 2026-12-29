@@ -123,11 +123,46 @@ async def test_keyword_memory_lookup_encodes_once_per_query(memory_archive, monk
                 {"platform": "telegram", "chat_id": "20", "timestamp": 1000000},
                 "passage",
                 np.array([1, 0], dtype="<f4").tobytes(),
-            )
+            ),
+            Memory(
+                "adjacent", "seen after", {"platform": "telegram", "chat_id": "20", "timestamp": 1000001}, ""
+            ),
         ]
     )
-    lookup = json.loads(await memory_lookup_tool(keywords="sci-fi movie", chat_scope=("telegram", 20)))
+    lookup = json.loads(
+        await memory_lookup_tool(
+            keywords="sci-fi movie", chat_scope=("telegram", 20), include_surrounding=True
+        )
+    )
 
     assert lookup["count"] == 1
     assert "sci-fi movie" in lookup["results"][0]["text"]
+    assert lookup["results"][0]["surrounding_interactions"][0]["text"] == "seen after"
     assert encoded == ["query: sci-fi movie"]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_surrounding_matches_exact_exchange_in_busy_chat(memory_archive):
+    def entry(key, timestamp, chat="20", platform="telegram"):
+        meta = {"platform": platform, "chat_id": chat, "timestamp": timestamp, "username": key}
+        return Memory(key, key, meta, "passage")
+
+    memory_archive.insert(
+        [
+            entry("previous", 1000000),
+            entry("unrelated", 1000000, chat="50"),
+            entry("target", 1000000),
+            entry("elsewhere", 1000000, platform="discord"),
+            entry("following", 1000000),
+            *(entry(f"later-{i}", 1000001 + i) for i in range(501)),
+            entry("isolated", 1200000),
+        ]
+    )
+    for name, expected in (("target", ["previous", "following"]), ("isolated", [])):
+        response = await memory_lookup_tool(
+            usernames=[name], chat_scope=("telegram", 20), include_surrounding=True
+        )
+        (result,) = json.loads(response)["results"]
+        assert [row["text"] for row in result["surrounding_interactions"]] == expected
+        assert "rowid" not in result and "timestamp_epoch" not in result
