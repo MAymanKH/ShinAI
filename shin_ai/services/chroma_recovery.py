@@ -74,6 +74,9 @@ class _LevelZero:
 
 
 def _sequence(value) -> int:
+    # Until the first flush, the queue is the only source for this segment.
+    if value is None:
+        return -1
     return int.from_bytes(value, "big") if isinstance(value, bytes) else int(value)
 
 
@@ -109,13 +112,13 @@ def _recover(db, root: Path, reembed_all: bool, stack: ExitStack):
     segments = dict(db.execute("SELECT scope,id FROM segments WHERE collection=?", (collection,)))
     metadata_id = segments["METADATA"]
     checkpoints = dict(db.execute("SELECT segment_id,seq_id FROM max_seq_id"))
-    metadata_seq = _sequence(checkpoints[metadata_id]) if checkpoints.get(metadata_id) is not None else -1
+    metadata_seq = _sequence(checkpoints.get(metadata_id))
     level = None
     vector_seq = -1
     if not reembed_all:
         vector_id = segments["VECTOR"]
-        if checkpoints.get(vector_id) is not None:
-            vector_seq = _sequence(checkpoints[vector_id])
+        vector_seq = _sequence(checkpoints.get(vector_id))
+        if vector_seq >= 0:
             level = _LevelZero(root / str(uuid.UUID(vector_id)), dim, stack)
 
     # These checkpoints can differ. A retained boundary entry must not be

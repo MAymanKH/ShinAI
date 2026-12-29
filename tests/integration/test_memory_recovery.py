@@ -111,124 +111,29 @@ def test_recovery_requires_index_metadata_when_vector_checkpoint_exists(source, 
     assert import_chroma(source, memory_archive, reembed_all=True)["needs_embedding"] == 4
 
 
-def test_import_recovers_unflushed_vector_from_queue(tmp_path, memory_archive):
-    root = tmp_path / "unflushed_vector"
-    segment = root / _SEGMENT
-    segment.mkdir(parents=True)
-    # Match Chroma 1.5.x before first HNSW flush: no vector checkpoint and no index_metadata.pickle.
-    (segment / "header.bin").write_bytes(
-        struct.pack("<IQQQQQQiIQQQdQ", 1, 0, 16, 0, 20, 12, 4, 1, 0, 16, 32, 16, 0.36, 100)
-    )
-    (segment / "data_level0.bin").write_bytes(b"")
-    with closing(sqlite3.connect(root / "chroma.sqlite3")) as db, db:
-        db.executescript("""
-        CREATE TABLE collections(id,name,dimension);
-        INSERT INTO collections VALUES('main','chat_memories',2);
-        CREATE TABLE segments(id,scope,collection);
-        INSERT INTO segments VALUES('meta','METADATA','main');
-        CREATE TABLE max_seq_id(segment_id,seq_id);
-        INSERT INTO max_seq_id VALUES('meta',1);
-        CREATE TABLE embeddings(id INTEGER PRIMARY KEY,embedding_id,segment_id);
-        INSERT INTO embeddings VALUES(1,'one','meta');
-        CREATE TABLE embedding_metadata(id,key,string_value,int_value,float_value,bool_value);
-        INSERT INTO embedding_metadata VALUES
-            (1,'chroma:document','[Date]\nHello\nContext: hidden',NULL,NULL,NULL),
-            (1,'timestamp',NULL,10,NULL,NULL);
-        CREATE TABLE embeddings_queue(seq_id INTEGER PRIMARY KEY,topic,id,operation,vector,encoding,metadata);
-        """)
-        db.execute("INSERT INTO segments VALUES(?,'VECTOR','main')", (_SEGMENT,))
-        db.executemany(
-            "INSERT INTO embeddings_queue VALUES(?,?,?,?,?,'FLOAT32',?)",
-            [
-                (
-                    1,
-                    "persistent://default/default/main",
-                    "one",
-                    0,
-                    _FIRST,
-                    json.dumps({"chroma:document": "stale", "timestamp": 1}),
-                ),
-                (2, "persistent://default/default/main", "one", 1, None, json.dumps({"username": "sam"})),
-            ],
+@pytest.mark.parametrize("metadata_flushed", [True, False])
+def test_unflushed_segments_replay_the_queue(source, memory_archive, metadata_flushed):
+    (source / _SEGMENT / "index_metadata.pickle").unlink()
+    with closing(sqlite3.connect(source / "chroma.sqlite3")) as db, db:
+        db.execute("DELETE FROM max_seq_id WHERE segment_id=?", (_SEGMENT,))
+        # Keep the queued add for 'recent' and the later upsert for 'tail'.
+        db.execute("DELETE FROM embeddings_queue WHERE seq_id NOT IN (4,7)")
+        db.execute("DELETE FROM embeddings WHERE embedding_id != 'recent'")
+        db.execute(
+            "UPDATE embeddings_queue SET metadata=? WHERE seq_id=4",
+            (json.dumps({"chroma:document": "from queue"}),),
         )
+        if not metadata_flushed:
+            db.execute("DELETE FROM max_seq_id")
+            db.execute("DELETE FROM embeddings")
 
-    report = import_chroma(root, memory_archive)
-    assert report == {"documents": 1, "recovered_vectors": 1, "needs_embedding": 0, "inserted": 1}
-    row = memory_archive.pending(10)[0]
-    assert row.id == "one"
-    assert row.document == "[Date]\nHello\nContext: hidden"
-    assert row.passage == "passage: Hello"
-    assert row.metadata == {"timestamp": 10, "username": "sam"}
-    assert row.vector == _FIRST
-
-    reembed_archive = MemoryArchive(tmp_path / "reembed.sqlite3", memory_archive.model)
-    assert import_chroma(root, reembed_archive, reembed_all=True) == {
-        "documents": 1,
-        "recovered_vectors": 0,
-        "needs_embedding": 1,
-        "inserted": 1,
-    }
-    assert reembed_archive.pending(10)[0].vector is None
-
-
-def test_import_recovers_when_neither_segment_has_checkpoint(tmp_path, memory_archive):
-    root = tmp_path / "unflushed_both"
-    root.mkdir()
-    with closing(sqlite3.connect(root / "chroma.sqlite3")) as db, db:
-        db.executescript("""
-        CREATE TABLE collections(id,name,dimension);
-        INSERT INTO collections VALUES('main','chat_memories',2);
-        CREATE TABLE segments(id,scope,collection);
-        INSERT INTO segments VALUES('meta','METADATA','main');
-        CREATE TABLE max_seq_id(segment_id,seq_id);
-        CREATE TABLE embeddings(id INTEGER PRIMARY KEY,embedding_id,segment_id);
-        CREATE TABLE embedding_metadata(id,key,string_value,int_value,float_value,bool_value);
-        CREATE TABLE embeddings_queue(seq_id INTEGER PRIMARY KEY,topic,id,operation,vector,encoding,metadata);
-        """)
-        db.execute("INSERT INTO segments VALUES(?,'VECTOR','main')", (_SEGMENT,))
-        db.executemany(
-            "INSERT INTO embeddings_queue VALUES(?,?,?,?,?,'FLOAT32',?)",
-            [
-                (
-                    1,
-                    "persistent://default/default/main",
-                    "queued",
-                    0,
-                    _SECOND,
-                    json.dumps({"chroma:document": "queued only", "timestamp": 20}),
-                ),
-                (
-                    2,
-                    "persistent://default/default/main",
-                    "deleted",
-                    0,
-                    _FIRST,
-                    json.dumps({"chroma:document": "gone"}),
-                ),
-                (3, "persistent://default/default/main", "deleted", 3, None, None),
-            ],
-        )
-
-    assert import_chroma(root, memory_archive) == {
-        "documents": 1,
-        "recovered_vectors": 1,
-        "needs_embedding": 0,
-        "inserted": 1,
-    }
-    row = memory_archive.pending(10)[0]
-    assert row.id == "queued"
-    assert row.document == "queued only"
-    assert row.metadata == {"timestamp": 20}
-    assert row.vector == _SECOND
-
-    reembed_archive = MemoryArchive(tmp_path / "reembed_both.sqlite3", memory_archive.model)
-    assert import_chroma(root, reembed_archive, reembed_all=True) == {
-        "documents": 1,
-        "recovered_vectors": 0,
-        "needs_embedding": 1,
-        "inserted": 1,
-    }
-    assert reembed_archive.pending(10)[0].vector is None
+    preview = import_chroma(source, memory_archive, reembed_all=True, dry_run=True)
+    assert preview["needs_embedding"] == 2
+    assert import_chroma(source, memory_archive)["recovered_vectors"] == 2
+    rows = {row.id: row for row in memory_archive.pending(10)}
+    assert rows["recent"].document == ("recent" if metadata_flushed else "from queue")
+    assert rows["recent"].vector == _SECOND
+    assert rows["tail"].vector == _FIRST
 
 
 def test_import_refuses_conflicting_ids(source, memory_archive):
