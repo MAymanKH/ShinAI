@@ -290,27 +290,24 @@ def _cosine_distance(value: Any, *, name: str, default: float) -> float:
     return parsed
 
 
-_QDRANT_URL_ERROR = "memory.qdrant_url must be an HTTP(S) endpoint without credentials or query."
-
-
 def _validate_qdrant_url(url: str) -> str:
+    message = "memory.qdrant_url must be an HTTP(S) endpoint with a valid port and no credentials, query or fragment."
+    url = url.strip()
     try:
         endpoint = urlsplit(url)
         port = endpoint.port
     except ValueError:
-        raise ValueError(_QDRANT_URL_ERROR) from None
+        raise ValueError(message) from None
     if (
         endpoint.scheme not in {"http", "https"}
         or not endpoint.hostname
         or endpoint.username is not None
-        or endpoint.password is not None
-        or "@" in endpoint.netloc
-        or (port is not None and not 1 <= port <= 65535)
+        or port == 0
         or endpoint.netloc.endswith(":")
-        or endpoint.query
-        or endpoint.fragment
+        or "?" in url
+        or "#" in url
     ):
-        raise ValueError(_QDRANT_URL_ERROR)
+        raise ValueError(message)
     return url.rstrip("/")
 
 
