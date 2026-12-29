@@ -151,6 +151,8 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
     if missing:
         import numpy as np
 
+        # Sort missing passages longest-first so chunked background encoding minimizes padding.
+        missing.sort(key=lambda row: len(row.passage), reverse=True)
         texts = [row.passage for row in missing]
         encoded = await encode_embedding(
             get_embedding_service(), texts[0] if len(texts) == 1 else texts, background=True

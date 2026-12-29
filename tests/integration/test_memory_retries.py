@@ -166,3 +166,37 @@ async def test_upsert_coerces_numeric_timestamp_payloads_and_omits_invalid(memor
     # Original metadata stays untouched for archive re-import comparisons.
     assert records[0].metadata["timestamp"] == "9"
     assert records[4].metadata["timestamp"] == "invalid"
+
+
+async def test_index_batch_sorts_missing_by_length_and_preserves_order(memory_archive, monkeypatch):
+    from shin_ai.utils.db import Memory
+
+    cached = np.array([9.0, 1.0], dtype=np.float32).tobytes()
+    memory_archive.insert(
+        [
+            Memory("short", "d1", {}, "a" * 5),
+            Memory("cached", "d2", {}, "c" * 30, cached),
+            Memory("long", "d3", {}, "b" * 20),
+            Memory("mid", "d4", {}, "m" * 12),
+        ]
+    )
+    seen, upserted = [], []
+
+    async def encode_bg(texts):
+        seen.append(texts)
+        return np.asarray([[float(len(t)), 1.0] for t in texts], dtype=np.float32)
+
+    async def server(request):
+        upserted.append(json.loads(request.content)["points"])
+        return httpx.Response(200, json={"result": {"status": "completed"}})
+
+    monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_background=encode_bg))
+    settings = MemorySettings(memory_archive.path, "http://test", "memories", 1)
+    index = worker.QdrantIndex(settings, transport=httpx.MockTransport(server))
+    index.dimension = 2
+    async with index.client:
+        assert await worker.index_batch(memory_archive, index) == 4
+    assert seen == [["b" * 20, "m" * 12, "a" * 5]]
+    assert len(upserted) == 1
+    expected = [("short", [5.0, 1.0]), ("cached", [9.0, 1.0]), ("long", [20.0, 1.0]), ("mid", [12.0, 1.0])]
+    assert [(p["payload"]["memory_id"], p["vector"]) for p in upserted[0]] == expected
