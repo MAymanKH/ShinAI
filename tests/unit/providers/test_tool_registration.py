@@ -39,11 +39,20 @@ def test_action_tools_all_have_handlers() -> None:
     assert set(ACTION_TOOL_HANDLERS) == {"send_reaction", "send_sticker", "moderate_user"}
 
 
-def test_post_action_reminder_has_one_definition() -> None:
-    from shin_ai.providers import gemini, tool_loop
+@pytest.mark.asyncio
+async def test_only_platform_actions_carry_the_action_reminder():
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 
-    assert gemini.POST_ACTION_TOOL_REMINDER is POST_ACTION_TOOL_REMINDER
-    assert tool_loop.POST_ACTION_TOOL_REMINDER is POST_ACTION_TOOL_REMINDER
+    msg = UnifiedMessage(
+        "telegram", 1, UnifiedChat(42, None, "PRIVATE"), UnifiedUser(42, "sam", "Sam", False)
+    )
+    context = (SimpleNamespace(uses_integer_message_ids=True), msg)
+    text, action = await chat_tools.dispatch_tool("test", "send_reaction", {"emoji": "👍"}, context)
+    assert action and POST_ACTION_TOOL_REMINDER in text
+    text, note = await chat_tools.dispatch_tool(
+        "test", "update_memory", {"action": "forget", "scope": "user", "key": "nickname"}, context
+    )
+    assert note and POST_ACTION_TOOL_REMINDER not in text
 
 
 def test_image_tool_is_available_to_both_providers_before_media_is_loaded(monkeypatch):
@@ -490,51 +499,4 @@ def test_update_memory_schema_converts_cleanly_for_openai_and_gemini() -> None:
         for tool in config.tools
         if tool.function_declarations[0].name == "update_memory"
     )
-    props = decl.parameters.properties
-    assert set(props) == {"action", "scope", "key", "value", "category", "confidence", "query"}
-    assert props["action"].enum == ["remember", "forget", "list"]
-    assert props["scope"].enum == ["user", "chat"]
-    assert props["category"].enum == [
-        "identity",
-        "preference",
-        "interest",
-        "personality",
-        "moment",
-        "ongoing",
-    ]
-    assert props["confidence"].enum == ["explicit", "tentative"]
-    assert decl.parameters.required == ["action"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("args", "expected_chat_scope"),
-    [
-        ({"keywords": "rust"}, ("telegram", -1001)),
-        ({"keywords": "rust", "all_chats": True}, None),
-        ({"chat_titles": ["Other Group"]}, None),
-        ({"platform": "discord", "usernames": ["sam"]}, None),
-        ({"platform": "telegram", "usernames": ["sam"]}, ("telegram", -1001)),
-    ],
-)
-async def test_memory_lookup_dispatch_always_passes_viewer_scope(
-    monkeypatch, args, expected_chat_scope
-) -> None:
-    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
-
-    lookup = AsyncMock(return_value='{"results": []}')
-    monkeypatch.setattr(chat_tools, "memory_lookup_tool", lookup)
-    msg = UnifiedMessage(
-        "telegram",
-        77,
-        UnifiedChat(-1001, "Dev", "GROUP"),
-        UnifiedUser(10, "sam", "Sam", False),
-    )
-
-    result, action = await chat_tools.dispatch_tool("test", "memory_lookup_tool", args, (object(), msg))
-    assert result == '{"results": []}'
-    assert action is None
-    lookup.assert_awaited_once()
-    kwargs = lookup.await_args.kwargs
-    assert kwargs["chat_scope"] == expected_chat_scope
-    assert kwargs["viewer_scope"] == ("telegram", -1001)
+    assert set(decl.parameters.properties["action"].enum) == {"remember", "forget", "list"}

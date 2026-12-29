@@ -168,6 +168,8 @@ def test_leaked_sticker_and_action_syntax_is_stripped_from_normal_text() -> None
         "[Reacted: 👍]",
         'send_reaction(emoji="👍")',
         '[moderate_user action="kick"]',
+        '[update_memory key="preferred_name" value="Sam"]',
+        'update_memory(key="preferred_name", value="Sam")',
         "[Group action: pin]",
         "[ACTION QUEUED]",
         f"action:sticker:{file_id}",

@@ -61,6 +61,25 @@ def test_router_accepts_tool_only_response() -> None:
     assert actions == [{"type": "reaction", "emoji": "👍"}]
 
 
+def test_internal_memory_update_alone_does_not_suppress_provider_fallback() -> None:
+    async def execute(provider, *_args, **_kwargs):
+        if provider.name == "primary":
+            return "", [{"type": "memory_update"}]
+        return "hello", []
+
+    result = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("primary"), _provider("fallback")],
+            executor=execute,
+            max_retries=1,
+        )
+    )
+    assert result == ("hello", [])
+
+
 def test_router_lets_a_slow_provider_finish_its_own_rotation(monkeypatch) -> None:
     """The router must not cut a provider off: rotation is the provider's job.
 

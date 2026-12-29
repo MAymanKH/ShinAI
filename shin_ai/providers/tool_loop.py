@@ -18,7 +18,6 @@ from shin_ai.core.chat_tools import (
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.services.media import ImageBudget
-from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 
 
 @dataclass(slots=True)
@@ -126,7 +125,6 @@ async def run_tool_calling_chat(
                 )
             if pending_action is not None:
                 turn_actions.append(pending_action)
-                tool_result += POST_ACTION_TOOL_REMINDER
             turn_messages.append(
                 {
                     "role": "tool",

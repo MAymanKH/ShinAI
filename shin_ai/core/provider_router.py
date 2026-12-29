@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
+from shin_ai.core.response_policy import has_provider_reply
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import ProviderBudget, bind_budget
@@ -135,7 +136,7 @@ async def call_ai_provider(
                             attempt_timeout_seconds=attempt_cap,
                             **options,
                         )
-                    if not isinstance(answer, str) or (not answer.strip() and not pending_actions):
+                    if not has_provider_reply(answer, pending_actions):
                         raise RuntimeError("AI provider returned empty response")
                     used_provider = attempt_info["provider"] or provider.name
                     used_model = attempt_info["model"] or getattr(provider, "model", None)

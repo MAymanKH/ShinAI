@@ -67,7 +67,7 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     # Raw function-call syntax for side-effect action tools.
     re.compile(
-        r"(?:\*\*|`)*(?<![A-Za-z0-9_])(?:send_sticker|send_reaction|moderate_user|pin_group_message|unpin_group_message|rename_group)\s*\([^()\n]{0,300}\)(?:\*\*|`)*",
+        r"(?:\*\*|`)*(?<![A-Za-z0-9_])(?:send_sticker|send_reaction|moderate_user|pin_group_message|unpin_group_message|rename_group|update_memory)\s*\([^()\n]{0,1024}\)(?:\*\*|`)*",
         re.IGNORECASE,
     ),
     # Bracketed sticker / send_sticker / Sent Sticker tags, including wrapped IDs.
@@ -95,9 +95,9 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:\*\*|`)*\[\s*react(?:ion)?\s+(?:#?[A-Za-z0-9_-]+\s+)?[^\w\s\[\]][^\[\]]{0,64}\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
-    # Bracketed moderation, group action, and internal status markers.
+    # Bracketed moderation, group action, memory, and internal status markers.
     re.compile(
-        r"(?:\*\*|`)*\[\s*(?:moderate_user|pin_group_message|unpin_group_message|rename_group)\b[^\[\]]{0,256}\](?:\*\*|`)*",
+        r"(?:\*\*|`)*\[\s*(?:moderate_user|pin_group_message|unpin_group_message|rename_group|update_memory)\b[^\[\]]{0,1024}\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
     re.compile(
@@ -142,6 +142,13 @@ _ACTION_META_COMMENTARY_PATTERN = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+
+def has_provider_reply(answer: str | None, pending_actions: Sequence[dict]) -> bool:
+    """An internal note alone cannot take the place of a reply or a platform action."""
+    return isinstance(answer, str) and (
+        bool(answer.strip()) or any(action.get("type") != "memory_update" for action in pending_actions)
+    )
 
 
 def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:

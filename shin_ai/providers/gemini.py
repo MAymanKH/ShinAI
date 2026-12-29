@@ -25,6 +25,7 @@ from shin_ai.core.chat_tools import (
     log_tool_failed,
     tools_for_context,
 )
+from shin_ai.core.response_policy import has_provider_reply
 from shin_ai.platforms.models import INLINE_IMAGE_TYPES, UnifiedMessage
 from shin_ai.providers.budget import ProviderBudget, bind_budget, current_budget, provider_time
 from shin_ai.providers.gemini_errors import (
@@ -44,7 +45,6 @@ from shin_ai.providers.usage import (
 )
 from shin_ai.services.media import ImageBudget
 from shin_ai.settings import ProviderSettings, get_settings
-from shin_ai.utils.action_tools import POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.logger_config import logger
 
 # Cache genai.Client instances per API key to avoid recreating connections
@@ -445,8 +445,8 @@ async def gemini_api(
                     preflight=preflight,
                 )
                 response_text = _extract_gemini_text(response)
-                if not response_text and not pending_actions:
-                    raise RuntimeError("Gemini response contained neither text nor pending actions")
+                if not has_provider_reply(response_text, pending_actions):
+                    raise RuntimeError("Gemini response contained neither text nor platform actions")
 
                 await lease.succeeded()
                 record_provider_execution(provider_name, model)
@@ -782,7 +782,6 @@ async def _run_gemini_generation_loop(
                     )
             if pending_action is not None:
                 tools.actions.append(pending_action)
-                tool_result_str += POST_ACTION_TOOL_REMINDER
             tool_part = genai.types.Part.from_function_response(
                 name=fn_call.name,
                 response={"result": tool_result_str},

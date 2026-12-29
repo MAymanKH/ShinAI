@@ -42,6 +42,7 @@ from shin_ai.core.request_context import (
 )
 from shin_ai.core.response_policy import (
     filter_already_replied_targets,
+    has_provider_reply,
     is_trivial_message,
     parse_model_response,
 )
@@ -891,10 +892,7 @@ async def _execute_frozen_message(
             platform=platform,
         )
 
-        platform_actions = [action for action in pending_actions if action.get("type") != "memory_update"]
-        memory_actions = [action for action in pending_actions if action.get("type") == "memory_update"]
-
-        if not (isinstance(answer, str) and answer.strip()) and not platform_actions:
+        if not has_provider_reply(answer, pending_actions):
             logger.warning(
                 "[%s] AI exhausted attempts for chat=%s user=%s",
                 platform.platform_name,
@@ -916,6 +914,12 @@ async def _execute_frozen_message(
                 )
             return "failed", "providers_exhausted"
 
+        platform_actions, memory_actions = [], []
+        for action in pending_actions:
+            if action["type"] == "memory_update":
+                memory_actions.append(action)
+            else:
+                platform_actions.append(action)
         action_result = await execute_pending_actions(
             platform=platform,
             msg=msg,
@@ -1002,7 +1006,7 @@ async def _execute_frozen_message(
         typing_session = None
 
         if sent_messages or action_result.completed_actions:
-            if memory_actions:
+            if memory_actions and not delivery_failed:
                 await _commit_learned_memory(msg, memory_actions)
             await _archive_interaction(
                 platform=platform.platform_name,

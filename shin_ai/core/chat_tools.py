@@ -10,7 +10,7 @@ from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.services.media import ImageBudget, load_chat_images, transcribe_chat_audio
-from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS
+from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, ACTION_TOOL_SCHEMAS, POST_ACTION_TOOL_REMINDER
 from shin_ai.utils.context_manager import (
     get_chat_history_message,
     scoped_chat_messages,
@@ -461,16 +461,7 @@ async def dispatch_tool(
     started = time.monotonic()
     arg_summary = {
         key: args[key]
-        for key in (
-            "message_id",
-            "media_type",
-            "all_chats",
-            "limit",
-            "action",
-            "scope",
-            "category",
-            "confidence",
-        )
+        for key in ("message_id", "media_type", "all_chats", "limit")
         if key in args and args[key] is not None
     }
     logger.info(
@@ -511,4 +502,6 @@ async def dispatch_tool(
         status=status,
         started=started,
     )
+    if pending_action is not None and pending_action["type"] != "memory_update":
+        result_text += POST_ACTION_TOOL_REMINDER
     return result_text, pending_action
