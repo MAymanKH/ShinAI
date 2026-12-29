@@ -25,6 +25,24 @@ from shin_ai.utils.chat_identity import normalize_thread_id
 from shin_ai.utils.logger_config import logger
 
 _TELEGRAM_MAX_GET_MESSAGES_IDS = 200
+# Native Telegram placeholder/system accounts: invalid 0, Telegram service (777000),
+# Channel_Bot (136817688), and GroupAnonymousBot (1087968824).
+_TELEGRAM_ANONYMOUS_USER_IDS = frozenset({0, 777000, 136817688, 1087968824})
+
+
+def _is_anonymous_telegram_user_id(user_id: int | str | None) -> bool:
+    if user_id is None or isinstance(user_id, bool):
+        return True
+    if isinstance(user_id, int):
+        return user_id <= 0 or user_id in _TELEGRAM_ANONYMOUS_USER_IDS
+    raw = str(user_id).strip()
+    if not raw:
+        return True
+    try:
+        numeric_id = int(raw)
+    except ValueError:
+        return raw.startswith("-")
+    return numeric_id <= 0 or numeric_id in _TELEGRAM_ANONYMOUS_USER_IDS
 
 
 def _slice_utf16(text: str, offset: int, length: int) -> str:
@@ -306,7 +324,11 @@ class TelegramPlatform(PlatformAdapter):
             user = await self.client.get_users(username)
             if user:
                 return UnifiedUser(
-                    id=user.id, username=user.username, first_name=user.first_name or "", is_self=user.is_self
+                    id=user.id,
+                    username=user.username,
+                    first_name=user.first_name or "",
+                    is_self=user.is_self,
+                    is_anonymous=_is_anonymous_telegram_user_id(user.id),
                 )
         except Exception:
             return None
@@ -385,6 +407,7 @@ class TelegramPlatform(PlatformAdapter):
 
         chat = UnifiedChat(id=msg.chat.id, title=msg.chat.title, type=chat_type, thread_id=thread_id)
 
+        sender_chat = getattr(msg, "sender_chat", None)
         from_user = None
         if msg.from_user:
             from_user = UnifiedUser(
@@ -393,14 +416,15 @@ class TelegramPlatform(PlatformAdapter):
                 first_name=msg.from_user.first_name or "",
                 is_self=msg.from_user.is_self,
                 last_name=getattr(msg.from_user, "last_name", None),
+                is_anonymous=sender_chat is not None or _is_anonymous_telegram_user_id(msg.from_user.id),
             )
-        elif getattr(msg, "sender_chat", None):
-            sender_chat = msg.sender_chat
+        elif sender_chat is not None:
             from_user = UnifiedUser(
                 id=sender_chat.id,
                 username=getattr(sender_chat, "username", None),
                 first_name=getattr(sender_chat, "title", None) or "Channel",
                 is_self=False,
+                is_anonymous=True,
             )
 
         media_group_id = getattr(msg, "media_group_id", None)
@@ -481,6 +505,7 @@ class TelegramPlatform(PlatformAdapter):
                         first_name=e.user.first_name or "",
                         is_self=is_self,
                         last_name=getattr(e.user, "last_name", None),
+                        is_anonymous=_is_anonymous_telegram_user_id(e.user.id),
                     )
                     if is_self and ent.type in {"MENTION", "TEXT_MENTION"}:
                         unified_msg.mentioned = True

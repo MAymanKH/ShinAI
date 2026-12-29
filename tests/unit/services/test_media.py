@@ -184,6 +184,7 @@ def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(
     assert "#98 Giga Chat [u:-1001] [photo]" in rendered.rendered
     assert client.get_messages.await_count == 1
     assert "98" in history.messages_by_id
+    assert history.messages_by_id["98"].from_user.is_anonymous is True
 
 
 def test_find_and_open_attachments_outside_the_prompt_history_without_refetch(monkeypatch) -> None:

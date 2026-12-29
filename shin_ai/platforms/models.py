@@ -9,6 +9,7 @@ class UnifiedUser:
     first_name: str
     is_self: bool
     last_name: str | None = None
+    is_anonymous: bool = False
 
     @property
     def full_name(self) -> str:
