@@ -70,6 +70,7 @@ async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors
         [
             _mem("private-dm", 2000, "99", "PRIVATE", user="sam", vec=vec),
             _mem("legacy-other", 2001, "88", user="sam", vec=vec),
+            _mem("earlier-visible", 1999, "77", "GROUP", vec=vec),
             _mem("group-legacy-nbr", 2001, "77", vec=vec),
             _mem("public-group", 2002, "77", "GROUP", user="sam", vec=vec),
             _mem("group-public-nbr", 2003, "77", "GROUP", vec=vec),
@@ -83,7 +84,10 @@ async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors
     chat = ("telegram", 55)
     res = await _lookup(keywords="topic", chat_scope=chat, viewer_scope=chat, include_surrounding=True)
     assert [r["text"] for r in res["results"]] == ["public-group"]
-    assert [r["text"] for r in res["results"][0]["surrounding_interactions"]] == ["group-public-nbr"]
+    assert [r["text"] for r in res["results"][0]["surrounding_interactions"]] == [
+        "earlier-visible",
+        "group-public-nbr",
+    ]
     assert "should" not in index.search.await_args_list[0].args[1]
     assert {"is_empty": {"key": "chat_type"}} in index.search.await_args_list[1].args[1]["should"]
 

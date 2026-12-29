@@ -17,7 +17,6 @@ from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
-    matches_memory_filter,
     memory_chat_filter,
     memory_visibility_filter,
     sort_memory_rows_by_timestamp,
@@ -118,13 +117,13 @@ async def memory_lookup_tool(
                 continue
             result["surrounding_interactions"] = []
             try:
-                neighbors = await asyncio.to_thread(get_archive().neighbors, meta, rowid)
+                neighbors = await asyncio.to_thread(
+                    get_archive().neighbors, meta, rowid, visibility=sqlite_visibility
+                )
             except Exception:
                 logger.exception("Failed to fetch surrounding memories")
                 continue
             for neighbor_doc, neighbor_meta in neighbors:
-                if sqlite_visibility and not matches_memory_filter(neighbor_meta, sqlite_visibility):
-                    continue
                 if neighbor_doc in seen_text:
                     continue
                 seen_text.add(neighbor_doc)
@@ -199,9 +198,9 @@ async def _fetch_keyword_rows(
     where_filter: dict | None,
     limit: int,
     *,
-    fallback_metadata: bool = False,
-    qdrant_filter: dict | None = None,
-    search_limit: int | None = None,
+    fallback_metadata: bool,
+    qdrant_filter: dict | None,
+    search_limit: int,
 ) -> list[tuple[str, dict, int]]:
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
@@ -220,9 +219,7 @@ async def _fetch_keyword_rows(
         query = (await get_embedding_service().encode(f"query: {normalized}")).tolist()
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
-        hits = await index.search(
-            query, where_filter if qdrant_filter is None else qdrant_filter, search_limit or limit * 3
-        )
+        hits = await index.search(query, qdrant_filter, search_limit)
     except Exception as error:
         logger.warning(
             "Semantic recall unavailable (%s)",

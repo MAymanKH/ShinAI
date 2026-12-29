@@ -203,8 +203,10 @@ class MemoryArchive:
             )
             return [(doc, json.loads(meta), rowid) for doc, meta, rowid in rows]
 
-    def neighbors(self, metadata: dict, rowid: int) -> list[tuple[str, dict]]:
-        """Return the preceding and following exchanges in this chat, within one day."""
+    def neighbors(
+        self, metadata: dict, rowid: int, *, visibility: dict | None = None
+    ) -> list[tuple[str, dict]]:
+        """Return the closest visible exchanges in this chat, within one day."""
         epoch = parse_timestamp_epoch(metadata.get("timestamp"))
         if not epoch:
             return []
@@ -219,6 +221,8 @@ class MemoryArchive:
                 break
         else:
             return []
+        if visibility:
+            clauses.append(visibility)
         predicate, args = sql_filter({"must": clauses})
         neighbors = []
         with self.connect() as db:

@@ -84,16 +84,6 @@ def memory_visibility_filter(
     return clauses[0] if len(clauses) == 1 else {"should": clauses}
 
 
-def matches_memory_filter(metadata: dict, condition: dict) -> bool:
-    """Evaluate a visibility filter against hydrated SQLite metadata."""
-    if "must" in condition:
-        return all(matches_memory_filter(metadata, item) for item in condition["must"])
-    if "should" in condition:
-        return any(matches_memory_filter(metadata, item) for item in condition["should"])
-    value, match = metadata.get(condition["key"]), condition["match"]
-    return value in match["any"] if "any" in match else value == match["value"]
-
-
 def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
     raw = {value.strip().lstrip("@") for value in values if value.strip().lstrip("@").strip()}
     if not raw:
