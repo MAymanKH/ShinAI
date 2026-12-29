@@ -37,6 +37,23 @@ _TABLES = (
     )""",
     "CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL)",
     "CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS learned_memories(
+        platform TEXT NOT NULL,
+        scope_type TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        chat_scope TEXT NOT NULL,
+        note_key TEXT NOT NULL,
+        category TEXT NOT NULL,
+        confidence TEXT NOT NULL,
+        value TEXT NOT NULL,
+        source_chat_id TEXT NOT NULL,
+        source_chat_type TEXT NOT NULL,
+        source_message_id TEXT NOT NULL,
+        source_user_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (platform, scope_type, scope_id, chat_scope, note_key)
+    )""",
 )
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS pending ON memories(indexed) WHERE indexed=0",
@@ -44,6 +61,9 @@ _INDEXES = (
     """CREATE INDEX IF NOT EXISTS chat ON memories(
         json_extract(metadata, '$.platform'), json_extract(metadata, '$.chat_id'),
         timestamp DESC
+    )""",
+    """CREATE INDEX IF NOT EXISTS learned_memories_scope ON learned_memories(
+        platform, scope_type, scope_id, chat_scope, updated_at DESC
     )""",
 )
 

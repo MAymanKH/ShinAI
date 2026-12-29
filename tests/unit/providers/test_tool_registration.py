@@ -17,6 +17,7 @@ from shin_ai.utils.action_tools import ACTION_TOOL_HANDLERS, POST_ACTION_TOOL_RE
 ADVERTISED_TOOLS = {
     "search_web_tool",
     "memory_lookup_tool",
+    "update_memory",
     "ask_gemini_about_image",
     "transcribe_audio",
     "send_reaction",
@@ -462,3 +463,78 @@ async def test_native_vision_mixed_formats_share_one_byte_limit_across_rounds(ov
     results = [m["content"] for m in conversation.messages if m.get("role") == "tool"]
     assert "unsupported" in results[0].lower()
     assert all("limit" in text.lower() for text in results[1:])
+
+
+def test_update_memory_schema_converts_cleanly_for_openai_and_gemini() -> None:
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
+    from shin_ai.providers import gemini
+
+    platform = SimpleNamespace(
+        supported_moderation_actions=frozenset(),
+        supports_stickers=False,
+    )
+    user = UnifiedUser(42, "sam", "Sam", False)
+    msg = UnifiedMessage("telegram", 1, UnifiedChat(-100, "Group", "GROUP"), user)
+    anon_msg = UnifiedMessage("telegram", 2, UnifiedChat(-100, "Group", "GROUP"), None)
+    self_msg = UnifiedMessage(
+        "telegram", 3, UnifiedChat(-100, "Group", "GROUP"), UnifiedUser(1, "bot", "Bot", True)
+    )
+
+    assert "update_memory" in _tool_names(chat_tools.tools_for_context((platform, msg)))
+    assert "update_memory" not in _tool_names(chat_tools.tools_for_context((platform, anon_msg)))
+    assert "update_memory" not in _tool_names(chat_tools.tools_for_context((platform, self_msg)))
+
+    config = gemini._build_gemini_config("system", "gemini-3-flash", (platform, msg))
+    decl = next(
+        tool.function_declarations[0]
+        for tool in config.tools
+        if tool.function_declarations[0].name == "update_memory"
+    )
+    props = decl.parameters.properties
+    assert set(props) == {"action", "scope", "key", "value", "category", "confidence", "query"}
+    assert props["action"].enum == ["remember", "forget", "list"]
+    assert props["scope"].enum == ["user", "chat"]
+    assert props["category"].enum == [
+        "identity",
+        "preference",
+        "interest",
+        "personality",
+        "moment",
+        "ongoing",
+    ]
+    assert props["confidence"].enum == ["explicit", "tentative"]
+    assert decl.parameters.required == ["action"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "expected_chat_scope"),
+    [
+        ({"keywords": "rust"}, ("telegram", -1001)),
+        ({"keywords": "rust", "all_chats": True}, None),
+        ({"chat_titles": ["Other Group"]}, None),
+        ({"platform": "discord", "usernames": ["sam"]}, None),
+        ({"platform": "telegram", "usernames": ["sam"]}, ("telegram", -1001)),
+    ],
+)
+async def test_memory_lookup_dispatch_always_passes_viewer_scope(
+    monkeypatch, args, expected_chat_scope
+) -> None:
+    from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
+
+    lookup = AsyncMock(return_value='{"results": []}')
+    monkeypatch.setattr(chat_tools, "memory_lookup_tool", lookup)
+    msg = UnifiedMessage(
+        "telegram",
+        77,
+        UnifiedChat(-1001, "Dev", "GROUP"),
+        UnifiedUser(10, "sam", "Sam", False),
+    )
+
+    result, action = await chat_tools.dispatch_tool("test", "memory_lookup_tool", args, (object(), msg))
+    assert result == '{"results": []}'
+    assert action is None
+    lookup.assert_awaited_once()
+    kwargs = lookup.await_args.kwargs
+    assert kwargs["chat_scope"] == expected_chat_scope
+    assert kwargs["viewer_scope"] == ("telegram", -1001)

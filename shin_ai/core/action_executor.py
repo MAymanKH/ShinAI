@@ -234,6 +234,10 @@ async def execute_pending_actions(
             else:
                 completed_actions.append(action)
 
+        elif action_type == "memory_update":
+            # Internal learned-memory writes commit only after reply delivery in handler.py.
+            continue
+
         else:
             logger.warning("Unknown pending action type: %r", action_type)
 

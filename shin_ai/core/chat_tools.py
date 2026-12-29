@@ -16,6 +16,11 @@ from shin_ai.utils.context_manager import (
     scoped_chat_messages,
     search_chat_history,
 )
+from shin_ai.utils.learned_memory import (
+    UPDATE_MEMORY_TOOL_SCHEMA,
+    is_eligible_author,
+    stage_memory_update,
+)
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup import MEMORY_LOOKUP_TOOL_SCHEMA, memory_lookup_tool
 from shin_ai.utils.web_search import WEB_SEARCH_TOOL_SCHEMA, search_web_tool
@@ -90,6 +95,7 @@ SEARCH_CHAT_HISTORY_TOOL_SCHEMA = {
 TOOLS = [
     WEB_SEARCH_TOOL_SCHEMA,
     MEMORY_LOOKUP_TOOL_SCHEMA,
+    UPDATE_MEMORY_TOOL_SCHEMA,
     TRANSCRIBE_AUDIO_TOOL_SCHEMA,
     ASK_GEMINI_ABOUT_IMAGE_TOOL_SCHEMA,
     SEARCH_CHAT_HISTORY_TOOL_SCHEMA,
@@ -101,9 +107,12 @@ def tools_for_context(tool_context: ChatToolContext | None) -> list[dict]:
     if tool_context is None:
         return [WEB_SEARCH_TOOL_SCHEMA]
     platform, msg = tool_context
+    base_tools = tools_for_platform(TOOLS, platform)
+    if not is_eligible_author(msg):
+        base_tools = [tool for tool in base_tools if tool["function"]["name"] != "update_memory"]
     group_actions = group_tools_for(platform, msg)
     return [
-        *tools_for_platform(TOOLS, platform),
+        *base_tools,
         *(schema for name, schema in GROUP_TOOL_SCHEMAS.items() if name in group_actions),
     ]
 
@@ -256,7 +265,18 @@ async def _dispatch_tool_inner(
             and requested_platform == msg.platform
         ):
             chat_scope = (msg.platform, msg.chat.id)
-        return await memory_lookup_tool(**lookup_args, chat_scope=chat_scope), None, "ok"
+        return (
+            await memory_lookup_tool(
+                **lookup_args,
+                chat_scope=chat_scope,
+                viewer_scope=(msg.platform, msg.chat.id),
+            ),
+            None,
+            "ok",
+        )
+
+    if tool_name == "update_memory":
+        return await stage_memory_update(msg, args)
 
     if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
         message_id = args.get("message_id")
@@ -441,7 +461,16 @@ async def dispatch_tool(
     started = time.monotonic()
     arg_summary = {
         key: args[key]
-        for key in ("message_id", "media_type", "all_chats", "limit")
+        for key in (
+            "message_id",
+            "media_type",
+            "all_chats",
+            "limit",
+            "action",
+            "scope",
+            "category",
+            "confidence",
+        )
         if key in args and args[key] is not None
     }
     logger.info(

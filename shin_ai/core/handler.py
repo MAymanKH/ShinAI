@@ -67,6 +67,7 @@ from shin_ai.services.typing import TypingSession, start_typing, stop_typing
 from shin_ai.settings import get_settings
 from shin_ai.utils.chat_identity import chat_scope_key
 from shin_ai.utils.context_manager import valid_reply_parent
+from shin_ai.utils.learned_memory import commit_memory_updates, load_learned_memory_context
 from shin_ai.utils.logger_config import bind_log_context, content_preview, logger
 from shin_ai.utils.rate_limit import check_group_rate_limit_shared, check_rate_limit_shared
 
@@ -252,6 +253,18 @@ async def _archive_interaction(**kwargs: Any) -> None:
         )
 
 
+async def _commit_learned_memory(msg: UnifiedMessage, memory_actions: Sequence[dict]) -> None:
+    try:
+        await commit_memory_updates(msg, memory_actions)
+    except Exception as error:
+        logger.error(
+            "Could not commit learned memory updates (%s)",
+            type(error).__name__,
+            exc_info=False,
+            extra={"event_name": "learned_memory.commit_failed"},
+        )
+
+
 async def shutdown_interaction_scheduler() -> None:
     global _interaction_scheduler, _shutting_down
     _shutting_down = True
@@ -400,6 +413,7 @@ def _build_context_block(
     transcript: ConversationTranscriptStats | None = None,
     deleted_ids: set[str] | frozenset[str] = frozenset(),
     unavailable_ids: set[str] | frozenset[str] = frozenset(),
+    learned_memory: str = "",
 ) -> str:
     participants = collect_context_participants(
         msg,
@@ -419,6 +433,7 @@ def _build_context_block(
         thread_id=msg.chat.thread_id,
         guild_name=msg.chat.guild_name,
         participants=participants,
+        learned_memory=learned_memory,
         trigger_truncated=transcript.trigger_truncated if transcript is not None else False,
         trigger_original_chars=transcript.trigger_original_chars if transcript is not None else 0,
     )
@@ -524,6 +539,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             unavailable_reply_ids=reply_result.unavailable_ids | history.deleted_ids,
             uses_integer_message_ids=platform.uses_integer_message_ids,
         )
+        learned_memory = await load_learned_memory_context(effective_msg)
         context_block = _build_context_block(
             platform,
             effective_msg,
@@ -531,6 +547,7 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             transcript=transcript,
             deleted_ids=history.deleted_ids,
             unavailable_ids=reply_result.unavailable_ids,
+            learned_memory=learned_memory,
         )
         reply_summary = format_reply_summary(reply_result.ancestors)
 
@@ -874,7 +891,10 @@ async def _execute_frozen_message(
             platform=platform,
         )
 
-        if not answer and not pending_actions:
+        platform_actions = [action for action in pending_actions if action.get("type") != "memory_update"]
+        memory_actions = [action for action in pending_actions if action.get("type") == "memory_update"]
+
+        if not (isinstance(answer, str) and answer.strip()) and not platform_actions:
             logger.warning(
                 "[%s] AI exhausted attempts for chat=%s user=%s",
                 platform.platform_name,
@@ -899,12 +919,12 @@ async def _execute_frozen_message(
         action_result = await execute_pending_actions(
             platform=platform,
             msg=msg,
-            pending_actions=pending_actions,
+            pending_actions=platform_actions,
             default_reply_to_id=msg.id,
         )
         sent_messages: list[str] = []
 
-        response = parse_model_response(answer or "", has_actions=bool(pending_actions))
+        response = parse_model_response(answer or "", has_actions=bool(platform_actions))
         if response.skip_token_found and not response.skips_all_text:
             logger.debug("Stripped [SKIP] control token from combined text response")
 
@@ -946,7 +966,7 @@ async def _execute_frozen_message(
 
         delivery_failed = len(sent_messages) < len(filtered_messages) or len(
             action_result.completed_actions
-        ) < len(pending_actions)
+        ) < len(platform_actions)
         if action_result.errors:
             error_context = "\n".join(f"- {err}" for err in action_result.errors)
             error_prompt = (
@@ -982,6 +1002,8 @@ async def _execute_frozen_message(
         typing_session = None
 
         if sent_messages or action_result.completed_actions:
+            if memory_actions:
+                await _commit_learned_memory(msg, memory_actions)
             await _archive_interaction(
                 platform=platform.platform_name,
                 msg=msg,
