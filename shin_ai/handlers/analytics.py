@@ -2,7 +2,7 @@ import asyncio
 import heapq
 import time
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 
 from pyrogram import Client, StopPropagation, filters
@@ -25,7 +25,6 @@ MAX_RECENT_ACTIVITY = 100
 # snapshot serves the whole browsing session.
 _ANALYTICS_CACHE_TTL_SECONDS = 60.0
 _analytics_cache: tuple[float, dict] | None = None
-_analytics_cache_evictor: asyncio.TimerHandle | None = None
 
 
 def _safe_int(value, default=0):
@@ -58,43 +57,25 @@ def _format_platform(platform: str) -> str:
     return platform.title()
 
 
-@contextmanager
-def _metadata_stream():
-    stream = get_archive().all_metadata()
-    try:
-        yield stream
-    finally:
-        close = getattr(stream, "close", None)
-        if close is not None:
-            close()
-
-
-def _evict_analytics_cache(entry: tuple[float, dict]) -> None:
-    global _analytics_cache, _analytics_cache_evictor
-    if _analytics_cache is entry:
-        _analytics_cache = None
-        _analytics_cache_evictor = None
-
-
 async def load_analytics_data():
-    """Return a cached analytics snapshot, computing it off the event loop."""
-    global _analytics_cache, _analytics_cache_evictor
+    """Cache only the bounded summary during a browsing session."""
+    global _analytics_cache
 
     now = time.monotonic()
-    if _analytics_cache is not None:
-        if now - _analytics_cache[0] < _ANALYTICS_CACHE_TTL_SECONDS:
-            return _analytics_cache[1]
-        _analytics_cache = None
+    if _analytics_cache is not None and now - _analytics_cache[0] < _ANALYTICS_CACHE_TTL_SECONDS:
+        return _analytics_cache[1]
 
     snapshot = await asyncio.to_thread(_compute_analytics_data)
-    entry = (time.monotonic(), snapshot)
-    _analytics_cache = entry
-    if _analytics_cache_evictor is not None:
-        _analytics_cache_evictor.cancel()
-    _analytics_cache_evictor = asyncio.get_running_loop().call_later(
-        _ANALYTICS_CACHE_TTL_SECONDS, _evict_analytics_cache, entry
-    )
+    created = time.monotonic()
+    _analytics_cache = (created, snapshot)
+    asyncio.get_running_loop().call_later(_ANALYTICS_CACHE_TTL_SECONDS, _expire_snapshot, created)
     return snapshot
+
+
+def _expire_snapshot(created: float) -> None:
+    global _analytics_cache
+    if _analytics_cache is not None and _analytics_cache[0] == created:
+        _analytics_cache = None
 
 
 def _compute_analytics_data():
@@ -103,7 +84,7 @@ def _compute_analytics_data():
     user_counts = Counter()
     chat_counts = Counter()
     platform_counts = Counter()
-    chat_title_by_id: dict[tuple[str, str], str] = {}
+    chat_label_by_id: dict[tuple[str, str], str] = {}
     private_usernames_by_chat: defaultdict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     recent_heap: list[tuple[int, int, dict]] = []
     last_1h_interactions = 0
@@ -113,7 +94,7 @@ def _compute_analytics_data():
     last_year_interactions = 0
     total_interactions = 0
 
-    with _metadata_stream() as metadatas:
+    with closing(get_archive().all_metadata()) as metadatas:
         for seq, meta in enumerate(metadatas):
             meta = meta or {}
             total_interactions += 1
@@ -131,37 +112,30 @@ def _compute_analytics_data():
                 chat_counts[chat_key] += 1
                 chat_title = _safe_str(meta.get("chat_title"), "")
                 if chat_title:
-                    chat_title_by_id[chat_key] = chat_title
+                    chat_label_by_id[chat_key] = chat_title
                     private_usernames_by_chat.pop(chat_key, None)
-                elif username != "Unknown" and chat_key not in chat_title_by_id:
+                elif username != "Unknown" and chat_key not in chat_label_by_id:
                     private_usernames_by_chat[chat_key][username] += 1
 
             timestamp = _safe_int(meta.get("timestamp", 0), 0)
             if timestamp:
                 elapsed = current_time - timestamp
-                if elapsed <= 31536000:
-                    last_year_interactions += 1
-                    if elapsed <= 2592000:
-                        last_30d_interactions += 1
-                        if elapsed <= 604800:
-                            last_7d_interactions += 1
-                            if elapsed <= 86400:
-                                last_24h_interactions += 1
-                                if elapsed <= 3600:
-                                    last_1h_interactions += 1
+                last_1h_interactions += elapsed <= 3600
+                last_24h_interactions += elapsed <= 86400
+                last_7d_interactions += elapsed <= 604800
+                last_30d_interactions += elapsed <= 2592000
+                last_year_interactions += elapsed <= 31536000
 
             if len(recent_heap) < MAX_RECENT_ACTIVITY:
                 heapq.heappush(recent_heap, (timestamp, -seq, meta))
             elif timestamp > recent_heap[0][0]:
                 heapq.heapreplace(recent_heap, (timestamp, -seq, meta))
 
-    chat_label_by_id = dict(chat_title_by_id)
     for chat_key, usernames in private_usernames_by_chat.items():
         top_username, _ = usernames.most_common(1)[0]
         chat_label_by_id[chat_key] = f"Private with {_format_username(top_username)}"
 
-    recent_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    recent_activities = [item[2] for item in recent_heap]
+    recent_activities = [meta for _, _, meta in sorted(recent_heap, reverse=True)]
 
     return {
         "user_counts": user_counts,
@@ -183,7 +157,7 @@ def _compute_analytics_data():
 def _build_analytics_report():
     token_usage = load_token_usage()
     snapshot_time = datetime.now(UTC)
-    with _metadata_stream() as metadatas:
+    with closing(get_archive().all_metadata(newest_first=True)) as metadatas:
         return render_analytics_report(metadatas, snapshot_time, token_usage)
 
 
@@ -218,7 +192,7 @@ def _view_item_count(analytics, view: str) -> int:
     if view == "chats":
         return len(analytics["chat_counts"])
     if view == "activity":
-        return len(analytics["recent_activities"][:MAX_RECENT_ACTIVITY])
+        return len(analytics["recent_activities"])
     return 0
 
 
@@ -384,7 +358,7 @@ def _render_chats_view(analytics, requested_page: int):
 
 
 def _render_activity_view(analytics, requested_page: int):
-    recent_activities = analytics["recent_activities"][:MAX_RECENT_ACTIVITY]
+    recent_activities = analytics["recent_activities"]
     total_items = len(recent_activities)
     max_page = 0 if total_items == 0 else (total_items - 1) // PAGE_SIZE
     page = min(max(requested_page, 0), max_page)

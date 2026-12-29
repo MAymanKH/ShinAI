@@ -17,6 +17,7 @@ from pyrogram.enums import ChatType
 
 from shin_ai.handlers import analytics, stats, telegram_chat
 from shin_ai.handlers.common import COMMAND_HANDLER_GROUP
+from shin_ai.utils.db import Memory
 
 CHAT_HANDLERS = {"context_recorder", "yalbot"}
 COMMAND_HANDLERS = {"stats_command", "stats_details_command", "show_analytics"}
@@ -115,12 +116,12 @@ class TestPropagation:
         ("/shinai_analytics", ChatType.PRIVATE, 99, "ignored"),
     ],
 )
-async def test_analytics_command_modes(registered, monkeypatch, command, chat_type, user_id, delivery):
+async def test_analytics_command_modes(
+    registered, memory_archive, monkeypatch, command, chat_type, user_id, delivery
+):
     monkeypatch.setattr(analytics, "get_settings", lambda: SimpleNamespace(admin_user_id=42))
     monkeypatch.setattr(analytics, "_analytics_cache", None)
-    monkeypatch.setattr(
-        analytics, "get_archive", lambda: SimpleNamespace(all_metadata=lambda: [{"username": "<name>"}])
-    )
+    memory_archive.insert([Memory("sample", "doc", {"username": "<name>"}, "passage")])
     files = []
 
     async def capture_document(document, *, force_document):

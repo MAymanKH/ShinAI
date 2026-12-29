@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+
+import orjson
 
 from shin_ai.settings import get_settings
 from shin_ai.utils.memory_lookup_filters import exact, sql_filter
@@ -193,10 +195,14 @@ class MemoryArchive:
             )
             return {key: (doc, json.loads(meta), rowid, vec) for key, doc, meta, rowid, vec in rows}
 
-    def all_metadata(self) -> Iterator[dict]:
-        with self.connect() as db, closing(db.execute("SELECT metadata FROM memories")) as rows:
-            for (raw,) in rows:
-                yield json.loads(raw)
+    def all_metadata(self, *, newest_first: bool = False) -> Generator[dict, None, None]:
+        query = "SELECT metadata FROM memories"
+        if newest_first:
+            # The recent index streams equal timestamps in insertion order.
+            query += " ORDER BY json_extract(metadata, '$.timestamp') DESC, rowid ASC"
+        with self.connect() as db:
+            for (raw,) in db.execute(query):
+                yield orjson.loads(raw)
 
 
 @lru_cache(maxsize=1)

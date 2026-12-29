@@ -1,6 +1,5 @@
 """Build the standalone admin report from saved interaction metadata."""
 
-import heapq
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -13,7 +12,6 @@ from shin_ai.services.token_usage import TokenUsageRecord
 _DAY = timedelta(days=1)
 _DAYS = 30
 _RANK_LIMIT = 20
-_RECENT_LIMIT = 25
 _TRIGGERS = {
     "direct_message": "Direct message",
     "mention": "Mention or name call",
@@ -215,8 +213,6 @@ class _Usage:
     multiple_days: bool = False
     label: str = ""
     kind: str = ""
-    label_at: datetime | None = None
-    kind_at: datetime | None = None
 
     def record(self, when: datetime | None, days_ago: int, label: str = "", kind: str = "") -> None:
         self.total += 1
@@ -227,17 +223,16 @@ class _Usage:
             elif self.recent_day != days_ago:
                 self.multiple_days = True
         self.previous += _DAYS < days_ago <= 2 * _DAYS
-        if when is not None:
+        if when:
             if self.first is None or when < self.first:
                 self.first = when
-            if self.last is None or when > self.last:
-                self.last = when
-        if label and (self.label_at is None or (when is not None and when >= self.label_at)):
-            self.label = label
-            self.label_at = when
-        if kind and (self.kind_at is None or (when is not None and when >= self.kind_at)):
-            self.kind = kind
-            self.kind_at = when
+        if self.last is None or (when and when >= self.last):
+            self.label = label or self.label
+            self.kind = kind or self.kind
+            self.last = when
+        else:
+            self.label = self.label or label
+            self.kind = self.kind or kind
 
 
 @dataclass(slots=True)
@@ -519,7 +514,7 @@ def _heatmap(counts):
                 f'<td style="--fill:{strength:.3f}" {_tooltip(description, first=(day, hour) == (0, 0))}></td>'
             )
         rows.append(f'<tr><th scope="row">{label}</th>{"".join(cells)}</tr>')
-    day, hour = min(counts, key=lambda slot: (-counts[slot], slot))
+    day, hour = max(counts, key=counts.get)
     return (
         f'<figure><table class="heat" aria-label="Interactions by weekday and hour in UTC" data-chart="24">'
         f"<thead><tr><th></th>{columns}</tr></thead><tbody>{''.join(rows)}</tbody></table>"
@@ -568,7 +563,7 @@ def _token_row(label: str, totals: _TokenTotals) -> tuple[str, ...]:
 
 
 def render_analytics_report(
-    records: Iterable[dict],
+    newest_first: Iterable[dict],
     as_of: datetime,
     token_usage: Sequence[TokenUsageRecord] = (),
 ) -> BytesIO:
@@ -589,8 +584,7 @@ def render_analytics_report(
     kinds = Counter()
     triggers = Counter()
     deliveries = Counter()
-    recent_heap: list[tuple[datetime, int, tuple[datetime, str, str, str, str, str]]] = []
-    total = 0
+    recent_rows = []
     today_count = valid_times = discord_without_server = unknown_users = unknown_chats = legacy_platform = 0
 
     all_tokens = _TokenTotals()
@@ -634,8 +628,8 @@ def render_analytics_report(
         stage_tokens[stage_label].add(record)
         model_tokens[record.provider or "unknown", record.model or "unknown"].add(record)
 
-    for seq, meta in enumerate(records):
-        meta = meta or {}
+    total = 0
+    for meta in newest_first:
         total += 1
         platform_key = _value(meta, "platform").lower()
         legacy_platform += not platform_key
@@ -666,6 +660,7 @@ def render_analytics_report(
             )
             if in_period and user_id:
                 chat_active_users[platform, chat_id].add(user_id)
+            # Private chat labels only need to distinguish one participant from many.
             if user_id and len(chat_users[platform, chat_id]) < 2:
                 chat_users[platform, chat_id].add(user_id)
         else:
@@ -685,27 +680,10 @@ def render_analytics_report(
             if in_period:
                 daily[_DAYS - days_ago] += 1
                 heat[when.weekday(), when.hour] += 1
-            if len(recent_heap) < _RECENT_LIMIT:
-                heapq.heappush(
-                    recent_heap,
-                    (
-                        when,
-                        -seq,
-                        (when, platform, user_id, chat_id, trigger, ", ".join(sorted(delivery_types))),
-                    ),
+            if len(recent_rows) < 25:
+                recent_rows.append(
+                    (when, platform, user_id, chat_id, trigger, ", ".join(sorted(delivery_types)))
                 )
-            elif when > recent_heap[0][0]:
-                heapq.heapreplace(
-                    recent_heap,
-                    (
-                        when,
-                        -seq,
-                        (when, platform, user_id, chat_id, trigger, ", ".join(sorted(delivery_types))),
-                    ),
-                )
-
-    recent_heap.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    recent_rows = [item[2] for item in recent_heap]
 
     def chat_label(platform, chat_id):
         chat = chats[platform, chat_id]
