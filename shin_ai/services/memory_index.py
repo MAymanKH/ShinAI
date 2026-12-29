@@ -104,6 +104,14 @@ class QdrantIndex:
         if result["status"] != "completed":
             raise RuntimeError("Qdrant did not confirm the upsert")
 
+    async def verify_ids(self, ids: list[str]) -> None:
+        expected = {point_id(key): key for key in ids}
+        points = await self._request(
+            "POST", "points", {"ids": list(expected), "with_payload": ["memory_id"], "with_vector": False}
+        )
+        if {point["id"]: point["payload"]["memory_id"] for point in points} != expected:
+            raise ValueError("Qdrant points differ from archive IDs. Run rebuild against a fresh collection.")
+
     async def search(self, vector: list[float], where: dict | None, limit: int) -> list[tuple[str, float]]:
         body = {"query": vector, "limit": limit, "with_payload": ["memory_id"]}
         if where:

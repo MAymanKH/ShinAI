@@ -103,6 +103,9 @@ group-info fetches. A slow fetch logs `context.history_fetch_timeout`,
 to local history or marks missing parents unavailable. Long-term memory runs on
 demand through `memory_lookup_tool` rather than automatically on every prompt.
 
+Prompt building never queries admin or member roles. Moderation and group action
+handlers always fetch live roles before checking permissions.
+
 ## Long-term memory
 
 SQLite holds delivered exchanges, metadata and cached float32 vectors. The
@@ -118,8 +121,27 @@ docker run -d --name shinai-qdrant --restart unless-stopped \
   -p 127.0.0.1:6333:6333 -v shinai-qdrant:/qdrant/storage qdrant/qdrant:v1.21.0
 ```
 
-For a native binary set `QDRANT__SERVICE__HOST=127.0.0.1` and use a persistent
-working directory. Compose provides its own service and volume with no
+For a native Ubuntu ARM64 installation managed by PM2, the following example
+uses the [Qdrant 1.21.0 Linux release](https://github.com/qdrant/qdrant/releases/tag/v1.21.0).
+Run it as the bot service user, outside the project checkout. Use a fresh
+directory for the initial installation and keep it for subsequent restarts.
+
+```bash
+(
+  set -e
+  test "$(uname -m)" = aarch64
+  mkdir -m 700 "$HOME/shinai-qdrant"
+  cd "$HOME/shinai-qdrant"
+  curl -fL https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aarch64-unknown-linux-musl.tar.gz -o qdrant.tar.gz
+  echo 'dbd156b5242d99c132e29bf51d23fa54e2aa6dc6cb8efdb3d203703a201a1556  qdrant.tar.gz' | sha256sum --check
+  tar -xzf qdrant.tar.gz
+  QDRANT__SERVICE__HOST=127.0.0.1 pm2 start ./qdrant --name ShinAI-Qdrant --interpreter none --cwd "$PWD" -- --disable-telemetry
+)
+curl -fsS http://127.0.0.1:6333/readyz
+```
+
+After both services are healthy, persist the PM2 process list according to
+your deployment policy. Compose provides its own service and volume with no
 published ports. It overrides `memory.qdrant_url` through `SHINAI_QDRANT_URL`.
 Use a dedicated collection per archive. Keep Qdrant private since the payload
 contains searchable names and chat identifiers.
@@ -132,8 +154,77 @@ write logs `memory.save_failed` and cannot be retried from the archive. During a
 Qdrant outage metadata queries and analytics remain available. Semantic search
 backs off after a failed request. An old `chroma` config block is ignored.
 
-Prompt building never queries admin or member roles; moderation and group action
-handlers always fetch live roles before checking permissions.
+### Recover a Chroma archive
+
+Run these commands in the updated project with the virtual environment active.
+Stop every writer to the old Chroma directory first. Leave the directory
+intact for rollback. A damaged `link_lists.bin` can be a very large sparse
+file. If making another copy, use a filesystem snapshot or GNU
+`cp -a --sparse=always` and check free space first.
+
+1. Keep the original `embedding.model` when reusing vectors. Set
+   `memory.database_path` to a new file outside the source directory and
+   `memory.collection` to a fresh Qdrant collection name. The defaults work
+   on a new installation. Start Qdrant as above.
+2. Inspect the source before importing. The dry run does not create the
+   destination archive or contact Qdrant.
+
+   ```bash
+   python -m shin_ai.services.memory_admin import-chroma chroma_db --dry-run
+   ```
+
+   Check the document, recovered vector and missing vector counts. The source
+   must be a trusted local Chroma 1.5.x directory with one `chat_memories`
+   collection. The importer reads SQLite, the label maps, header and level-zero
+   vectors. It skips graph links and unrelated collections. It replays retained
+   log operations beyond each segment's checkpoint, so the total can differ
+   from a raw metadata table count. Invalid or missing vectors are queued for
+   re-embedding. Vector validation checks layout, mapping, finiteness and unit
+   length. It cannot prove that an otherwise valid vector matches its text.
+   If the binary files are unusable or the model changed, add `--reembed-all`
+   to both import commands to recover from documents alone. This can take
+   significant CPU time during sync.
+3. Import and index. Repeat the import with the same source and options if
+   interrupted. Committed batches retain their original IDs. A conflicting
+   document or metadata for an existing ID stops the import. Rerun `sync`
+   after any interruption or connection failure.
+
+   ```bash
+   python -m shin_ai.services.memory_admin import-chroma chroma_db
+   python -m shin_ai.services.memory_admin status
+   python -m shin_ai.services.memory_admin sync
+   python -m shin_ai.services.memory_admin verify
+   ```
+
+4. Verify checks SQLite integrity, zero pending rows, local vector coverage
+   and every archive ID in Qdrant. Start the updated bot after verification.
+   If uptime takes priority, start it after import and let its background
+   worker complete the sync. Pause writes before running a final verification.
+   Test a known older exchange by name and topic before retiring the source.
+
+### Backup and rebuild
+
+Make a consistent snapshot even while the bot is running. The destination
+must be a new file in an existing private directory.
+
+```bash
+python -m shin_ai.services.memory_admin backup /srv/backups/memories-$(date +%F).sqlite3
+```
+
+Schedule that command daily using the service account and the virtual
+environment's Python. Keep a rotating off-host copy. To restore, stop the bot
+and point `memory.database_path` at a writable copy of the backup in a fresh
+location. Avoid stale SQLite journal files from another database.
+
+If Qdrant data is lost, keep the archive, choose a new `memory.collection`,
+and run the following with bot writers stopped. Rebuild marks all archive
+rows pending, reuses cached vectors and never deletes existing Qdrant data.
+After an interruption resume with `sync`.
+
+```bash
+python -m shin_ai.services.memory_admin rebuild
+python -m shin_ai.services.memory_admin verify
+```
 
 ## Inspect local requests
 

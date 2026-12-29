@@ -39,6 +39,7 @@ ENV/
 # Data persistence directories (should be mounted via volumes)
 chroma_db*/
 qdrant_storage/
+*.sqlite3
 *.sqlite3-*
 data/
 

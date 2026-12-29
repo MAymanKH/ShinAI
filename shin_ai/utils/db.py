@@ -84,6 +84,12 @@ class MemoryArchive:
                         record.passage,
                     ),
                 ).rowcount
+                if not inserted:
+                    document, metadata = db.execute(
+                        "SELECT document,metadata FROM memories WHERE id=?", (record.id,)
+                    ).fetchone()
+                    if document != record.document or json.loads(metadata) != record.metadata:
+                        raise ValueError("Memory ID already belongs to a different exchange")
                 count += inserted
                 if inserted and record.vector is not None:
                     if dimension is None:

@@ -117,6 +117,10 @@ cp shin_ai/data/stickers_template.py shin_ai/data/stickers.py
 
 ### 6. Run the Bot
 
+**Upgrading from ChromaDB?** Follow [the recovery procedure](docs/OPERATIONS.md#recover-a-chroma-archive)
+to bring existing memories into SQLite and Qdrant. ShinAI never opens the old
+Chroma directory at startup.
+
 **Option A: Native installation (Python)**
 
 Start a [local Qdrant service](docs/OPERATIONS.md#long-term-memory) for semantic
@@ -423,7 +427,7 @@ Each AI request sends a static system prompt plus a two-block user prompt (`<con
 | **`<conversation>`** | Up to 30 recent messages (including trigger) + up to 10 missing reply ancestors, targeting 24,000 characters after escaping (4,096 chars per historical message) | One chronological transcript with date separators, `#id`, speaker `[u:...]`, bot `[YOU]`, `↳ #id Name` reply links, mentions, and media labels. Prioritizes full trigger, direct parent, older ancestors, then newest. |
 | **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id [u:id]`, interaction type, and a `People:` list with handles, preferred names, and `[respect]` markers. |
 | **Chat History Search** | Up to `runtime.context.messages_per_chat` scoped messages (default 100) | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
-| **Long-term Memory** | Tool-only (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges save in the background. |
+| **Long-term Memory** | Tool-only (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges are archived before background indexing. |
 | **Live Action Authorization** | Action execution only | Moderation and group management check live admin/owner roles before mutating chat state; prompt building makes no status requests. |
 
 #### Group management
