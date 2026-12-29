@@ -59,6 +59,15 @@ _INLINE_BRACKETED_SKIP = re.compile(
     re.IGNORECASE,
 )
 _BARE_SKIP = re.compile(r"^[.,!?\s]*SKIP[.,!?\s]*$", re.IGNORECASE)
+# Remove the whole call before interpreting reply separators or tags in quoted values.
+_QUOTED_ARG = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+_LEAKED_MEMORY_CALL = re.compile(
+    r"(?:\*\*|`)*(?:"
+    rf"""(?<!\w)update_memory\s*\((?:{_QUOTED_ARG}|[^"'()])*\)"""
+    rf"""|\[\s*update_memory\b(?:{_QUOTED_ARG}|[^"'\[\]])*\]"""
+    r")(?:\*\*|`)*",
+    re.IGNORECASE,
+)
 _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Legacy action:<kind>:<arg> text syntax (must run before unbracketed sticker/file_id patterns).
     re.compile(
@@ -67,7 +76,7 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     # Raw function-call syntax for side-effect action tools.
     re.compile(
-        r"(?:\*\*|`)*(?<![A-Za-z0-9_])(?:send_sticker|send_reaction|moderate_user|pin_group_message|unpin_group_message|rename_group|update_memory)\s*\([^()\n]{0,1024}\)(?:\*\*|`)*",
+        r"(?:\*\*|`)*(?<![A-Za-z0-9_])(?:send_sticker|send_reaction|moderate_user|pin_group_message|unpin_group_message|rename_group)\s*\([^()\n]{0,300}\)(?:\*\*|`)*",
         re.IGNORECASE,
     ),
     # Bracketed sticker / send_sticker / Sent Sticker tags, including wrapped IDs.
@@ -95,9 +104,9 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"(?:\*\*|`)*\[\s*react(?:ion)?\s+(?:#?[A-Za-z0-9_-]+\s+)?[^\w\s\[\]][^\[\]]{0,64}\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
-    # Bracketed moderation, group action, memory, and internal status markers.
+    # Bracketed moderation, group action, and internal status markers.
     re.compile(
-        r"(?:\*\*|`)*\[\s*(?:moderate_user|pin_group_message|unpin_group_message|rename_group|update_memory)\b[^\[\]]{0,1024}\](?:\*\*|`)*",
+        r"(?:\*\*|`)*\[\s*(?:moderate_user|pin_group_message|unpin_group_message|rename_group)\b[^\[\]]{0,256}\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
     re.compile(
@@ -144,20 +153,24 @@ _ACTION_META_COMMENTARY_PATTERN = re.compile(
 )
 
 
+def is_platform_action(action: dict) -> bool:
+    return action.get("type") != "memory_update"
+
+
 def has_provider_reply(answer: str | None, pending_actions: Sequence[dict]) -> bool:
     """An internal note alone cannot take the place of a reply or a platform action."""
     return isinstance(answer, str) and (
-        bool(answer.strip()) or any(action.get("type") != "memory_update" for action in pending_actions)
+        bool(answer.strip()) or any(is_platform_action(action) for action in pending_actions)
     )
 
 
 def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
     """Remove control syntax and return only user-visible response messages."""
+    answer, stripped_leaked_tags = _strip_pattern(answer or "", _LEAKED_MEMORY_CALL)
     skip_found, remaining = extract_skip_token(answer)
     raw_messages = split_reply_messages(remaining)
 
     messages: list[ResponseMessage] = []
-    stripped_leaked_tags = 0
     for text, target in raw_messages:
         clean_text, stripped = _strip_leaked_action_tags(text)
         stripped_leaked_tags += stripped

@@ -43,6 +43,7 @@ from shin_ai.core.request_context import (
 from shin_ai.core.response_policy import (
     filter_already_replied_targets,
     has_provider_reply,
+    is_platform_action,
     is_trivial_message,
     parse_model_response,
 )
@@ -916,10 +917,10 @@ async def _execute_frozen_message(
 
         platform_actions, memory_actions = [], []
         for action in pending_actions:
-            if action["type"] == "memory_update":
-                memory_actions.append(action)
-            else:
+            if is_platform_action(action):
                 platform_actions.append(action)
+            else:
+                memory_actions.append(action)
         action_result = await execute_pending_actions(
             platform=platform,
             msg=msg,

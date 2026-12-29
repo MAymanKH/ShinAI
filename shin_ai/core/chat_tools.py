@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from copy import deepcopy
 
 from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queue_group_action
+from shin_ai.core.response_policy import is_platform_action
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.providers.budget import current_budget, provider_time
@@ -502,6 +503,6 @@ async def dispatch_tool(
         status=status,
         started=started,
     )
-    if pending_action is not None and pending_action["type"] != "memory_update":
+    if pending_action is not None and is_platform_action(pending_action):
         result_text += POST_ACTION_TOOL_REMINDER
     return result_text, pending_action
