@@ -1,7 +1,8 @@
 import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import numpy as np
@@ -13,6 +14,42 @@ from shin_ai.utils import memory
 from shin_ai.utils.db import Memory, MemoryArchive
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+def _sqlite_error(code):
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = code
+    return error
+
+
+async def test_save_retries_locks_with_one_exchange_id(memory_archive, monkeypatch, caplog):
+    insert = Mock(
+        side_effect=[_sqlite_error(sqlite3.SQLITE_BUSY_SNAPSHOT), _sqlite_error(sqlite3.SQLITE_LOCKED), 1]
+    )
+    wake = Mock()
+    monkeypatch.setattr(memory, "_RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(memory_archive, "insert", insert)
+    monkeypatch.setattr(memory, "wake_indexer", wake)
+    await memory.save_memory("telegram", 7, "sam", "secret-prompt", "secret-reply")
+    assert insert.call_count == 3
+    assert len({call.args[0][0].id for call in insert.call_args_list}) == 1
+    wake.assert_called_once()
+    assert "secret-prompt" not in caplog.text and "secret-reply" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("code", "attempts"), [(sqlite3.SQLITE_BUSY, 3), (sqlite3.SQLITE_READONLY, 1), (None, 1)]
+)
+async def test_failed_save_bounds_retries_and_never_wakes_indexer(
+    memory_archive, monkeypatch, code, attempts
+):
+    insert = Mock(side_effect=_sqlite_error(code))
+    monkeypatch.setattr(memory, "_RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(memory_archive, "insert", insert)
+    monkeypatch.setattr(memory, "wake_indexer", lambda: pytest.fail("nothing was archived"))
+    with pytest.raises(sqlite3.OperationalError):
+        await memory.save_memory("telegram", 7, "sam", "hello", "world")
+    assert insert.call_count == attempts
 
 
 async def test_restart_retries_unconfirmed_points_without_embedding_twice(memory_archive, monkeypatch):
