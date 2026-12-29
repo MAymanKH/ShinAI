@@ -9,7 +9,7 @@ import uuid
 import httpx
 import orjson
 
-from shin_ai.services.embeddings import encode_embedding, get_embedding_service
+from shin_ai.services.embeddings import get_embedding_service
 from shin_ai.settings import MemorySettings, get_settings
 from shin_ai.utils.db import Memory, MemoryArchive, get_archive
 from shin_ai.utils.logger_config import logger
@@ -35,16 +35,11 @@ def point_id(key: str) -> str:
 
 
 def _payload(record: Memory) -> dict:
-    payload = {"memory_id": record.id}
-    for key in _FIELDS:
-        if key not in record.metadata:
-            continue
-        if key == "timestamp":
-            epoch = parse_timestamp_epoch(record.metadata[key])
-            if epoch is not None:
-                payload[key] = epoch
-        else:
-            payload[key] = record.metadata[key]
+    meta = record.metadata
+    payload = {key: meta[key] for key in _FIELDS if key != "timestamp" and key in meta}
+    payload["memory_id"] = record.id
+    if (epoch := parse_timestamp_epoch(meta.get("timestamp"))) is not None:
+        payload["timestamp"] = epoch
     return payload
 
 
@@ -154,9 +149,7 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
         # Sort missing passages longest-first so chunked background encoding minimizes padding.
         missing.sort(key=lambda row: len(row.passage), reverse=True)
         texts = [row.passage for row in missing]
-        encoded = await encode_embedding(
-            get_embedding_service(), texts[0] if len(texts) == 1 else texts, background=True
-        )
+        encoded = await get_embedding_service().encode_background(texts[0] if len(texts) == 1 else texts)
         matrix = np.atleast_2d(np.asarray(encoded, dtype="<f4"))
         if matrix.ndim != 2 or not np.isfinite(matrix).all() or (np.linalg.norm(matrix, axis=1) == 0).any():
             raise ValueError("Invalid memory embedding")

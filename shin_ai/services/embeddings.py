@@ -276,7 +276,9 @@ class EmbeddingService:
         # Re-acquire the priority limiter per inference batch so interactive queries
         # preempt long background batches without splitting downstream bulk writes.
         chunks = [
-            await self.encode(texts[offset : offset + self.batch_size], priority=EMBEDDING_PRIORITY_BACKGROUND)
+            await self.encode(
+                texts[offset : offset + self.batch_size], priority=EMBEDDING_PRIORITY_BACKGROUND
+            )
             for offset in range(0, len(texts), self.batch_size)
         ]
         import numpy as np
@@ -288,15 +290,6 @@ class EmbeddingService:
         with self._model_lock:
             self._model = None
         gc.collect()
-
-
-async def encode_embedding(service: Any, texts: str | Sequence[str], *, background: bool = False) -> Any:
-    """Invoke ``service`` with background priority when supported, keeping test doubles compatible."""
-    if background:
-        bg_fn = getattr(service, "encode_background", None)
-        if callable(bg_fn):
-            return await bg_fn(texts)
-    return await service.encode(texts)
 
 
 _service: EmbeddingService | None = None
