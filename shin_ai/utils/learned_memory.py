@@ -113,11 +113,7 @@ def _resolve_scope(msg: UnifiedMessage) -> _ResolvedScope | None:
     if not chat_id:
         return None
     chat_type = str(msg.chat.type or "").strip().upper()
-    if chat_type == "PRIVATE":
-        is_dm = True
-    elif chat_type in _GROUP_CHAT_TYPES:
-        is_dm = False
-    else:
+    if chat_type != "PRIVATE" and chat_type not in _GROUP_CHAT_TYPES:
         return None
     thread_id = normalize_thread_id(msg.chat.thread_id)
     chat_key = f"{chat_id}#thread:{thread_id}" if thread_id else chat_id
@@ -126,7 +122,7 @@ def _resolve_scope(msg: UnifiedMessage) -> _ResolvedScope | None:
         if msg.from_user is not None and is_eligible_author(msg)
         else ""
     )
-    user_bucket = MemoryBucket(platform, "user", user_id, chat_key if is_dm else "") if user_id else None
+    user_bucket = MemoryBucket(platform, "user", user_id, "") if user_id else None
     chat_bucket = MemoryBucket(platform, "chat", chat_key, chat_key)
     return _ResolvedScope(
         chat_key=chat_key,

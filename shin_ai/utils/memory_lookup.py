@@ -18,7 +18,6 @@ from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
     memory_chat_filter,
-    memory_visibility_filter,
     sort_memory_rows_by_timestamp,
 )
 from shin_ai.utils.similarity import (
@@ -39,7 +38,6 @@ async def memory_lookup_tool(
     all_chats: bool = False,
     *,
     chat_scope: tuple[str, int | str] | None = None,
-    viewer_scope: tuple[str, int | str] | None = None,
 ) -> str:
     """
     Search the bot's long-term memory with optional filters.
@@ -60,12 +58,9 @@ async def memory_lookup_tool(
 
     # Clamp limit
     limit = max(1, min(limit, 8))
-    effective_viewer = viewer_scope if viewer_scope is not None else chat_scope
     effective_scope = None if all_chats else chat_scope
 
     try:
-        sqlite_visibility = memory_visibility_filter(effective_viewer)
-        qdrant_visibility = memory_visibility_filter(effective_viewer, include_untyped=True)
         base_filter = build_memory_where_filter(
             usernames=usernames,
             chat_titles=chat_titles,
@@ -75,27 +70,23 @@ async def memory_lookup_tool(
         )
         scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
         scoped_filter = _and_filters(scope_filter, base_filter)
-        current_chat_confined = effective_scope is not None and effective_scope == effective_viewer
 
         used_cross_chat_fallback = False
 
-        async def _run_lookup(active_filter: dict | None, *, enforce: bool) -> list[tuple[str, dict, int]]:
-            row_filter = _and_filters(active_filter, sqlite_visibility) if enforce else active_filter
+        async def _run_lookup(active_filter: dict | None) -> list[tuple[str, dict, int]]:
             if keywords:
-                vec_filter = _and_filters(active_filter, qdrant_visibility) if enforce else active_filter
                 return await _fetch_keyword_rows(
                     keywords,
-                    row_filter,
+                    active_filter,
                     limit,
                     fallback_metadata=bool(active_filter and (usernames or chat_titles)),
-                    qdrant_filter=vec_filter,
                 )
-            return await _fetch_metadata_rows(row_filter, limit) if active_filter else []
+            return await _fetch_metadata_rows(active_filter, limit) if active_filter else []
 
-        rows = await _run_lookup(scoped_filter, enforce=not current_chat_confined)
+        rows = await _run_lookup(scoped_filter)
         if not rows and effective_scope and ((keywords and keywords.strip()) or (usernames and base_filter)):
             used_cross_chat_fallback = True
-            rows = await _run_lookup(base_filter, enforce=True)
+            rows = await _run_lookup(base_filter)
 
         scope_label = (
             "cross_chat_fallback"
@@ -114,9 +105,7 @@ async def memory_lookup_tool(
                 continue
             result["surrounding_interactions"] = []
             try:
-                neighbors = await asyncio.to_thread(
-                    get_archive().neighbors, meta, rowid, visibility=sqlite_visibility
-                )
+                neighbors = await asyncio.to_thread(get_archive().neighbors, meta, rowid)
             except Exception:
                 logger.exception("Failed to fetch surrounding memories")
                 continue
@@ -177,6 +166,7 @@ def _format_memory_result(doc: str, meta: dict) -> dict:
         "user_id": meta.get("user_id", "Unknown"),
         "chat_title": meta.get("chat_title", "Unknown"),
         "chat_id": meta.get("chat_id", "Unknown"),
+        "chat_type": meta.get("chat_type", "Unknown"),
         "text": doc[:700],
     }
 
@@ -196,7 +186,6 @@ async def _fetch_keyword_rows(
     limit: int,
     *,
     fallback_metadata: bool,
-    qdrant_filter: dict | None,
 ) -> list[tuple[str, dict, int]]:
     """Rank the best matches across the full filtered corpus."""
     import numpy as np
@@ -217,14 +206,9 @@ async def _fetch_keyword_rows(
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
         gate = get_settings().retrieval.lookup_max_distance
-        # Old points lack chat_type. Widen once if local privacy checks remove a full page.
-        sizes = (limit * 6, limit * 24) if qdrant_filter != where_filter else (limit * 3,)
-        for size in sizes:
-            hits = await index.search(query, qdrant_filter, size, spec=archive.spec)
-            ids = [key for key, score in hits if within_distance(score, gate)]
-            rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
-            if rows or len(ids) < size:
-                break
+        hits = await index.search(query, where_filter, limit * 3, spec=archive.spec)
+        ids = [key for key, score in hits if within_distance(score, gate)]
+        rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
     except Exception as error:
         logger.warning(
             "Semantic recall unavailable (%s)",
@@ -260,7 +244,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
             "Search the bot's long-term conversation memory with flexible filters "
             "(keywords, usernames, chat titles, platform, time range, or surrounding context). "
             "Use this when past conversations, people, or named groups matter and are not "
-            "already visible in <conversation>. Results are limited to the current chat and public group chats."
+            "already visible in <conversation>. Can search across all chats (groups and DMs)."
         ),
         "parameters": {
             "type": "object",
@@ -319,7 +303,7 @@ MEMORY_LOOKUP_TOOL_SCHEMA = {
                 },
                 "all_chats": {
                     "type": "boolean",
-                    "description": "Set true to search across the current chat and public group chats on all platforms instead of preferring the current chat first.",
+                    "description": "Set true to search across all chats (groups and DMs) on all platforms instead of preferring the current chat first.",
                 },
             },
             "required": [],

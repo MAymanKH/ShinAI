@@ -7,7 +7,6 @@ from shin_ai.utils.logger_config import logger
 
 _MIN_TIMESTAMP_EPOCH = -62135596800  # 0001-01-01T00:00:00Z
 _MAX_TIMESTAMP_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
-_PUBLIC_GROUP_CHAT_TYPES = frozenset({"GROUP", "SUPERGROUP", "FORUM", "group", "supergroup", "forum"})
 
 
 def parse_timestamp_epoch(value: object) -> int | None:
@@ -68,18 +67,6 @@ def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
         raise ValueError("Missing archive chat identity")
     platform, raw = platform.strip().lower(), str(chat_id).strip()
     return {"must": [exact("platform", platform), one_of("chat_id", {raw, normalize_chat_id(platform, raw)})]}
-
-
-def memory_visibility_filter(
-    viewer_scope: tuple[str, int | str] | None, *, include_untyped: bool = False
-) -> dict | None:
-    """Allow known public groups or the viewer's exact chat (plus untyped points in Qdrant)."""
-    if viewer_scope is None:
-        return None
-    clauses = [memory_chat_filter(*viewer_scope), one_of("chat_type", _PUBLIC_GROUP_CHAT_TYPES)]
-    if include_untyped:
-        clauses.append({"is_empty": {"key": "chat_type"}})
-    return {"should": clauses}
 
 
 def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...] = ()) -> dict | None:

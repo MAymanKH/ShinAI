@@ -272,7 +272,6 @@ async def _dispatch_tool_inner(
             await memory_lookup_tool(
                 **lookup_args,
                 chat_scope=chat_scope,
-                viewer_scope=(msg.platform, msg.chat.id),
             ),
             None,
             "ok",

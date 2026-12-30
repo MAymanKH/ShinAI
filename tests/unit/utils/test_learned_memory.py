@@ -188,7 +188,7 @@ async def test_telegram_adapter_marks_anonymous_senders_and_placeholders() -> No
 
 
 @pytest.mark.asyncio
-async def test_scoping_dm_separation_topics_platforms_whatsapp_and_fail_closed() -> None:
+async def test_scoping_dm_group_sharing_topics_platforms_whatsapp_and_fail_closed() -> None:
     dm_one = _make_message(42, 42, chat_type="PRIVATE")
     dm_two = _make_message(42, 99, chat_type="PRIVATE")
     group_topic_7 = _make_message(42, -1001, chat_type="GROUP", thread_id=7)
@@ -196,26 +196,36 @@ async def test_scoping_dm_separation_topics_platforms_whatsapp_and_fail_closed()
     supergroup = _make_message(42, -1002, chat_type="SUPERGROUP")
     forum = _make_message(42, -1003, chat_type="FORUM", thread_id=3)
 
-    await commit_memory_updates(dm_one, [_memory_action("user", "secret", "DM only")])
+    await commit_memory_updates(
+        dm_one,
+        [
+            _memory_action("user", "dm_fact", "Shared from DM"),
+            _memory_action("chat", "dm_only", "DM chat note"),
+        ],
+    )
     await commit_memory_updates(
         group_topic_7,
         [_memory_action("user", "hobby", "Group hobby"), _memory_action("chat", "t_note", "Topic 7")],
     )
 
     dm_context = await load_learned_memory_context(dm_one)
-    assert "DM only" in dm_context and "Group hobby" not in dm_context
-    assert await load_learned_memory_context(dm_two) == ""
+    assert "Shared from DM" in dm_context and "Group hobby" in dm_context and "DM chat note" in dm_context
+
+    dm_two_context = await load_learned_memory_context(dm_two)
+    assert "Shared from DM" in dm_two_context and "Group hobby" in dm_two_context
+    assert "DM chat note" not in dm_two_context
 
     for known_group in (supergroup, forum):
         group_context = await load_learned_memory_context(known_group)
-        assert "Group hobby" in group_context and "DM only" not in group_context
+        assert "Group hobby" in group_context and "Shared from DM" in group_context
+        assert "DM chat note" not in group_context
 
     assert "Topic 7" in await load_learned_memory_context(group_topic_7)
     assert "Topic 7" not in await load_learned_memory_context(group_topic_9)
     assert await load_learned_memory_context(_make_message(42, 777, platform="discord")) == ""
 
     await commit_memory_updates(dm_one, [_memory_action("user", "hobby", action="forget")])
-    assert "Group hobby" in await load_learned_memory_context(supergroup)
+    assert "Group hobby" not in await load_learned_memory_context(supergroup)
 
     # Fail closed on missing chat ID or unknown/non-group chat type.
     invalid_scope_msgs = [

@@ -36,21 +36,26 @@ async def test_memory_lookup_uses_delivered_exchanges_and_respects_chat_scope(tm
     raw_result, _ = await dispatch_tool(
         "test",
         "memory_lookup_tool",
-        {"usernames": ["samwriter"], "chat_scope": ("bad", 0), "viewer_scope": ("telegram", 99)},
+        {"usernames": ["samwriter"], "chat_scope": ("bad", 0)},
         (object(), earlier),
     )
     assert json.loads(raw_result)["count"] == 1
     assert "Private exchange" not in raw_result
 
-    # Explicit all_chats=True retrieves current chat and known public groups, never private or untyped chats.
+    # Explicit all_chats=True retrieves across all chats (groups, DMs, and legacy untyped records)
+    # and includes chat_type so the LLM can judge discretion.
     all_chats_result, _ = await dispatch_tool(
         "test", "memory_lookup_tool", {"usernames": ["samwriter"], "all_chats": True}, (object(), earlier)
     )
-    assert json.loads(all_chats_result)["count"] == 2
+    parsed_all = json.loads(all_chats_result)
+    assert parsed_all["count"] == 4
     assert "Public group note" in all_chats_result
-    assert "Private exchange" not in all_chats_result and "Legacy untyped" not in all_chats_result
+    assert "Private exchange" in all_chats_result
+    assert "Legacy untyped" in all_chats_result
+    chat_types = {row["chat_type"] for row in parsed_all["results"]}
+    assert {"GROUP", "PRIVATE", "Unknown"} <= chat_types
 
-    # Lookup from another chat falls back across public groups when the current chat has no match.
+    # Lookup from another chat falls back across all chats when the current chat has no match.
     other_msg = UnifiedMessage("telegram", 5, other_chat, sam, text="check pat")
     fallback_result, _ = await dispatch_tool(
         "test", "memory_lookup_tool", {"usernames": ["Pat"]}, (object(), other_msg)
