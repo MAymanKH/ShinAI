@@ -23,6 +23,7 @@ from shin_ai.platforms.whatsapp import WhatsAppPlatform
 from shin_ai.platforms.whatsapp_mentions import WhatsAppParticipantDirectory
 from shin_ai.services import embeddings, memory_index, replies, social
 from shin_ai.services.embeddings import EmbeddingService
+from shin_ai.settings import EmbeddingSettings
 from shin_ai.utils import context_manager, memory, memory_lookup
 from shin_ai.utils.db import Memory, get_archive
 
@@ -232,17 +233,16 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
 
     class CountingModel:
         def __init__(self) -> None:
-            self.calls: list[str] = []
+            self.calls: list[tuple[str, str | None]] = []
 
-        def encode(self, texts, **_kwargs):
-            self.calls.append(texts)
+        def encode(self, texts, **kwargs):
+            self.calls.append((texts, kwargs.get("prompt")))
             return np.array([1.0, 0.0], dtype=np.float32)
 
     model = CountingModel()
     embed_service = EmbeddingService(
-        "fake-e5",
-        max_concurrency=2,
-        model_factory=lambda _name: model,
+        EmbeddingSettings(model="fake-e5", max_concurrency=2),
+        model_factory=lambda _cfg: model,
         configure_threads=lambda _n: None,
     )
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed_service)
@@ -267,7 +267,7 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
 
     for response in (first, second):
         assert json.loads(response)["results"][0]["text"] == "past memory"
-    assert model.calls == ["query: remember who built this bot"]
+    assert model.calls == [("remember who built this bot", "query: ")]
     await embed_service.close()
 
 

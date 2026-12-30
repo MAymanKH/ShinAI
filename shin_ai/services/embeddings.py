@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from shin_ai.services.native_work import NativeWorkLimiter
-from shin_ai.settings import get_settings, is_e5_embedding_model
+from shin_ai.settings import EmbeddingSettings, get_settings, is_e5_embedding_model
 from shin_ai.utils.logger_config import logger
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -27,7 +27,7 @@ EmbeddingRole = Literal["query", "document"]
 _QUERY_PROMPT_CANDIDATES = ("query", "SearchQuery", "search_query", "retrieval_query")
 _DOCUMENT_PROMPT_CANDIDATES = ("document", "Document", "passage", "corpus", "retrieval_document")
 
-ModelFactory = Callable[[str], Any]
+ModelFactory = Callable[[EmbeddingSettings], Any]
 Offload = Callable[..., Awaitable[Any]]
 ThreadConfigurer = Callable[[int | None], None]
 
@@ -53,19 +53,6 @@ def interaction_embedding_scope():
         _interaction_embedding_cache.reset(token)
 
 
-def normalize_query_cache_key(texts: str | Sequence[str]) -> str | None:
-    """Return a canonical key for single ``query: ...`` strings, excluding passages and batches."""
-    if not isinstance(texts, str):
-        return None
-    stripped = texts.strip()
-    if not stripped.lower().startswith("query:"):
-        return None
-    body = " ".join(stripped[len("query:") :].split())
-    if not body:
-        return None
-    return f"query: {body}"
-
-
 def _strip_legacy_prefix(text: str, prefix: str) -> str:
     stripped = text.lstrip()
     if stripped.lower().startswith(prefix):
@@ -78,27 +65,15 @@ def _is_multimodal_embeddinggemma(model_name: str) -> bool:
     return name.startswith("embeddinggemma-2")
 
 
-def build_model_load_kwargs(
-    model_name: str,
-    *,
-    dtype: str = "float32",
-    text_only: bool = True,
-    truncate_dim: int | None = None,
-) -> dict[str, Any]:
+def build_model_load_kwargs(settings: EmbeddingSettings) -> dict[str, Any]:
     kwargs: dict[str, Any] = {}
-    if truncate_dim is not None:
-        kwargs["truncate_dim"] = truncate_dim
-    if text_only and _is_multimodal_embeddinggemma(model_name):
+    if settings.truncate_dim is not None:
+        kwargs["truncate_dim"] = settings.truncate_dim
+    if settings.text_only and _is_multimodal_embeddinggemma(settings.model):
         kwargs["config_kwargs"] = {"vision_config": None, "audio_config": None}
-    if dtype in ("float32", "bfloat16"):
-        kwargs["model_kwargs"] = {"dtype": dtype}
+    if settings.dtype in ("float32", "bfloat16"):
+        kwargs["model_kwargs"] = {"dtype": settings.dtype}
     return kwargs
-
-
-def _apply_prefix(texts: str | Sequence[str], prefix: str) -> str | list[str]:
-    if isinstance(texts, str):
-        return f"{prefix}{texts}"
-    return [f"{prefix}{item}" for item in texts]
 
 
 def _clean_for_role(texts: str | Sequence[str], role: EmbeddingRole) -> str | list[str]:
@@ -119,21 +94,10 @@ def _select_prompt_name(model: Any, role: EmbeddingRole) -> str | None:
     return None
 
 
-def _classify_embedding_kind(
-    texts: str | Sequence[str], role: EmbeddingRole | None = None
-) -> tuple[str, int]:
+def _classify_embedding_kind(texts: str | Sequence[str], role: EmbeddingRole) -> tuple[str, int]:
     if role == "query":
         return "query", 1 if isinstance(texts, str) else len(texts)
-    if role == "document":
-        return ("passage", 1) if isinstance(texts, str) else ("batch", len(texts))
-    if isinstance(texts, str):
-        lowered = texts.lstrip().lower()
-        if lowered.startswith("query:"):
-            return "query", 1
-        if lowered.startswith("passage:"):
-            return "passage", 1
-        return "text", 1
-    return "batch", len(texts)
+    return ("passage", 1) if isinstance(texts, str) else ("batch", len(texts))
 
 
 def _configure_torch_cpu_threads(cpu_threads: int | None) -> None:
@@ -151,22 +115,16 @@ def _configure_torch_cpu_threads(cpu_threads: int | None) -> None:
         pass
 
 
-def _default_model_factory(
-    model_name: str,
-    *,
-    dtype: str = "float32",
-    text_only: bool = True,
-    truncate_dim: int | None = None,
-):
+def _default_model_factory(settings: EmbeddingSettings):
     from sentence_transformers import SentenceTransformer
 
-    kwargs = build_model_load_kwargs(model_name, dtype=dtype, text_only=text_only, truncate_dim=truncate_dim)
+    kwargs = build_model_load_kwargs(settings)
     if "model_kwargs" in kwargs and isinstance(kwargs["model_kwargs"].get("dtype"), str):
         import torch
 
         dtype_name = kwargs["model_kwargs"]["dtype"]
         kwargs["model_kwargs"] = {"dtype": getattr(torch, dtype_name)}
-    return SentenceTransformer(model_name, **kwargs)
+    return SentenceTransformer(settings.model, **kwargs)
 
 
 async def _offload_to_thread(function, *args):
@@ -183,41 +141,26 @@ class EmbeddingService:
 
     def __init__(
         self,
-        model_name: str,
+        settings: EmbeddingSettings,
         *,
-        max_concurrency: int = 1,
-        batch_size: int = 16,
-        cpu_threads: int | None = None,
-        dtype: str = "float32",
-        text_only: bool = True,
-        truncate_dim: int | None = None,
-        query_prefix: str | None = None,
-        document_prefix: str | None = None,
-        query_prompt_name: str | None = None,
-        document_prompt_name: str | None = None,
         model_factory: ModelFactory | None = None,
         offload: Offload = _offload_to_thread,
         configure_threads: ThreadConfigurer = _configure_torch_cpu_threads,
     ) -> None:
-        self.model_name = model_name
-        self.batch_size = batch_size
-        self.cpu_threads = cpu_threads
-        self.dtype = dtype
-        self.text_only = text_only
-        self.truncate_dim = truncate_dim
-        self.query_prefix = query_prefix
-        self.document_prefix = document_prefix
-        self.query_prompt_name = query_prompt_name
-        self.document_prompt_name = document_prompt_name
+        self.settings = settings
         self._model_factory = model_factory
         self._offload = offload
         self._configure_threads = configure_threads
         self._model = None
         self._model_lock = threading.Lock()
         self._limiter = NativeWorkLimiter(
-            max_concurrency,
+            settings.max_concurrency,
             task_name="shinai-embedding-inference",
         )
+
+    @property
+    def model_name(self) -> str:
+        return self.settings.model
 
     @property
     def loaded(self) -> bool:
@@ -228,76 +171,70 @@ class EmbeddingService:
             return self._model
         with self._model_lock:
             if self._model is None:
-                self._configure_threads(self.cpu_threads)
+                self._configure_threads(self.settings.cpu_threads)
                 logger.info(
                     "Loading embedding model '%s' (cpu_threads=%s)...",
-                    self.model_name,
-                    self.cpu_threads if self.cpu_threads is not None else "default",
+                    self.settings.model,
+                    self.settings.cpu_threads if self.settings.cpu_threads is not None else "default",
                     extra={
                         "event_name": "model.loading",
-                        "event_fields": {"cpu_threads": self.cpu_threads},
+                        "event_fields": {"cpu_threads": self.settings.cpu_threads},
                     },
                 )
                 if self._model_factory is not None:
-                    self._model = self._model_factory(self.model_name)
+                    self._model = self._model_factory(self.settings)
                 else:
-                    self._model = _default_model_factory(
-                        self.model_name,
-                        dtype=self.dtype,
-                        text_only=self.text_only,
-                        truncate_dim=self.truncate_dim,
-                    )
+                    self._model = _default_model_factory(self.settings)
                 logger.info(
                     "Embedding model '%s' loaded.",
-                    self.model_name,
+                    self.settings.model,
                     extra={
                         "event_name": "model.ready",
-                        "event_fields": {"cpu_threads": self.cpu_threads},
+                        "event_fields": {"cpu_threads": self.settings.cpu_threads},
                     },
                 )
         return self._model
 
-    def _encode_sync(self, texts: str | Sequence[str], role: EmbeddingRole | None = None):
+    def _encode_sync(self, texts: str | Sequence[str], role: EmbeddingRole):
         # Store unit vectors for cosine search and diversity ranking.
         model = self._get_model()
-        base_kwargs = {
-            "batch_size": self.batch_size,
+        cleaned = _clean_for_role(texts, role)
+        base_kwargs: dict[str, Any] = {
+            "batch_size": self.settings.batch_size,
             "show_progress_bar": False,
             "normalize_embeddings": True,
         }
-        if role is None:
-            return model.encode(texts, **base_kwargs)
-
-        cleaned = _clean_for_role(texts, role)
-        explicit_prompt = self.query_prompt_name if role == "query" else self.document_prompt_name
-        explicit_prefix = self.query_prefix if role == "query" else self.document_prefix
-        if explicit_prompt is not None:
-            return model.encode(cleaned, prompt_name=explicit_prompt, **base_kwargs)
-        if explicit_prefix is not None:
-            return model.encode(_apply_prefix(cleaned, explicit_prefix), **base_kwargs)
-
-        detected_prompt = _select_prompt_name(model, role)
+        explicit_prompt = (
+            self.settings.query_prompt_name if role == "query" else self.settings.document_prompt_name
+        )
+        explicit_prefix = self.settings.query_prefix if role == "query" else self.settings.document_prefix
         method_name = "encode_query" if role == "query" else "encode_document"
         role_method = getattr(model, method_name, None)
+        encode_fn = role_method if callable(role_method) else model.encode
+
+        # SentenceTransformers resolves `prompt` before `prompt_name` and `default_prompt_name`,
+        # so passing `prompt=` overrides any model default without double-applying it.
+        if explicit_prompt is not None:
+            return encode_fn(cleaned, prompt_name=explicit_prompt, **base_kwargs)
+        if explicit_prefix is not None:
+            return encode_fn(cleaned, prompt=explicit_prefix, **base_kwargs)
+
+        detected_prompt = _select_prompt_name(model, role)
         if detected_prompt is not None:
-            if callable(role_method):
-                return role_method(cleaned, prompt_name=detected_prompt, **base_kwargs)
-            return model.encode(cleaned, prompt_name=detected_prompt, **base_kwargs)
-        if is_e5_embedding_model(self.model_name):
+            return encode_fn(cleaned, prompt_name=detected_prompt, **base_kwargs)
+        if is_e5_embedding_model(self.settings.model):
             prefix = "query: " if role == "query" else "passage: "
-            return model.encode(_apply_prefix(cleaned, prefix), **base_kwargs)
-        if callable(role_method):
-            return role_method(cleaned, **base_kwargs)
-        return model.encode(cleaned, **base_kwargs)
+            return encode_fn(cleaned, prompt=prefix, **base_kwargs)
+        return encode_fn(cleaned, **base_kwargs)
 
     async def _encode_uncached(
         self,
         texts: str | Sequence[str],
         *,
         priority: int,
-        role: EmbeddingRole | None = None,
+        role: EmbeddingRole,
     ) -> Any:
-        kind, item_count = _classify_embedding_kind(texts, role=role)
+        kind, item_count = _classify_embedding_kind(texts, role)
         priority_label = "background" if priority >= EMBEDDING_PRIORITY_BACKGROUND else "interactive"
         enqueued_at = time.monotonic()
         wait_ms = 0
@@ -308,10 +245,7 @@ class EmbeddingService:
             started_at = time.monotonic()
             wait_ms = max(0, round((started_at - enqueued_at) * 1_000))
             commit()
-            if role is None:
-                result = await self._offload(self._encode_sync, texts)
-            else:
-                result = await self._offload(self._encode_sync, texts, role)
+            result = await self._offload(self._encode_sync, texts, role)
             infer_ms = max(0, round((time.monotonic() - started_at) * 1_000))
             return result
 
@@ -343,11 +277,10 @@ class EmbeddingService:
         payload: str,
         *,
         priority: int,
-        role: EmbeddingRole | None,
     ):
         cache = _interaction_embedding_cache.get()
         if cache is None:
-            return await self._encode_uncached(payload, priority=priority, role=role)
+            return await self._encode_uncached(payload, priority=priority, role="query")
 
         shared = cache.get(cache_key)
         if shared is not None and shared.task.done():
@@ -367,7 +300,7 @@ class EmbeddingService:
         is_follower = shared is not None
         if shared is None:
             task = asyncio.create_task(
-                self._encode_uncached(payload, priority=priority, role=role),
+                self._encode_uncached(payload, priority=priority, role="query"),
                 name="shinai-shared-query-embed",
             )
             task.add_done_callback(_consume_shared_task_exception)
@@ -401,17 +334,6 @@ class EmbeddingService:
                 )
             return result
 
-    async def encode(
-        self,
-        texts: str | Sequence[str],
-        *,
-        priority: int = EMBEDDING_PRIORITY_INTERACTIVE,
-    ):
-        cache_key = normalize_query_cache_key(texts)
-        if cache_key is None:
-            return await self._encode_uncached(texts, priority=priority)
-        return await self._encode_cached_query(cache_key, cache_key, priority=priority, role=None)
-
     async def encode_query(
         self,
         text: str,
@@ -421,7 +343,7 @@ class EmbeddingService:
         body = " ".join(_strip_legacy_prefix(text, "query:").split())
         if not body:
             return await self._encode_uncached(text, priority=priority, role="query")
-        return await self._encode_cached_query(f"query: {body}", body, priority=priority, role="query")
+        return await self._encode_cached_query(f"query: {body}", body, priority=priority)
 
     async def encode_document(
         self,
@@ -429,30 +351,17 @@ class EmbeddingService:
         *,
         priority: int = EMBEDDING_PRIORITY_BACKGROUND,
     ):
-        if isinstance(texts, str) or self.batch_size <= 0 or len(texts) <= self.batch_size:
+        batch_size = self.settings.batch_size
+        if isinstance(texts, str) or batch_size <= 0 or len(texts) <= batch_size:
             return await self._encode_uncached(texts, priority=priority, role="document")
-
-        chunks = [
-            await self._encode_uncached(
-                texts[offset : offset + self.batch_size], priority=priority, role="document"
-            )
-            for offset in range(0, len(texts), self.batch_size)
-        ]
-        import numpy as np
-
-        return np.concatenate(chunks, axis=0)
-
-    async def encode_background(self, texts: str | Sequence[str]):
-        if isinstance(texts, str) or self.batch_size <= 0 or len(texts) <= self.batch_size:
-            return await self.encode(texts, priority=EMBEDDING_PRIORITY_BACKGROUND)
 
         # Re-acquire the priority limiter per inference batch so interactive queries
         # preempt long background batches without splitting downstream bulk writes.
         chunks = [
-            await self.encode(
-                texts[offset : offset + self.batch_size], priority=EMBEDDING_PRIORITY_BACKGROUND
+            await self._encode_uncached(
+                texts[offset : offset + batch_size], priority=priority, role="document"
             )
-            for offset in range(0, len(texts), self.batch_size)
+            for offset in range(0, len(texts), batch_size)
         ]
         import numpy as np
 
@@ -474,20 +383,7 @@ def get_embedding_service() -> EmbeddingService:
     if _service is None:
         with _service_lock:
             if _service is None:
-                settings = get_settings().embedding
-                _service = EmbeddingService(
-                    settings.model,
-                    max_concurrency=settings.max_concurrency,
-                    batch_size=settings.batch_size,
-                    cpu_threads=settings.cpu_threads,
-                    dtype=settings.dtype,
-                    text_only=settings.text_only,
-                    truncate_dim=settings.truncate_dim,
-                    query_prefix=settings.query_prefix,
-                    document_prefix=settings.document_prefix,
-                    query_prompt_name=settings.query_prompt_name,
-                    document_prompt_name=settings.document_prompt_name,
-                )
+                _service = EmbeddingService(get_settings().embedding)
     return _service
 
 

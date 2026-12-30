@@ -21,6 +21,16 @@ def test_suite_always_uses_the_example_configuration() -> None:
     assert parsed.runtime.context_database_path == settings.PROJECT_ROOT / "data/chat_context.sqlite3"
     assert parsed.runtime.context_retention_seconds == 604_800.0
     assert parsed.embedding.cpu_threads == 2
+    assert parsed.retrieval.lookup_max_distance == 0.34
+
+    # config.yaml.example leaves retrieval.lookup_max_distance unset (null) so changing
+    # embedding.model picks the model-aware gate automatically.
+    import yaml
+
+    raw_example = yaml.safe_load(expected_path.read_text(encoding="utf-8"))
+    assert raw_example["retrieval"]["lookup_max_distance"] is None
+    raw_example["embedding"]["model"] = "intfloat/multilingual-e5-large"
+    assert settings.parse_settings(raw_example, project_root=settings.PROJECT_ROOT).retrieval.lookup_max_distance == 0.16
     assert parsed.runtime.media_max_items == 5
     assert parsed.runtime.media_max_total_bytes == 20_000_000
     assert parsed.memory.database_path == settings.PROJECT_ROOT / "data/memories.sqlite3"

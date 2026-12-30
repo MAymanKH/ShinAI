@@ -6,6 +6,7 @@ can load configuration without importing provider rotation state or platform SDK
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -132,6 +133,8 @@ class TranscriptionSettings:
 
 
 DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
+LEGACY_CHROMA_EMBEDDING_MODEL = "intfloat/multilingual-e5-large"
+LEGACY_CHROMA_EMBEDDING_DIM = 1024
 
 
 EmbeddingDtype = Literal["float32", "bfloat16", "auto"]
@@ -156,10 +159,83 @@ def default_lookup_max_distance(model_name: str) -> float:
 
 
 @dataclass(frozen=True, slots=True)
-class EmbeddingSettings:
+class EmbeddingSpec:
+    """Semantic identity of cached and indexed memory vectors."""
+
     model: str
-    max_concurrency: int
-    batch_size: int
+    truncate_dim: int | None = None
+    query_prefix: str | None = None
+    document_prefix: str | None = None
+    query_prompt_name: str | None = None
+    document_prompt_name: str | None = None
+
+    @property
+    def uses_default_overrides(self) -> bool:
+        return (
+            self.truncate_dim is None
+            and self.query_prefix is None
+            and self.document_prefix is None
+            and self.query_prompt_name is None
+            and self.document_prompt_name is None
+        )
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "model": self.model,
+                "truncate_dim": self.truncate_dim,
+                "query_prefix": self.query_prefix,
+                "document_prefix": self.document_prefix,
+                "query_prompt_name": self.query_prompt_name,
+                "document_prompt_name": self.document_prompt_name,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def from_json(cls, raw: str) -> EmbeddingSpec:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise ValueError("Invalid persisted embedding specification") from error
+        if not isinstance(data, dict):
+            raise ValueError("Invalid persisted embedding specification")
+        model = data.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("Invalid persisted embedding specification")
+        truncate_dim = data.get("truncate_dim")
+        if truncate_dim is not None and (
+            isinstance(truncate_dim, bool) or not isinstance(truncate_dim, int) or truncate_dim <= 0
+        ):
+            raise ValueError("Invalid persisted embedding specification")
+        for key in ("query_prefix", "document_prefix"):
+            value = data.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError("Invalid persisted embedding specification")
+        for key in ("query_prompt_name", "document_prompt_name"):
+            value = data.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError("Invalid persisted embedding specification")
+        return cls(
+            model=model.strip(),
+            truncate_dim=truncate_dim,
+            query_prefix=data.get("query_prefix"),
+            document_prefix=data.get("document_prefix"),
+            query_prompt_name=(
+                data["query_prompt_name"].strip() if data.get("query_prompt_name") is not None else None
+            ),
+            document_prompt_name=(
+                data["document_prompt_name"].strip() if data.get("document_prompt_name") is not None else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingSettings:
+    model: str = DEFAULT_EMBEDDING_MODEL
+    max_concurrency: int = 1
+    batch_size: int = 16
     cpu_threads: int | None = None
     dtype: EmbeddingDtype = "float32"
     text_only: bool = True
@@ -168,6 +244,17 @@ class EmbeddingSettings:
     document_prefix: str | None = None
     query_prompt_name: str | None = None
     document_prompt_name: str | None = None
+
+    @property
+    def spec(self) -> EmbeddingSpec:
+        return EmbeddingSpec(
+            model=self.model,
+            truncate_dim=self.truncate_dim,
+            query_prefix=self.query_prefix,
+            document_prefix=self.document_prefix,
+            query_prompt_name=self.query_prompt_name,
+            document_prompt_name=self.document_prompt_name,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -880,33 +967,48 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         ),
     )
 
-    embedding_raw = raw.get("embedding") or {}
+    embedding_raw = raw.get("embedding")
+    if embedding_raw is None:
+        embedding_raw = {}
+    if not isinstance(embedding_raw, dict):
+        raise ValueError("embedding must be a mapping.")
+
+    def _strict_positive_int(value: Any, *, name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer.")
+        return value
+
     cpu_threads_raw = embedding_raw.get("cpu_threads", 2)
-    if cpu_threads_raw is None:
-        embedding_cpu_threads: int | None = None
-    elif isinstance(cpu_threads_raw, bool):
-        raise ValueError("embedding.cpu_threads must be a positive integer or null.")
-    else:
-        embedding_cpu_threads = _positive_int(
-            cpu_threads_raw,
-            name="embedding.cpu_threads",
-            default=2,
-        )
+    embedding_cpu_threads: int | None = (
+        None
+        if cpu_threads_raw is None
+        else _strict_positive_int(cpu_threads_raw, name="embedding.cpu_threads")
+    )
     truncate_dim_raw = embedding_raw.get("truncate_dim")
-    if truncate_dim_raw is None:
-        embedding_truncate_dim: int | None = None
-    elif isinstance(truncate_dim_raw, bool):
-        raise ValueError("embedding.truncate_dim must be a positive integer or null.")
-    else:
-        embedding_truncate_dim = _positive_int(
-            truncate_dim_raw,
-            name="embedding.truncate_dim",
-            default=0,
-        )
-    dtype_raw = str(embedding_raw.get("dtype", "float32")).strip().lower()
-    if dtype_raw not in ("float32", "bfloat16", "auto"):
+    embedding_truncate_dim: int | None = (
+        None
+        if truncate_dim_raw is None
+        else _strict_positive_int(truncate_dim_raw, name="embedding.truncate_dim")
+    )
+    max_concurrency_raw = embedding_raw.get("max_concurrency", 1)
+    embedding_max_concurrency = (
+        1
+        if max_concurrency_raw is None
+        else _strict_positive_int(max_concurrency_raw, name="embedding.max_concurrency")
+    )
+    batch_size_raw = embedding_raw.get("batch_size", 16)
+    embedding_batch_size = (
+        16 if batch_size_raw is None else _strict_positive_int(batch_size_raw, name="embedding.batch_size")
+    )
+
+    dtype_raw = embedding_raw.get("dtype", "float32")
+    if not isinstance(dtype_raw, str):
         raise ValueError("embedding.dtype must be one of: float32, bfloat16, auto.")
-    embedding_dtype: EmbeddingDtype = dtype_raw  # type: ignore[assignment]
+    dtype_normalized = dtype_raw.strip().lower()
+    if dtype_normalized not in ("float32", "bfloat16", "auto"):
+        raise ValueError("embedding.dtype must be one of: float32, bfloat16, auto.")
+    embedding_dtype: EmbeddingDtype = dtype_normalized  # type: ignore[assignment]
+
     text_only_raw = embedding_raw.get("text_only", True)
     if not isinstance(text_only_raw, bool):
         raise ValueError("embedding.text_only must be a boolean.")
@@ -918,28 +1020,40 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             raise ValueError(f"{name} must be a string or null.")
         return value
 
+    def _optional_prompt_name(value: Any, name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{name} must be a non-empty string or null.")
+        return value.strip()
+
     query_prefix = _optional_prefix(embedding_raw.get("query_prefix"), "embedding.query_prefix")
     document_prefix = _optional_prefix(embedding_raw.get("document_prefix"), "embedding.document_prefix")
-    query_prompt_name = _optional_string(embedding_raw.get("query_prompt_name"))
-    document_prompt_name = _optional_string(embedding_raw.get("document_prompt_name"))
+    query_prompt_name = _optional_prompt_name(
+        embedding_raw.get("query_prompt_name"), "embedding.query_prompt_name"
+    )
+    document_prompt_name = _optional_prompt_name(
+        embedding_raw.get("document_prompt_name"), "embedding.document_prompt_name"
+    )
     if query_prefix is not None and query_prompt_name is not None:
         raise ValueError("Set only one of embedding.query_prefix or embedding.query_prompt_name.")
     if document_prefix is not None and document_prompt_name is not None:
         raise ValueError("Set only one of embedding.document_prefix or embedding.document_prompt_name.")
 
-    embedding_model_name = str(
-        embedding_raw.get("model", raw.get("embedding_model", DEFAULT_EMBEDDING_MODEL))
-    ).strip()
-    if not embedding_model_name:
+    if "model" in embedding_raw:
+        model_raw = embedding_raw["model"]
+    elif "embedding_model" in raw:
+        model_raw = raw["embedding_model"]
+    else:
+        model_raw = DEFAULT_EMBEDDING_MODEL
+    if not isinstance(model_raw, str) or not model_raw.strip():
         raise ValueError("embedding.model must be a non-empty string.")
+    embedding_model_name = model_raw.strip()
+
     embedding = EmbeddingSettings(
         model=embedding_model_name,
-        max_concurrency=_positive_int(
-            embedding_raw.get("max_concurrency"),
-            name="embedding.max_concurrency",
-            default=1,
-        ),
-        batch_size=_positive_int(embedding_raw.get("batch_size"), name="embedding.batch_size", default=16),
+        max_concurrency=embedding_max_concurrency,
+        batch_size=embedding_batch_size,
         cpu_threads=embedding_cpu_threads,
         dtype=embedding_dtype,
         text_only=text_only_raw,
