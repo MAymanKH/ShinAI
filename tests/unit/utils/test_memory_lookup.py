@@ -30,7 +30,9 @@ async def test_search_rechecks_scope_and_scores_before_reranking(memory_archive,
         ]
     )
     index = SimpleNamespace(
-        available=True, search=AsyncMock(return_value=[("private", 1), ("weak", 0.3), ("best", 0.9)])
+        available=True,
+        ensure_search_collection=AsyncMock(),
+        search=AsyncMock(return_value=[("private", 1), ("weak", 0.3), ("best", 0.9)]),
     )
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(

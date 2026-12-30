@@ -706,7 +706,6 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
     qdrant_v1 = _FakeQdrantServer()
     index_v1 = QdrantIndex(
         MemorySettings(db_path, "http://test", "gemma_v1", 1),
-        v1_spec,
         transport=httpx.MockTransport(qdrant_v1.handle),
     )
     async with index_v1.client:
@@ -729,7 +728,6 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
     qdrant_v2 = _FakeQdrantServer()
     index_v2 = QdrantIndex(
         MemorySettings(db_path, "http://test", "gemma_v2", 1),
-        v2_spec,
         transport=httpx.MockTransport(qdrant_v2.handle),
     )
     async with index_v2.client:
@@ -739,7 +737,6 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
     # Now point archive_v2 at the ORIGINAL Qdrant collection (identical IDs, count=2, dim=4, Cosine!).
     stale_v1_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "gemma_v1", 1),
-        v2_spec,
         transport=httpx.MockTransport(qdrant_v1.handle),
     )
     qdrant_v1.requests.clear()
@@ -767,7 +764,7 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
         # 3. Direct semantic search MUST reject and never send points/query.
         qdrant_v1.requests.clear()
         with pytest.raises(ValueError, match="embedding_spec differs"):
-            await stale_v1_index.search([0.0, 0.0, 1.0, 0.0], None, 4)
+            await stale_v1_index.search([0.0, 0.0, 1.0, 0.0], None, 4, spec=v2_spec)
         assert ("POST", "points/query") not in qdrant_v1.requests
 
         # 4. memory_lookup_tool MUST reject semantic search before encoding, preserve metadata
@@ -814,21 +811,19 @@ async def test_qdrant_spec_validation_caches_repeated_reads_and_revalidates_afte
     qdrant = _FakeQdrantServer()
     writer_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "gemma_cache", 1),
-        spec,
         transport=httpx.MockTransport(qdrant.handle),
     )
     async with writer_index.client:
         assert (await sync(archive, writer_index))["pending"] == 0
         # After write validation, first search on the same index does ZERO extra GET requests.
         qdrant.requests.clear()
-        hits = await writer_index.search([1.0, 0.0, 0.0, 0.0], None, 4)
+        hits = await writer_index.search([1.0, 0.0, 0.0, 0.0], None, 4, spec=spec)
         assert hits == [("m1", 1.0)]
         assert qdrant.requests == [("POST", "points/query")]
 
     # Fresh reader index validates ONCE on first search, then issues zero GETs on repeated reads.
     reader_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "gemma_cache", 1),
-        spec,
         transport=httpx.MockTransport(qdrant.handle),
     )
     monkeypatch.setattr(memory_lookup, "get_archive", lambda: archive)
@@ -858,12 +853,12 @@ async def test_qdrant_spec_validation_caches_repeated_reads_and_revalidates_afte
         qdrant.fail_next_query = True
         qdrant.requests.clear()
         with pytest.raises(httpx.HTTPStatusError):
-            await reader_index.search([1.0, 0.0, 0.0, 0.0], None, 4)
+            await reader_index.search([1.0, 0.0, 0.0, 0.0], None, 4, spec=spec)
         assert not reader_index.available
         reader_index.retry_at = 0.0
 
         qdrant.requests.clear()
-        hits = await reader_index.search([1.0, 0.0, 0.0, 0.0], None, 4)
+        hits = await reader_index.search([1.0, 0.0, 0.0, 0.0], None, 4, spec=spec)
         assert hits == [("m1", 1.0)]
         assert qdrant.requests == [("GET", ""), ("POST", "points/query")]
 
@@ -892,7 +887,6 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
         }
     legacy_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "legacy_col", 1),
-        spec,
         transport=httpx.MockTransport(legacy_qdrant.handle),
     )
 
@@ -906,7 +900,7 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
         with pytest.raises(ValueError, match="lacks persisted embedding_spec metadata"):
             await verify(archive, legacy_index)
         with pytest.raises(ValueError, match="lacks persisted embedding_spec metadata"):
-            await legacy_index.search([1.0, 0.0, 0.0, 0.0], None, 4)
+            await legacy_index.search([1.0, 0.0, 0.0, 0.0], None, 4, spec=spec)
         assert ("POST", "points/query") not in legacy_qdrant.requests
         with pytest.raises(ValueError, match="lacks persisted embedding_spec metadata"):
             await sync(archive, legacy_index, rebuild=True)
@@ -915,7 +909,6 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
     empty_legacy_qdrant = _FakeQdrantServer(size=4, distance="Cosine", metadata=None)
     empty_legacy_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "empty_legacy", 1),
-        spec,
         transport=httpx.MockTransport(empty_legacy_qdrant.handle),
     )
     async with empty_legacy_index.client:
@@ -927,14 +920,13 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
     fresh_qdrant = _FakeQdrantServer()
     fresh_index = QdrantIndex(
         MemorySettings(db_path, "http://test", "fresh_col", 1),
-        spec,
         transport=httpx.MockTransport(fresh_qdrant.handle),
     )
     async with fresh_index.client:
         assert (await sync(archive, fresh_index, rebuild=True)) == {"total": 2, "pending": 0, "vectors": 2}
         assert fresh_qdrant.metadata == {"embedding_spec": spec.to_dict()}
         assert (await verify(archive, fresh_index))["verified"] == 2
-        assert len(await fresh_index.search([1.0, 0.0, 0.0, 0.0], None, 4)) == 2
+        assert len(await fresh_index.search([1.0, 0.0, 0.0, 0.0], None, 4, spec=spec)) == 2
 
 
 @pytest.mark.asyncio
@@ -964,7 +956,6 @@ async def test_direct_chroma_e5_migration_writes_full_spec_to_sqlite_and_qdrant(
     qdrant = _FakeQdrantServer()
     index = QdrantIndex(
         MemorySettings(archive.path, "http://test", "e5_migrated", 1),
-        e5_spec,
         transport=httpx.MockTransport(qdrant.handle),
     )
     async with index.client:

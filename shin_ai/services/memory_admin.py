@@ -41,9 +41,7 @@ async def sync(
 ) -> dict:
     if reembed:
         if archive.needs_reembed(force=force):
-            await index.ensure_fresh_collection(
-                expected_dimension=archive.spec.truncate_dim, spec=archive.spec
-            )
+            await index.ensure_fresh_collection(archive.spec)
             archive.reset_embeddings(force=force)
     else:
         archive.indexed_dimension()
@@ -85,7 +83,7 @@ async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
 
 async def _maintain(archive, command, *, force: bool = False):
     settings = get_settings()
-    index = QdrantIndex(settings.memory, archive.spec)
+    index = QdrantIndex(settings.memory)
     try:
         async with index.client:
             if command == "verify":

@@ -256,7 +256,9 @@ async def test_empty_collections_skip_encoding_and_non_empty_collections_share_o
     get_archive().insert(
         [Memory("a", "past memory", {"timestamp": 100}, "passage", np.array([1, 0], dtype="<f4").tobytes())]
     )
-    index = SimpleNamespace(available=True, search=AsyncMock(return_value=[("a", 0.99)]))
+    index = SimpleNamespace(
+        available=True, ensure_search_collection=AsyncMock(), search=AsyncMock(return_value=[("a", 0.99)])
+    )
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
 
     with embeddings.interaction_embedding_scope():

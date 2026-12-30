@@ -10,7 +10,7 @@ import json
 import time
 
 from shin_ai.services.embeddings import get_embedding_service
-from shin_ai.services.memory_index import QdrantIndex, get_index
+from shin_ai.services.memory_index import get_index
 from shin_ai.settings import get_settings
 from shin_ai.utils.db import get_archive
 from shin_ai.utils.logger_config import logger
@@ -212,8 +212,7 @@ async def _fetch_keyword_rows(
     try:
         if not index.available:
             raise ConnectionError("Qdrant retry cooldown")
-        if isinstance(index, QdrantIndex):
-            await index.ensure_search_collection(dimension, spec=archive.spec)
+        await index.ensure_search_collection(dimension, spec=archive.spec)
         query = (await get_embedding_service().encode_query(normalized)).tolist()
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
@@ -221,10 +220,7 @@ async def _fetch_keyword_rows(
         # Old points lack chat_type. Widen once if local privacy checks remove a full page.
         sizes = (limit * 6, limit * 24) if qdrant_filter != where_filter else (limit * 3,)
         for size in sizes:
-            if isinstance(index, QdrantIndex):
-                hits = await index.search(query, qdrant_filter, size, spec=archive.spec)
-            else:
-                hits = await index.search(query, qdrant_filter, size)
+            hits = await index.search(query, qdrant_filter, size, spec=archive.spec)
             ids = [key for key, score in hits if within_distance(score, gate)]
             rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
             if rows or len(ids) < size:

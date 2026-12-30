@@ -112,7 +112,11 @@ async def test_memory_recency_returns_newest_records_under_load(memory_archive):
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_keyword_memory_lookup_encodes_once_per_query(memory_archive, monkeypatch):
-    index = SimpleNamespace(available=True, search=AsyncMock(return_value=[("old-memory", 1.0)]))
+    index = SimpleNamespace(
+        available=True,
+        ensure_search_collection=AsyncMock(),
+        search=AsyncMock(return_value=[("old-memory", 1.0)]),
+    )
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     encoded: list[str] = []
 

@@ -77,7 +77,9 @@ async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors
         ]
     )
     hits = [("private-dm", 1.0), ("legacy-other", 0.99), ("public-group", 0.95)]
-    index = SimpleNamespace(available=True, search=AsyncMock(return_value=hits))
+    index = SimpleNamespace(
+        available=True, ensure_search_collection=AsyncMock(), search=AsyncMock(return_value=hits)
+    )
     embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
@@ -106,10 +108,10 @@ async def test_legacy_dm_hits_cannot_fill_the_first_page_of_group_recall(memory_
     records.append(_mem("visible", 25, "77", "GROUP", vec=vector))
     memory_archive.insert(records)
 
-    async def search(query, where, limit):
+    async def search(query, where, limit, *, spec):
         return [(record.id, 1.0) for record in records[:limit]]
 
-    index = SimpleNamespace(available=True, search=search)
+    index = SimpleNamespace(available=True, ensure_search_collection=AsyncMock(), search=search)
     embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)

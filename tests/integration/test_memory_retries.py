@@ -79,16 +79,16 @@ async def test_restart_retries_unconfirmed_points_without_embedding_twice(memory
     embed = AsyncMock(return_value=np.array([1.0, 0.0]))
     monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_document=embed))
     await memory.save_memory("telegram", 1, "sam", "private prompt", "answer")
-    index = worker.QdrantIndex(settings, memory_archive.spec, transport=httpx.MockTransport(server))
+    index = worker.QdrantIndex(settings, transport=httpx.MockTransport(server))
     async with index.client:
         with pytest.raises(httpx.ReadTimeout):
             await worker.index_batch(memory_archive, index)
         assert not index.available
         assert memory_archive.status() == {"total": 1, "pending": 1, "vectors": 1}
         with pytest.raises(ConnectionError):
-            await index.search([1, 0], None, 1)
+            await index.search([1, 0], None, 1, spec=memory_archive.spec)
     archive = MemoryArchive(memory_archive.path, memory_archive.model)
-    index = worker.QdrantIndex(settings, archive.spec, transport=httpx.MockTransport(server))
+    index = worker.QdrantIndex(settings, transport=httpx.MockTransport(server))
     async with index.client:
         assert await worker.index_batch(archive, index) == 1
         assert await worker.index_batch(archive, index) == 0
@@ -163,13 +163,14 @@ async def test_upsert_preserves_float32_components(memory_archive):
 
     index = worker.QdrantIndex(
         MemorySettings(memory_archive.path, "http://test", "memories", 1),
-        memory_archive.spec,
         transport=httpx.MockTransport(server),
     )
     index._validated = (1024, memory_archive.spec)
     index._indexes_ready = True
     async with index.client:
-        await index.upsert(records, {record.id: record.vector for record in records})
+        await index.upsert(
+            records, {record.id: record.vector for record in records}, spec=memory_archive.spec
+        )
 
 
 @pytest.mark.parametrize(

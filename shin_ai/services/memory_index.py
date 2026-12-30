@@ -46,13 +46,7 @@ def _payload(record: Memory) -> dict:
 
 
 class QdrantIndex:
-    def __init__(
-        self,
-        settings: MemorySettings,
-        spec: EmbeddingSpec | None = None,
-        *,
-        transport=None,
-    ):
+    def __init__(self, settings: MemorySettings, *, transport=None):
         self.client = httpx.AsyncClient(
             base_url=f"{settings.qdrant_url}/collections/{settings.collection}/",
             headers={"api-key": settings.api_key} if settings.api_key else {},
@@ -60,7 +54,6 @@ class QdrantIndex:
             trust_env=False,
             transport=transport,
         )
-        self.spec = spec
         self.timeout = settings.timeout_seconds
         self.retry_at = 0.0
         self._validated: tuple[int, EmbeddingSpec] | None = None
@@ -70,12 +63,6 @@ class QdrantIndex:
     @property
     def available(self) -> bool:
         return time.monotonic() >= self.retry_at
-
-    def _resolve_spec(self, spec: EmbeddingSpec | None) -> EmbeddingSpec:
-        resolved = spec if spec is not None else self.spec
-        if resolved is None:
-            raise ValueError("Embedding specification is required to validate Qdrant collection")
-        return resolved
 
     @staticmethod
     def _validate_collection_info(
@@ -129,12 +116,11 @@ class QdrantIndex:
             self.retry_at = time.monotonic() + _RETRY_SECONDS
             raise
 
-    async def ensure_collection(self, dimension: int, *, spec: EmbeddingSpec | None = None) -> None:
-        expected_spec = self._resolve_spec(spec)
-        if self._validated == (dimension, expected_spec) and self._indexes_ready:
+    async def ensure_collection(self, dimension: int, *, spec: EmbeddingSpec) -> None:
+        if self._validated == (dimension, spec) and self._indexes_ready:
             return
         async with self._setup:
-            if self._validated == (dimension, expected_spec) and self._indexes_ready:
+            if self._validated == (dimension, spec) and self._indexes_ready:
                 return
             info = await self._request("GET", "", allowed=(404,))
             if info is None:
@@ -143,37 +129,33 @@ class QdrantIndex:
                     "",
                     {
                         "vectors": {"size": dimension, "distance": "Cosine", "on_disk": True},
-                        "metadata": {_EMBEDDING_SPEC_KEY: expected_spec.to_dict()},
+                        "metadata": {_EMBEDDING_SPEC_KEY: spec.to_dict()},
                     },
                     allowed=(409,),
                 )
                 info = await self._request("GET", "")
-            self._validate_collection_info(info, dimension=dimension, spec=expected_spec)
+            self._validate_collection_info(info, dimension=dimension, spec=spec)
             for key, kind in _FIELDS.items():
                 if key not in info["payload_schema"]:
                     await self._request("PUT", "index?wait=true", {"field_name": key, "field_schema": kind})
-            self._validated = (dimension, expected_spec)
+            self._validated = (dimension, spec)
             self._indexes_ready = True
 
-    async def ensure_search_collection(self, dimension: int, *, spec: EmbeddingSpec | None = None) -> None:
+    async def ensure_search_collection(self, dimension: int, *, spec: EmbeddingSpec) -> None:
         if not self.available:
             raise ConnectionError("Qdrant retry cooldown")
-        expected_spec = self._resolve_spec(spec)
-        if self._validated == (dimension, expected_spec):
+        if self._validated == (dimension, spec):
             return
         async with self._setup:
-            if self._validated == (dimension, expected_spec):
+            if self._validated == (dimension, spec):
                 return
             info = await self._request("GET", "", allowed=(404,))
             if info is None:
                 raise ValueError("Qdrant collection does not exist. Run sync or rebuild before searching.")
-            self._validate_collection_info(info, dimension=dimension, spec=expected_spec)
-            self._validated = (dimension, expected_spec)
+            self._validate_collection_info(info, dimension=dimension, spec=spec)
+            self._validated = (dimension, spec)
 
-    async def ensure_fresh_collection(
-        self, expected_dimension: int | None = None, *, spec: EmbeddingSpec | None = None
-    ) -> None:
-        expected_spec = self._resolve_spec(spec)
+    async def ensure_fresh_collection(self, spec: EmbeddingSpec) -> None:
         info = await self._request("GET", "", allowed=(404,))
         if info is None:
             return
@@ -182,12 +164,11 @@ class QdrantIndex:
             raise ValueError(
                 "Qdrant collection already contains points. Set memory.collection to a fresh collection name before reembedding."
             )
-        self._validate_collection_info(info, dimension=expected_dimension, spec=expected_spec)
+        self._validate_collection_info(info, dimension=spec.truncate_dim, spec=spec)
 
     async def verify_collection(
-        self, dimension: int | None, expected_count: int, *, spec: EmbeddingSpec | None = None
+        self, dimension: int | None, expected_count: int, *, spec: EmbeddingSpec
     ) -> None:
-        expected_spec = self._resolve_spec(spec)
         info = await self._request("GET", "", allowed=(404,))
         if info is None:
             if expected_count > 0:
@@ -196,7 +177,7 @@ class QdrantIndex:
         self._validate_collection_info(
             info,
             dimension=dimension,
-            spec=expected_spec,
+            spec=spec,
             require_spec=expected_count > 0 or dimension is not None,
         )
         counted = await self._request("POST", "points/count", {"exact": True})
@@ -205,9 +186,7 @@ class QdrantIndex:
                 "Qdrant point count differs from archive. Run rebuild against a fresh collection."
             )
 
-    async def upsert(
-        self, records: list[Memory], vectors: dict[str, bytes], *, spec: EmbeddingSpec | None = None
-    ) -> None:
+    async def upsert(self, records: list[Memory], vectors: dict[str, bytes], *, spec: EmbeddingSpec) -> None:
         import numpy as np
 
         await self.ensure_collection(len(vectors[records[0].id]) // 4, spec=spec)
@@ -237,7 +216,7 @@ class QdrantIndex:
         where: dict | None,
         limit: int,
         *,
-        spec: EmbeddingSpec | None = None,
+        spec: EmbeddingSpec,
     ) -> list[tuple[str, float]]:
         await self.ensure_search_collection(len(vector), spec=spec)
         body = {"query": vector, "limit": limit, "with_payload": ["memory_id"]}
@@ -291,8 +270,7 @@ _wakeup: asyncio.Event | None = None
 def get_index() -> QdrantIndex:
     global _index
     if _index is None:
-        settings = get_settings()
-        _index = QdrantIndex(settings.memory, settings.embedding.spec)
+        _index = QdrantIndex(get_settings().memory)
     return _index
 
 
