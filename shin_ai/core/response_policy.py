@@ -61,16 +61,19 @@ _INLINE_BRACKETED_SKIP = re.compile(
 _BARE_SKIP = re.compile(r"^[.,!?\s]*SKIP[.,!?\s]*$", re.IGNORECASE)
 _MEMORY_CALL_NAME = r"(?:(?:functions|tools|tool|default_api)\.)?update_memory"
 # Remove complete or incomplete update_memory calls before parsing reply separators or tags.
-_LEAKED_MEMORY_CALL_START = re.compile(
-    r"(?:\*\*|`)*(?:"
+_DIRECT_MEMORY_CALL = (
     rf"(?<!\w){_MEMORY_CALL_NAME}(?:\*\*|`)*\s*(?::\s*\{{|[\(\{{])"
     rf"|\[\s*{_MEMORY_CALL_NAME}\s*\][ \t]*(?::[ \t]*\{{|[\(\{{])"
     rf"|\[\s*{_MEMORY_CALL_NAME}\b"
+)
+_LEAKED_MEMORY_CALL_START = re.compile(
+    rf"(?:\*\*|`)*(?:{_DIRECT_MEMORY_CALL}"
     r"|(?P<json>\{\s*[\"']|\[\s*[\{\[])"
     r")",
     re.IGNORECASE,
 )
 _JSON_MEMORY_CALL_MARKER = re.compile(
+    rf"{_DIRECT_MEMORY_CALL}|"
     r"[{,]\s*(?:"
     rf"[\"'](?:name|tool(?:_name)?|function)[\"']\s*:\s*[\"']{_MEMORY_CALL_NAME}(?:[\"']|\r?\n|$)"
     rf"|[\"']{_MEMORY_CALL_NAME}[\"']\s*:\s*\{{"
@@ -394,7 +397,7 @@ def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
                 depth -= 1
             idx += 1
         if json_start != -1 and _JSON_MEMORY_CALL_MARKER.search(text, open_idx, idx) is None:
-            cursor = idx if depth == 0 else open_idx + 1
+            cursor = idx
             continue
         if depth == 0:
             trailing = _TRAILING_WRAPPER.match(text, idx)

@@ -430,6 +430,8 @@ def test_has_provider_reply_skips_full_parse_for_normal_text_without_blind_spots
 
 def test_extended_leaked_memory_call_shapes_strip_cleanly_including_fenced_and_truncated() -> None:
     complete_cases = (
+        '[[update_memory key="name" value="secret"]]',
+        '{"content":"update_memory(value=\'secret\')"}',
         '{"name":"update_memory","arguments":{"value":"secret"}}',
         '{\n  "name": "update_memory",\n  "arguments": {\n    "value": "secret --- [SKIP]"\n  }\n}',
         r'{"name": "update_memory", "arguments": "{\"value\": \"secret\"}"}',
