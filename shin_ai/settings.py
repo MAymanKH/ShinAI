@@ -133,6 +133,7 @@ class TranscriptionSettings:
 
 
 DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
+DEFAULT_EMBEDDING_MAX_SEQ_LENGTH = 1024
 LEGACY_CHROMA_EMBEDDING_MODEL = "intfloat/multilingual-e5-large"
 LEGACY_CHROMA_EMBEDDING_DIM = 1024
 _NATIVE_DIMENSIONS = {
@@ -226,6 +227,7 @@ class EmbeddingSettings:
     model: str = DEFAULT_EMBEDDING_MODEL
     max_concurrency: int = 1
     batch_size: int = 16
+    max_seq_length: int | None = DEFAULT_EMBEDDING_MAX_SEQ_LENGTH
     cpu_threads: int | None = None
     dtype: EmbeddingDtype = "float32"
     text_only: bool = True
@@ -990,6 +992,12 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     embedding_batch_size = (
         16 if batch_size_raw is None else _strict_positive_int(batch_size_raw, name="embedding.batch_size")
     )
+    max_seq_length_raw = embedding_raw.get("max_seq_length", DEFAULT_EMBEDDING_MAX_SEQ_LENGTH)
+    embedding_max_seq_length: int | None = (
+        None
+        if max_seq_length_raw is None
+        else _strict_positive_int(max_seq_length_raw, name="embedding.max_seq_length")
+    )
 
     dtype_raw = embedding_raw.get("dtype", "float32")
     if not isinstance(dtype_raw, str):
@@ -1045,6 +1053,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         model=embedding_model_name,
         max_concurrency=embedding_max_concurrency,
         batch_size=embedding_batch_size,
+        max_seq_length=embedding_max_seq_length,
         cpu_threads=embedding_cpu_threads,
         dtype=embedding_dtype,
         text_only=text_only_raw,

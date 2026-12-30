@@ -115,6 +115,16 @@ def _configure_torch_cpu_threads(cpu_threads: int | None) -> None:
         pass
 
 
+def _apply_max_seq_length(model: Any, max_seq_length: int | None) -> None:
+    if max_seq_length is None or not hasattr(model, "max_seq_length"):
+        return
+    current = getattr(model, "max_seq_length", None)
+    if current is None or (
+        isinstance(current, int) and not isinstance(current, bool) and current > max_seq_length
+    ):
+        model.max_seq_length = max_seq_length
+
+
 def _default_model_factory(settings: EmbeddingSettings):
     from sentence_transformers import SentenceTransformer
 
@@ -182,15 +192,22 @@ class EmbeddingService:
                     },
                 )
                 if self._model_factory is not None:
-                    self._model = self._model_factory(self.settings)
+                    model = self._model_factory(self.settings)
                 else:
-                    self._model = _default_model_factory(self.settings)
+                    model = _default_model_factory(self.settings)
+                _apply_max_seq_length(model, self.settings.max_seq_length)
+                self._model = model
+                effective_max_seq_length = getattr(model, "max_seq_length", None)
                 logger.info(
-                    "Embedding model '%s' loaded.",
+                    "Embedding model '%s' loaded (max_seq_length=%s).",
                     self.settings.model,
+                    effective_max_seq_length,
                     extra={
                         "event_name": "model.ready",
-                        "event_fields": {"cpu_threads": self.settings.cpu_threads},
+                        "event_fields": {
+                            "cpu_threads": self.settings.cpu_threads,
+                            "max_seq_length": effective_max_seq_length,
+                        },
                     },
                 )
         return self._model

@@ -147,6 +147,8 @@ embedding:
   model: google/embeddinggemma-2
   max_concurrency: 1
   batch_size: 16
+  # Cap input tokens for models without a built-in limit (e.g. google/embeddinggemma-2); set null to keep model default.
+  max_seq_length: 1024
   # Max PyTorch CPU threads for embedding inference (set to null to keep PyTorch's default).
   cpu_threads: 2
   # float32 is ~5.8x faster than bfloat16 on CPUs without native BF16; use bfloat16 to save RAM.

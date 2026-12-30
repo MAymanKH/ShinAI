@@ -423,10 +423,23 @@ def test_embedding_settings_defaults_and_validation(tmp_path) -> None:
     }
     settings = parse_settings(base_provider, project_root=tmp_path)
     assert settings.embedding.model == "google/embeddinggemma-2"
+    assert settings.embedding.max_seq_length == 1024
     assert settings.embedding.dtype == "float32"
     assert settings.embedding.text_only is True
     assert settings.embedding.truncate_dim is None
     assert settings.retrieval.lookup_max_distance == 0.34
+
+    custom_seq = parse_settings(
+        {**base_provider, "embedding": {"max_seq_length": 512}},
+        project_root=tmp_path,
+    )
+    assert custom_seq.embedding.max_seq_length == 512
+
+    uncapped_seq = parse_settings(
+        {**base_provider, "embedding": {"max_seq_length": None}},
+        project_root=tmp_path,
+    )
+    assert uncapped_seq.embedding.max_seq_length is None
 
     e5_settings = parse_settings(
         {**base_provider, "embedding": {"model": "intfloat/multilingual-e5-large"}},
@@ -466,6 +479,10 @@ def test_embedding_settings_defaults_and_validation(tmp_path) -> None:
         ({"embedding": {"truncate_dim": 1024}}, "exceeds native dimension 768"),
         ({"embedding": {"max_concurrency": True}}, "embedding.max_concurrency"),
         ({"embedding": {"batch_size": False}}, "embedding.batch_size"),
+        ({"embedding": {"max_seq_length": 0}}, "embedding.max_seq_length"),
+        ({"embedding": {"max_seq_length": -5}}, "embedding.max_seq_length"),
+        ({"embedding": {"max_seq_length": True}}, "embedding.max_seq_length"),
+        ({"embedding": {"max_seq_length": "1024"}}, "embedding.max_seq_length"),
         ({"embedding": {"query_prefix": 123}}, "embedding.query_prefix"),
         ({"embedding": {"document_prefix": False}}, "embedding.document_prefix"),
         ({"embedding": {"query_prompt_name": 123}}, "embedding.query_prompt_name"),
@@ -479,3 +496,61 @@ def test_embedding_settings_defaults_and_validation(tmp_path) -> None:
     for override, match in invalid_cases:
         with pytest.raises(ValueError, match=match):
             parse_settings({**base_provider, **override}, project_root=tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_max_seq_length_clamps_only_downward_or_when_unset() -> None:
+    class _SeqModel(_FakeModel):
+        def __init__(self, max_seq_length: int | None) -> None:
+            super().__init__()
+            self.max_seq_length = max_seq_length
+
+    # Unbounded model (like EmbeddingGemma 2's 10**30) is clamped down to configured limit.
+    unbounded = _SeqModel(10**30)
+    svc = EmbeddingService(
+        EmbeddingSettings(model="google/embeddinggemma-2", max_seq_length=1024),
+        model_factory=lambda _cfg: unbounded,
+    )
+    await svc.encode_query("hi")
+    assert unbounded.max_seq_length == 1024
+    await svc.close()
+
+    # Model with a smaller native limit (like E5's 512) is never raised above its native limit.
+    e5 = _SeqModel(512)
+    svc_e5 = EmbeddingService(
+        EmbeddingSettings(model="intfloat/multilingual-e5-large", max_seq_length=1024),
+        model_factory=lambda _cfg: e5,
+    )
+    await svc_e5.encode_query("hi")
+    assert e5.max_seq_length == 512
+    await svc_e5.close()
+
+    # Smaller configured limit clamps down even models with a native limit.
+    e5_tight = _SeqModel(512)
+    svc_e5_tight = EmbeddingService(
+        EmbeddingSettings(model="intfloat/multilingual-e5-large", max_seq_length=256),
+        model_factory=lambda _cfg: e5_tight,
+    )
+    await svc_e5_tight.encode_query("hi")
+    assert e5_tight.max_seq_length == 256
+    await svc_e5_tight.close()
+
+    # Model with max_seq_length=None gets capped.
+    unset = _SeqModel(None)
+    svc_unset = EmbeddingService(
+        EmbeddingSettings(model="custom", max_seq_length=1024),
+        model_factory=lambda _cfg: unset,
+    )
+    await svc_unset.encode_query("hi")
+    assert unset.max_seq_length == 1024
+    await svc_unset.close()
+
+    # max_seq_length=None in settings leaves model's native limit untouched.
+    untouched = _SeqModel(10**30)
+    svc_uncapped = EmbeddingService(
+        EmbeddingSettings(model="google/embeddinggemma-2", max_seq_length=None),
+        model_factory=lambda _cfg: untouched,
+    )
+    await svc_uncapped.encode_query("hi")
+    assert untouched.max_seq_length == 10**30
+    await svc_uncapped.close()
