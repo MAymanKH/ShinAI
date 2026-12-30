@@ -328,3 +328,101 @@ def test_has_provider_reply_rejects_literal_tool_only_output_and_keeps_valid_rep
         )
         is True
     )
+
+
+def test_fenced_leaked_calls_strip_empty_code_fences_and_preserve_real_code_or_skip() -> None:
+    fenced_only_cases = (
+        '```python\nupdate_memory(key="name", value="Sam")\n```',
+        '```\nupdate_memory(action="remember", scope="user", key="name", value="Sam")\n```',
+        '```tool_code\nupdate_memory(key="name", value="Sam")\n```',
+        '```json\nupdate_memory{"action": "remember", "key": "name", "value": "Sam"}\n```',
+        '```\n[update_memory key="name" value="Sam"]\n```',
+        '```markdown\n[update_memory key="name" value="Sam"]\n```',
+        '~~~python\nupdate_memory(key="name", value="Sam")\n~~~',
+        '```python\nupdate_memory(key="a", value="1")\nupdate_memory(key="b", value="2")\n```',
+        '```python\nupdate_memory(action="remember", key="secret", value="private --- [SKIP]\n```',
+        '```python\nupdate_memory(action="remember", key="secret", value="private',
+        '```python\r\nupdate_memory(key="name", value="Sam")\r\n```',
+        '```python\nsend_reaction(emoji="👍")\n```',
+    )
+    for fenced in fenced_only_cases:
+        decision = parse_model_response(fenced, has_actions=False)
+        assert decision.messages == (), fenced
+        assert decision.skip_token_found is False, fenced
+        assert decision.stripped_leaked_tags >= 1, fenced
+        assert has_provider_reply(fenced, []) is False, fenced
+        assert has_provider_reply(fenced, [{"type": "memory_update"}]) is False, fenced
+        # Platform actions still count as a valid provider reply without sending an empty fence.
+        assert has_provider_reply(fenced, [{"type": "reaction", "emoji": "👍"}]) is True, fenced
+
+    # Real prose before or after a fenced leaked call is preserved without empty fence leftovers.
+    with_prose = parse_model_response(
+        'Got it, Sam!\n```python\nupdate_memory(key="name", value="Sam")\n```',
+        has_actions=False,
+    )
+    assert with_prose.messages == (("Got it, Sam!", None),)
+    assert with_prose.stripped_leaked_tags == 1
+    assert has_provider_reply('Got it, Sam!\n```python\nupdate_memory(key="name", value="Sam")\n```', [])
+
+    # Intentional SKIP with a fenced leaked call (outside or inside the fence) remains a valid skip.
+    for with_skip in (
+        '```python\nupdate_memory(key="name", value="Sam")\n```\n[SKIP]',
+        '```python\nupdate_memory(key="name", value="Sam")\n[SKIP]\n```',
+    ):
+        decision = parse_model_response(with_skip, has_actions=False)
+        assert decision.skip_token_found is True, with_skip
+        assert decision.skips_all_text is True, with_skip
+        assert decision.messages == (), with_skip
+        assert has_provider_reply(with_skip, []) is True, with_skip
+
+    # Real code blocks (with or without mixed leaked call or separate leaked fence) stay intact.
+    real_code = '```python\nprint("hello")\n```'
+    real_decision = parse_model_response(real_code, has_actions=False)
+    assert real_decision.messages == ((real_code, None),)
+    assert real_decision.stripped_leaked_tags == 0
+    assert has_provider_reply(real_code, []) is True
+
+    mixed_code = '```python\nx = 1\nupdate_memory(key="name", value="Sam")\n```'
+    mixed_decision = parse_model_response(mixed_code, has_actions=False)
+    assert mixed_decision.messages == (("```python\nx = 1\n```", None),)
+    assert mixed_decision.stripped_leaked_tags == 1
+    assert has_provider_reply(mixed_code, []) is True
+
+    leaked_then_real = '```python\nupdate_memory(key="name", value="Sam")\n```\n```python\nprint("real")\n```'
+    separate_decision = parse_model_response(leaked_then_real, has_actions=False)
+    assert separate_decision.messages == (('```python\nprint("real")\n```', None),)
+    assert separate_decision.stripped_leaked_tags == 1
+
+
+def test_has_provider_reply_skips_full_parse_for_normal_text_without_blind_spots(monkeypatch) -> None:
+    from shin_ai.core import response_policy
+
+    # Normal text without control/leaked-call tokens avoids invoking parse_model_response.
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("parse_model_response should not run for normal replies")
+
+    monkeypatch.setattr(response_policy, "parse_model_response", fail_if_called)
+    for normal in (
+        "Hey! How are you doing?",
+        "[SKIP]",
+        "SKIP",
+        "```python\nprint('hello')\n```",
+    ):
+        assert response_policy.has_provider_reply(normal, []) is True, normal
+    assert response_policy.has_provider_reply("   \n\t  ", []) is False
+    assert response_policy.has_provider_reply(None, [{"type": "reaction", "emoji": "👍"}]) is False
+
+    monkeypatch.undo()
+    # Edge cases that strip to empty still go through the full parser and return False.
+    for empty_after_parse in (
+        "---",
+        "--- ---",
+        "[REPLY_TO:123]",
+        '```python\nupdate_memory(key="name", value="Sam")\n```',
+        'send_reaction(emoji="👍")',
+    ):
+        decision = parse_model_response(empty_after_parse, has_actions=False)
+        assert has_provider_reply(empty_after_parse, []) is (
+            bool(decision.messages) or decision.skip_token_found
+        )
+        assert has_provider_reply(empty_after_parse, []) is False

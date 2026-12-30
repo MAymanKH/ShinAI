@@ -43,7 +43,6 @@ from shin_ai.core.request_context import (
 )
 from shin_ai.core.response_policy import (
     filter_already_replied_targets,
-    has_provider_reply,
     is_platform_action,
     is_trivial_message,
     parse_model_response,
@@ -898,7 +897,20 @@ async def _execute_frozen_message(
                 platform=platform,
             )
 
-        if not has_provider_reply(answer, pending_actions):
+        platform_actions, memory_actions = [], []
+        for action in pending_actions:
+            if is_platform_action(action):
+                platform_actions.append(action)
+            else:
+                memory_actions.append(action)
+        response = (
+            parse_model_response(answer, has_actions=bool(platform_actions))
+            if isinstance(answer, str)
+            else None
+        )
+        if response is None or (
+            not platform_actions and not response.messages and not response.skip_token_found
+        ):
             logger.warning(
                 "[%s] AI exhausted attempts for chat=%s user=%s",
                 platform.platform_name,
@@ -920,12 +932,6 @@ async def _execute_frozen_message(
                 )
             return "failed", "providers_exhausted"
 
-        platform_actions, memory_actions = [], []
-        for action in pending_actions:
-            if is_platform_action(action):
-                platform_actions.append(action)
-            else:
-                memory_actions.append(action)
         action_result = await execute_pending_actions(
             platform=platform,
             msg=msg,
@@ -934,7 +940,6 @@ async def _execute_frozen_message(
         )
         sent_messages: list[str] = []
 
-        response = parse_model_response(answer or "", has_actions=bool(platform_actions))
         if response.skip_token_found and not response.skips_all_text:
             logger.debug("Stripped [SKIP] control token from combined text response")
 

@@ -84,6 +84,8 @@ def test_literal_or_incomplete_tool_call_triggers_fallback_while_skip_is_retaine
     for bad_answer in (
         'update_memory(action="remember", scope="user", key="name", value="Sam")',
         'update_memory(action="remember", scope="user", key="name", value="Sam --- [SKIP]',
+        '```python\nupdate_memory(key="name", value="Sam")\n```',
+        '```\n[update_memory key="name" value="Sam"]\n```',
         'send_reaction(emoji="👍")',
     ):
 

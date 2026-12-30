@@ -573,6 +573,8 @@ async def test_gemini_loop_enforces_write_cap_across_same_turn_key_retry_and_mod
     [
         'update_memory(action="remember", scope="user", key="name", value="Sam")',
         'update_memory(action="remember", scope="user", key="name", value="Sam --- [SKIP] [REPLY_TO:99]',
+        '```python\nupdate_memory(key="name", value="Sam")\n```',
+        '```\n[update_memory key="name" value="Sam"]\n```',
     ],
 )
 async def test_literal_or_incomplete_memory_call_falls_back_in_handler_and_never_leaks(

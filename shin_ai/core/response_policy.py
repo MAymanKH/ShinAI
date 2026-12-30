@@ -117,6 +117,12 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _CLOSING_PUNCTUATION = frozenset(".,!?;:،؛)]}")
 _FENCED_CODE_BLOCK_PATTERN = re.compile(r"(```[\s\S]*?```)")
+_FENCE_OPEN_PATTERN = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+# Any token that parse_model_response(..., has_actions=False) could strip without setting skip_token_found.
+_MAY_STRIP_TO_EMPTY = re.compile(
+    r"---|update_memory|reply|sticker|react|action|moderate_user|pin_group_message|rename_group|CAACAg",
+    re.IGNORECASE,
+)
 _BACKTICKED_MENTION_PATTERN = re.compile(
     r"(?<!`)(`{1,2})[ \t]*("
     r"<@!?u?:?\d{5,25}>"
@@ -159,6 +165,10 @@ def has_provider_reply(answer: str | None, pending_actions: Sequence[dict]) -> b
     if not isinstance(answer, str):
         return False
     if any(is_platform_action(action) for action in pending_actions):
+        return True
+    if not answer.strip():
+        return False
+    if _MAY_STRIP_TO_EMPTY.search(answer) is None:
         return True
     decision = parse_model_response(answer, has_actions=False)
     return bool(decision.messages) or decision.skip_token_found
@@ -391,25 +401,92 @@ def _strip_pattern(
     return _strip_spans(text, [match.span() for match in matches])
 
 
+def _find_fenced_blocks(text: str) -> list[tuple[int, int, int, int]]:
+    """Return (block_start, content_start, content_end, block_end) for Markdown fenced code blocks."""
+    blocks: list[tuple[int, int, int, int]] = []
+    open_block: tuple[int, int, str, int] | None = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(line)
+        line_body = line.rstrip("\r\n")
+        if open_block is None:
+            match = _FENCE_OPEN_PATTERN.match(line_body)
+            if match:
+                marker, info = match.group(1), match.group(2)
+                if marker[0] == "`" and "`" in info:
+                    continue
+                open_block = (line_start, offset, marker[0], len(marker))
+            continue
+        stripped = line_body.strip(" \t")
+        block_start, content_start, fence_char, fence_len = open_block
+        if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+            blocks.append((block_start, content_start, line_start, line_start + len(line_body)))
+            open_block = None
+    if open_block is not None:
+        block_start, content_start, _, _ = open_block
+        blocks.append((block_start, content_start, len(text), len(text)))
+    return blocks
+
+
+def _expand_emptied_fences(text: str, spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Include enclosing Markdown fences when stripping spans leaves a fenced block empty."""
+    if "```" not in text and "~~~" not in text:
+        return list(spans)
+    blocks = _find_fenced_blocks(text)
+    if not blocks:
+        return list(spans)
+
+    expanded = list(spans)
+    for block_start, content_start, content_end, block_end in blocks:
+        overlapping = [(start, end) for start, end in spans if start < content_end and end > content_start]
+        if not overlapping:
+            continue
+        pos = content_start
+        has_other_content = False
+        for start, end in overlapping:
+            if start > pos and text[pos:start].strip():
+                has_other_content = True
+                break
+            if end > pos:
+                pos = min(end, content_end)
+        if not has_other_content and pos < content_end and text[pos:content_end].strip():
+            has_other_content = True
+        if not has_other_content:
+            expanded.append((block_start, block_end))
+
+    expanded.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in expanded:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _strip_spans(text: str, spans: Sequence[tuple[int, int]]) -> tuple[str, int]:
     if not spans:
         return text, 0
 
     parts: list[str] = []
     cursor = 0
-    for start, end in spans:
+    for start, end in _expand_emptied_fences(text, spans):
         before = text[cursor:start]
         after = text[end:]
 
         line_prefix = ("".join(parts) + before).rstrip(" \t")
         after_trimmed = after.lstrip(" \t")
         at_line_start = not line_prefix or line_prefix.endswith("\n")
-        at_line_end = not after_trimmed or after_trimmed.startswith("\n")
+        at_line_end = not after_trimmed or after_trimmed.startswith(("\n", "\r\n"))
 
         if at_line_start and at_line_end:
             parts.append(before.rstrip(" \t"))
             trailing_spaces = len(after) - len(after_trimmed)
-            cursor = end + trailing_spaces + (1 if after_trimmed.startswith("\n") else 0)
+            newline_len = (
+                2 if after_trimmed.startswith("\r\n") else (1 if after_trimmed.startswith("\n") else 0)
+            )
+            cursor = end + trailing_spaces + newline_len
             continue
 
         parts.append(before)
