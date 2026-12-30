@@ -11,7 +11,7 @@ import math
 import os
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -169,61 +169,33 @@ class EmbeddingSpec:
     query_prompt_name: str | None = None
     document_prompt_name: str | None = None
 
-    @property
-    def uses_default_overrides(self) -> bool:
-        return (
-            self.truncate_dim is None
-            and self.query_prefix is None
-            and self.document_prefix is None
-            and self.query_prompt_name is None
-            and self.document_prompt_name is None
-        )
-
     def to_dict(self) -> dict[str, str | int | None]:
-        return {
-            "model": self.model,
-            "truncate_dim": self.truncate_dim,
-            "query_prefix": self.query_prefix,
-            "document_prefix": self.document_prefix,
-            "query_prompt_name": self.query_prompt_name,
-            "document_prompt_name": self.document_prompt_name,
-        }
+        return asdict(self)
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     @classmethod
     def from_dict(cls, data: Any) -> EmbeddingSpec:
-        if not isinstance(data, dict):
-            raise ValueError("Invalid persisted embedding specification")
-        model = data.get("model")
+        # Unlike config defaults, absent or unknown fields cannot establish vector provenance.
+        if not isinstance(data, dict) or data.keys() != {f.name for f in fields(cls)}:
+            raise ValueError("Incomplete or unknown fields in persisted embedding specification")
+        model = data["model"]
         if not isinstance(model, str) or not model.strip():
             raise ValueError("Invalid persisted embedding specification")
-        truncate_dim = data.get("truncate_dim")
-        if truncate_dim is not None and (
-            isinstance(truncate_dim, bool) or not isinstance(truncate_dim, int) or truncate_dim <= 0
-        ):
+        dim = data["truncate_dim"]
+        if dim is not None and (type(dim) is not int or dim <= 0):
             raise ValueError("Invalid persisted embedding specification")
-        for key in ("query_prefix", "document_prefix"):
-            value = data.get(key)
-            if value is not None and not isinstance(value, str):
+        for kind in ("query", "document"):
+            prefix = data[f"{kind}_prefix"]
+            prompt = data[f"{kind}_prompt_name"]
+            if prefix is not None and not isinstance(prefix, str):
                 raise ValueError("Invalid persisted embedding specification")
-        for key in ("query_prompt_name", "document_prompt_name"):
-            value = data.get(key)
-            if value is not None and (not isinstance(value, str) or not value.strip()):
+            if prompt is not None and (
+                prefix is not None or not isinstance(prompt, str) or not prompt.strip()
+            ):
                 raise ValueError("Invalid persisted embedding specification")
-        return cls(
-            model=model.strip(),
-            truncate_dim=truncate_dim,
-            query_prefix=data.get("query_prefix"),
-            document_prefix=data.get("document_prefix"),
-            query_prompt_name=(
-                data["query_prompt_name"].strip() if data.get("query_prompt_name") is not None else None
-            ),
-            document_prompt_name=(
-                data["document_prompt_name"].strip() if data.get("document_prompt_name") is not None else None
-            ),
-        )
+        return cls(**data)
 
     @classmethod
     def from_json(cls, raw: str) -> EmbeddingSpec:

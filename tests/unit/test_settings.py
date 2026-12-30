@@ -282,3 +282,18 @@ def test_invalid_qdrant_url_does_not_expose_credentials(monkeypatch, url):
     with pytest.raises(ValueError, match=r"memory\.qdrant_url") as error:
         settings.parse_settings(_minimal_raw_config(memory={"qdrant_url": url}))
     assert "secret" not in "".join(traceback.format_exception(error.value))
+
+
+def test_persisted_embedding_spec_requires_exact_fields() -> None:
+    spec = settings.EmbeddingSpec("example", query_prefix="")
+    assert settings.EmbeddingSpec.from_json(spec.to_json()) == spec
+    incomplete = spec.to_dict()
+    del incomplete["document_prefix"]
+    for data in (
+        incomplete,
+        {**spec.to_dict(), "unknown": "custom"},
+        {**spec.to_dict(), "truncate_dim": True},
+        {**spec.to_dict(), "query_prompt_name": "query"},
+    ):
+        with pytest.raises(ValueError, match="persisted embedding specification"):
+            settings.EmbeddingSpec.from_dict(data)
