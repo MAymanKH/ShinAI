@@ -175,6 +175,27 @@ class _FakeQdrantServer:
         raise AssertionError(f"Unhandled Qdrant request: {request.method} {request.url}")
 
 
+def _make_qdrant(
+    db_path,
+    collection: str,
+    *,
+    server: _FakeQdrantServer | None = None,
+    size: int | None = None,
+    distance: str = "Cosine",
+    metadata: dict | None = None,
+    memory_ids: tuple[str, ...] = (),
+) -> tuple[_FakeQdrantServer, QdrantIndex]:
+    qdrant = server or _FakeQdrantServer(size=size, distance=distance, metadata=metadata)
+    for key in memory_ids:
+        pid = memory_index.point_id(key)
+        qdrant.points[pid] = {"id": pid, "payload": {"memory_id": key}}
+    index = QdrantIndex(
+        MemorySettings(db_path, "http://test", collection, 1),
+        transport=httpx.MockTransport(qdrant.handle),
+    )
+    return qdrant, index
+
+
 def _make_legacy_archive(
     path,
     *,
@@ -496,12 +517,8 @@ async def test_reembed_switches_model_truncation_prompts_guards_collection_and_r
         )
 
     # 1. Refuses non-empty Qdrant collection BEFORE clearing SQLite vectors.
-    stale_qdrant = _FakeQdrantServer(size=2)
+    stale_qdrant, stale_index = _make_qdrant(db_path, "old_col", size=2)
     stale_qdrant.points["old-point"] = {"id": "old-point", "payload": {"memory_id": "m1"}}
-    stale_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "old_col", 1),
-        transport=httpx.MockTransport(stale_qdrant.handle),
-    )
     trunc_archive = MemoryArchive(db_path, EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=3))
     async with stale_index.client:
         with pytest.raises(ValueError, match="already contains points"):
@@ -527,11 +544,7 @@ async def test_reembed_switches_model_truncation_prompts_guards_collection_and_r
         lambda: SimpleNamespace(encode_document=fake_encode_document),
     )
 
-    qdrant_trunc = _FakeQdrantServer()
-    index_trunc = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_3d", 1),
-        transport=httpx.MockTransport(qdrant_trunc.handle),
-    )
+    _, index_trunc = _make_qdrant(db_path, "gemma_3d")
     async with index_trunc.client:
         status = await sync(trunc_archive, index_trunc, reembed=True)
         assert status == {"total": 2, "pending": 0, "vectors": 2}
@@ -550,11 +563,7 @@ async def test_reembed_switches_model_truncation_prompts_guards_collection_and_r
     # 3. Switching from truncate_dim=3 to truncate_dim=None MUST invalidate and reembed!
     output_dim = 4
     full_archive = MemoryArchive(db_path, EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=None))
-    qdrant_full = _FakeQdrantServer()
-    index_full = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_4d", 1),
-        transport=httpx.MockTransport(qdrant_full.handle),
-    )
+    _, index_full = _make_qdrant(db_path, "gemma_4d")
     async with index_full.client:
         with pytest.raises(ValueError, match="truncation"):
             await verify(full_archive, index_trunc)
@@ -568,11 +577,7 @@ async def test_reembed_switches_model_truncation_prompts_guards_collection_and_r
     prompt_archive = MemoryArchive(
         db_path, EmbeddingSpec(model="google/embeddinggemma-2", query_prefix="CustomQ: ")
     )
-    qdrant_prompt = _FakeQdrantServer()
-    index_prompt = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_prompt", 1),
-        transport=httpx.MockTransport(qdrant_prompt.handle),
-    )
+    _, index_prompt = _make_qdrant(db_path, "gemma_prompt")
     async with index_prompt.client:
         with pytest.raises(ValueError, match="prompt configuration"):
             await verify(prompt_archive, index_full)
@@ -581,11 +586,7 @@ async def test_reembed_switches_model_truncation_prompts_guards_collection_and_r
         assert (await verify(prompt_archive, index_prompt))["verified"] == 2
 
     # 5. Force re-embeds into a fresh collection even on the same spec.
-    qdrant_forced = _FakeQdrantServer()
-    index_forced = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_forced", 1),
-        transport=httpx.MockTransport(qdrant_forced.handle),
-    )
+    _, index_forced = _make_qdrant(db_path, "gemma_forced")
     async with index_forced.client:
         await sync(prompt_archive, index_forced, reembed=True, force=True)
         assert len(encode_calls) == 4
@@ -634,11 +635,7 @@ async def test_reembed_resumes_after_partial_batch_without_recomputing_first_bat
 
     monkeypatch.setattr("shin_ai.services.memory_admin.index_batch", interrupting_batch)
 
-    qdrant = _FakeQdrantServer()
-    index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_resume", 1),
-        transport=httpx.MockTransport(qdrant.handle),
-    )
+    qdrant, index = _make_qdrant(db_path, "gemma_resume")
     async with index.client:
         with pytest.raises(RuntimeError, match="interrupted mid-reembed"):
             await sync(new_archive, index, reembed=True)
@@ -653,156 +650,99 @@ async def test_reembed_resumes_after_partial_batch_without_recomputing_first_bat
 
 
 @pytest.mark.asyncio
-async def test_verify_rejects_qdrant_dimension_distance_count_and_legacy_d72ed11_mismatches(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("collection", "size", "distance", "memory_ids", "match"),
+    [
+        ("missing_col", None, "Cosine", (), "does not exist"),
+        ("wrong_dim", 1024, "Cosine", ("m1",), "archive dimension"),
+        ("wrong_dist", 3, "Dot", ("m1",), "Cosine"),
+        ("extra_pts", 3, "Cosine", ("m1", "stale"), "point count differs"),
+    ],
+)
+async def test_verify_rejects_qdrant_collection_mismatches(
+    tmp_path, monkeypatch, collection, size, distance, memory_ids, match
 ):
-    # Ensure verify NEVER loads the embedding model.
     monkeypatch.setattr(
         memory_index,
         "get_embedding_service",
         lambda: pytest.fail("verify must not load the embedding model"),
     )
-
-    # 1. Legacy d72ed11 Gemma 2 archive supports backup, fails verify, and upgrades via reembed.
-    legacy_path = tmp_path / "d72ed11.sqlite3"
-    with closing(sqlite3.connect(legacy_path)) as db, db:
-        db.executescript(
-            "CREATE TABLE memories(id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata TEXT NOT NULL,"
-            " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
-            "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
-            "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
-            "INSERT INTO memories VALUES('m1','doc1','{}','doc1',1,10);"
-            "INSERT INTO embedding_spec VALUES('google/embeddinggemma-2', 512);"
-        )
-        db.execute("INSERT INTO vectors VALUES('m1', ?)", (_unit_vector_bytes(512, 0),))
-
-    legacy_archive = MemoryArchive(legacy_path, EmbeddingSpec(model="google/embeddinggemma-2"))
-    backup(legacy_archive, tmp_path / "d72ed11_backup.sqlite3")
-    qdrant_512 = _FakeQdrantServer(size=512)
-    qdrant_512.points[memory_index.point_id("m1")] = {
-        "id": memory_index.point_id("m1"),
-        "payload": {"memory_id": "m1"},
-    }
-    index_512 = QdrantIndex(
-        MemorySettings(legacy_path, "http://test", "gemma_512", 1),
-        transport=httpx.MockTransport(qdrant_512.handle),
-    )
-    async with index_512.client:
-        with pytest.raises(ValueError, match="legacy model/dimension-only"):
-            await verify(legacy_archive, index_512)
-
-    # 2. Modern archive with Qdrant mismatches (missing collection, wrong dim, wrong distance, extra point).
     modern_path = tmp_path / "modern.sqlite3"
     archive = MemoryArchive(modern_path, EmbeddingSpec(model="google/embeddinggemma-2"))
     archive.insert([Memory("m1", "doc1", {"timestamp": 1}, "p1", _unit_vector_bytes(3, 0))])
     archive.acknowledge(["m1"])
 
-    empty_qdrant = _FakeQdrantServer()
-    empty_index = QdrantIndex(
-        MemorySettings(modern_path, "http://test", "missing_col", 1),
-        transport=httpx.MockTransport(empty_qdrant.handle),
+    metadata = None if size is None else {"embedding_spec": archive.spec.to_dict()}
+    _, index = _make_qdrant(
+        modern_path,
+        collection,
+        size=size,
+        distance=distance,
+        metadata=metadata,
+        memory_ids=memory_ids,
     )
-    async with empty_index.client:
-        with pytest.raises(ValueError, match="does not exist"):
-            await verify(archive, empty_index)
+    async with index.client:
+        with pytest.raises(ValueError, match=match):
+            await verify(archive, index)
 
-    wrong_dim_qdrant = _FakeQdrantServer(size=1024, metadata={"embedding_spec": archive.spec.to_dict()})
-    wrong_dim_qdrant.points[memory_index.point_id("m1")] = {
-        "id": memory_index.point_id("m1"),
-        "payload": {"memory_id": "m1"},
-    }
-    wrong_dim_index = QdrantIndex(
-        MemorySettings(modern_path, "http://test", "wrong_dim", 1),
-        transport=httpx.MockTransport(wrong_dim_qdrant.handle),
-    )
-    async with wrong_dim_index.client:
-        with pytest.raises(ValueError, match="archive dimension"):
-            await verify(archive, wrong_dim_index)
 
-    wrong_dist_qdrant = _FakeQdrantServer(
-        size=3, distance="Dot", metadata={"embedding_spec": archive.spec.to_dict()}
-    )
-    wrong_dist_qdrant.points[memory_index.point_id("m1")] = {
-        "id": memory_index.point_id("m1"),
-        "payload": {"memory_id": "m1"},
-    }
-    wrong_dist_index = QdrantIndex(
-        MemorySettings(modern_path, "http://test", "wrong_dist", 1),
-        transport=httpx.MockTransport(wrong_dist_qdrant.handle),
-    )
-    async with wrong_dist_index.client:
-        with pytest.raises(ValueError, match="Cosine"):
-            await verify(archive, wrong_dist_index)
-
-    extra_point_qdrant = _FakeQdrantServer(size=3, metadata={"embedding_spec": archive.spec.to_dict()})
-    extra_point_qdrant.points[memory_index.point_id("m1")] = {
-        "id": memory_index.point_id("m1"),
-        "payload": {"memory_id": "m1"},
-    }
-    extra_point_qdrant.points[memory_index.point_id("stale")] = {
-        "id": memory_index.point_id("stale"),
-        "payload": {"memory_id": "stale"},
-    }
-    extra_point_index = QdrantIndex(
-        MemorySettings(modern_path, "http://test", "extra_pts", 1),
-        transport=httpx.MockTransport(extra_point_qdrant.handle),
-    )
-    async with extra_point_index.client:
-        with pytest.raises(ValueError, match="point count differs"):
-            await verify(archive, extra_point_index)
-
-    # 3. Legacy two-column E5 1024d archive is ALSO rejected until reembedded (could have
-    # d72ed11 prompt overrides), while backup and status still work.
-    e5_path = tmp_path / "e5_verify.sqlite3"
-    with closing(sqlite3.connect(e5_path)) as db, db:
-        db.executescript(
-            "CREATE TABLE memories(id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata TEXT NOT NULL,"
-            " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
-            "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
-            "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
-            "INSERT INTO memories VALUES('e1','doc1','{}','passage: doc1',1,10);"
-            "INSERT INTO embedding_spec VALUES('intfloat/multilingual-e5-large', 1024);"
-        )
-        db.execute("INSERT INTO vectors VALUES('e1', ?)", (_unit_vector_bytes(1024, 0),))
-
-    e5_archive = MemoryArchive(e5_path, EmbeddingSpec(model="intfloat/multilingual-e5-large"))
-    backup(e5_archive, tmp_path / "e5_legacy_backup.sqlite3")
-    assert e5_archive.status() == {"total": 1, "pending": 0, "vectors": 1}
-    e5_qdrant = _FakeQdrantServer(size=1024, metadata={"embedding_spec": e5_archive.spec.to_dict()})
-    e5_qdrant.points[memory_index.point_id("e1")] = {
-        "id": memory_index.point_id("e1"),
-        "payload": {"memory_id": "e1"},
-    }
-    e5_index = QdrantIndex(
-        MemorySettings(e5_path, "http://test", "e5_col", 1),
-        transport=httpx.MockTransport(e5_qdrant.handle),
-    )
-    async with e5_index.client:
-        with pytest.raises(ValueError, match="legacy model/dimension-only"):
-            await verify(e5_archive, e5_index)
-        with pytest.raises(ValueError, match="legacy model/dimension-only"):
-            await sync(e5_archive, e5_index)
-        with pytest.raises(ValueError, match="legacy model/dimension-only"):
-            await sync(e5_archive, e5_index, rebuild=True)
-
-    # Reembed into a fresh collection succeeds and writes full spec to SQLite and Qdrant.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "dim", "memory_id", "passage", "include_metadata"),
+    [
+        ("google/embeddinggemma-2", 512, "m1", "doc1", False),
+        ("intfloat/multilingual-e5-large", 1024, "e1", "passage: doc1", True),
+    ],
+)
+async def test_legacy_two_column_archive_rejected_until_reembedded(
+    tmp_path, monkeypatch, model, dim, memory_id, passage, include_metadata
+):
     monkeypatch.setattr(
         memory_index,
         "get_embedding_service",
-        lambda: SimpleNamespace(
-            encode_document=AsyncMock(return_value=np.array([[1.0, *([0.0] * 1023)]], dtype="<f4"))
-        ),
+        lambda: pytest.fail("verify and legacy sync checks must not load the embedding model"),
     )
-    fresh_e5_qdrant = _FakeQdrantServer()
-    fresh_e5_index = QdrantIndex(
-        MemorySettings(e5_path, "http://test", "e5_fresh", 1),
-        transport=httpx.MockTransport(fresh_e5_qdrant.handle),
+    legacy_path = _make_legacy_archive(
+        tmp_path / "legacy.sqlite3",
+        model=model,
+        dim=dim,
+        memory_id=memory_id,
+        passage=passage,
     )
-    async with fresh_e5_index.client:
-        assert (await sync(e5_archive, fresh_e5_index, reembed=True))["pending"] == 0
-        assert e5_archive.embedding_spec().spec == e5_archive.spec
-        assert fresh_e5_qdrant.metadata == {"embedding_spec": e5_archive.spec.to_dict()}
-        assert (await verify(e5_archive, fresh_e5_index))["verified"] == 1
+    archive = MemoryArchive(legacy_path, EmbeddingSpec(model=model))
+    backup(archive, tmp_path / "legacy_backup.sqlite3")
+    assert archive.status() == {"total": 1, "pending": 0, "vectors": 1}
+
+    metadata = {"embedding_spec": archive.spec.to_dict()} if include_metadata else None
+    _, index = _make_qdrant(
+        legacy_path,
+        "legacy_col",
+        size=dim,
+        metadata=metadata,
+        memory_ids=(memory_id,),
+    )
+    async with index.client:
+        with pytest.raises(ValueError, match="legacy model/dimension-only"):
+            await verify(archive, index)
+        with pytest.raises(ValueError, match="legacy model/dimension-only"):
+            await sync(archive, index)
+        with pytest.raises(ValueError, match="legacy model/dimension-only"):
+            await sync(archive, index, rebuild=True)
+
+    # Reembed into a fresh collection succeeds and writes full spec to SQLite and Qdrant.
+    vec = np.zeros((1, dim), dtype="<f4")
+    vec[0, 0] = 1.0
+    monkeypatch.setattr(
+        memory_index,
+        "get_embedding_service",
+        lambda: SimpleNamespace(encode_document=AsyncMock(return_value=vec)),
+    )
+    fresh_qdrant, fresh_index = _make_qdrant(legacy_path, "fresh_col")
+    async with fresh_index.client:
+        assert (await sync(archive, fresh_index, reembed=True))["pending"] == 0
+        assert archive.embedding_spec().spec == archive.spec
+        assert fresh_qdrant.metadata == {"embedding_spec": archive.spec.to_dict()}
+        assert (await verify(archive, fresh_index))["verified"] == 1
 
 
 def test_memory_admin_cli_import_chroma_flags(source, archive_2d, monkeypatch, capsys):
@@ -855,11 +795,7 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
             ),
         ]
     )
-    qdrant_v1 = _FakeQdrantServer()
-    index_v1 = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_v1", 1),
-        transport=httpx.MockTransport(qdrant_v1.handle),
-    )
+    qdrant_v1, index_v1 = _make_qdrant(db_path, "gemma_v1")
     async with index_v1.client:
         assert (await sync(archive_v1, index_v1))["pending"] == 0
         assert (await verify(archive_v1, index_v1))["verified"] == 2
@@ -877,20 +813,13 @@ async def test_same_dimension_prompt_change_rejects_old_qdrant_on_verify_write_a
         lambda: SimpleNamespace(encode_document=fake_encode_v2),
     )
     archive_v2 = MemoryArchive(db_path, v2_spec)
-    qdrant_v2 = _FakeQdrantServer()
-    index_v2 = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_v2", 1),
-        transport=httpx.MockTransport(qdrant_v2.handle),
-    )
+    _, index_v2 = _make_qdrant(db_path, "gemma_v2")
     async with index_v2.client:
         assert (await sync(archive_v2, index_v2, reembed=True))["pending"] == 0
         assert (await verify(archive_v2, index_v2))["verified"] == 2
 
     # Now point archive_v2 at the ORIGINAL Qdrant collection (identical IDs, count=2, dim=4, Cosine!).
-    stale_v1_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_v1", 1),
-        transport=httpx.MockTransport(qdrant_v1.handle),
-    )
+    _, stale_v1_index = _make_qdrant(db_path, "gemma_v1", server=qdrant_v1)
     qdrant_v1.requests.clear()
     async with stale_v1_index.client:
         # 1. verify MUST reject the mismatched same-dim collection.
@@ -960,11 +889,7 @@ async def test_qdrant_spec_validation_caches_repeated_reads_and_revalidates_afte
         ]
     )
 
-    qdrant = _FakeQdrantServer()
-    writer_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_cache", 1),
-        transport=httpx.MockTransport(qdrant.handle),
-    )
+    qdrant, writer_index = _make_qdrant(db_path, "gemma_cache")
     async with writer_index.client:
         assert (await sync(archive, writer_index))["pending"] == 0
         # After write validation, first search on the same index does ZERO extra GET requests.
@@ -974,10 +899,7 @@ async def test_qdrant_spec_validation_caches_repeated_reads_and_revalidates_afte
         assert qdrant.requests == [("POST", "points/query")]
 
     # Fresh reader index validates ONCE on first search, then issues zero GETs on repeated reads.
-    reader_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "gemma_cache", 1),
-        transport=httpx.MockTransport(qdrant.handle),
-    )
+    _, reader_index = _make_qdrant(db_path, "gemma_cache", server=qdrant)
     monkeypatch.setattr(memory_lookup, "get_archive", lambda: archive)
     monkeypatch.setattr(memory_lookup, "get_index", lambda: reader_index)
     monkeypatch.setattr(
@@ -1031,15 +953,13 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
     archive.acknowledge(["m1", "m2"])
 
     # Legacy populated Qdrant collection: matching dim/Cosine/IDs/count, NO config.metadata.
-    legacy_qdrant = _FakeQdrantServer(size=4, distance="Cosine", metadata=None)
-    for key in ("m1", "m2"):
-        legacy_qdrant.points[memory_index.point_id(key)] = {
-            "id": memory_index.point_id(key),
-            "payload": {"memory_id": key},
-        }
-    legacy_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "legacy_col", 1),
-        transport=httpx.MockTransport(legacy_qdrant.handle),
+    legacy_qdrant, legacy_index = _make_qdrant(
+        db_path,
+        "legacy_col",
+        size=4,
+        distance="Cosine",
+        metadata=None,
+        memory_ids=("m1", "m2"),
     )
 
     monkeypatch.setattr(
@@ -1058,22 +978,14 @@ async def test_legacy_populated_qdrant_without_metadata_is_rejected_and_rebuilt_
             await sync(archive, legacy_index, rebuild=True)
 
     # Empty legacy collection without metadata is also rejected by reembed before wiping SQLite.
-    empty_legacy_qdrant = _FakeQdrantServer(size=4, distance="Cosine", metadata=None)
-    empty_legacy_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "empty_legacy", 1),
-        transport=httpx.MockTransport(empty_legacy_qdrant.handle),
-    )
+    _, empty_legacy_index = _make_qdrant(db_path, "empty_legacy", size=4, distance="Cosine", metadata=None)
     async with empty_legacy_index.client:
         with pytest.raises(ValueError, match="lacks persisted embedding_spec metadata"):
             await sync(archive, empty_legacy_index, reembed=True, force=True)
     assert archive.status()["vectors"] == 2
 
     # Rebuilding into a fresh collection reuses cached SQLite vectors without re-embedding.
-    fresh_qdrant = _FakeQdrantServer()
-    fresh_index = QdrantIndex(
-        MemorySettings(db_path, "http://test", "fresh_col", 1),
-        transport=httpx.MockTransport(fresh_qdrant.handle),
-    )
+    fresh_qdrant, fresh_index = _make_qdrant(db_path, "fresh_col")
     async with fresh_index.client:
         assert (await sync(archive, fresh_index, rebuild=True)) == {"total": 2, "pending": 0, "vectors": 2}
         assert fresh_qdrant.metadata == {"embedding_spec": spec.to_dict()}
@@ -1105,11 +1017,7 @@ async def test_direct_chroma_e5_migration_writes_full_spec_to_sqlite_and_qdrant(
             encode_document=AsyncMock(return_value=np.array([[1.0, *([0.0] * 1023)]], dtype="<f4"))
         ),
     )
-    qdrant = _FakeQdrantServer()
-    index = QdrantIndex(
-        MemorySettings(archive.path, "http://test", "e5_migrated", 1),
-        transport=httpx.MockTransport(qdrant.handle),
-    )
+    qdrant, index = _make_qdrant(archive.path, "e5_migrated")
     async with index.client:
         assert (await sync(archive, index)) == {"total": 4, "pending": 0, "vectors": 4}
         assert qdrant.metadata == {"embedding_spec": e5_spec.to_dict()}
