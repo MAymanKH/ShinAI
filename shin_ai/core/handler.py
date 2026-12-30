@@ -37,6 +37,7 @@ from shin_ai.core.prompt_builder import (
 from shin_ai.core.provider_router import call_ai_provider
 from shin_ai.core.request_context import (
     InteractionHistory,
+    memory_snapshot_scope,
     reset_request_context,
     set_interaction_history,
 )
@@ -541,82 +542,85 @@ async def _run_interaction(platform: PlatformAdapter, msg: UnifiedMessage) -> Re
             unavailable_reply_ids=reply_result.unavailable_ids | history.deleted_ids,
             uses_integer_message_ids=platform.uses_integer_message_ids,
         )
-        learned_memory = await load_learned_memory_context(effective_msg)
-        context_block = _build_context_block(
-            platform,
-            effective_msg,
-            ancestors=reply_result.ancestors,
-            transcript=transcript,
-            deleted_ids=history.deleted_ids,
-            unavailable_ids=reply_result.unavailable_ids,
-            learned_memory=learned_memory,
-        )
-        reply_summary = format_reply_summary(reply_result.ancestors)
+        with memory_snapshot_scope():
+            learned_memory = await load_learned_memory_context(effective_msg)
+            context_block = _build_context_block(
+                platform,
+                effective_msg,
+                ancestors=reply_result.ancestors,
+                transcript=transcript,
+                deleted_ids=history.deleted_ids,
+                unavailable_ids=reply_result.unavailable_ids,
+                learned_memory=learned_memory,
+            )
+            reply_summary = format_reply_summary(reply_result.ancestors)
 
-        total_retrieval_ms = max(0, round((time.monotonic() - retrieval_started) * 1_000))
-        logger.info(
-            "Context retrieved — total_ms=%d history_ms=%d reply_chain_ms=%d source=%s scoped=%d",
-            total_retrieval_ms,
-            history_ms,
-            reply_chain_ms,
-            history.source,
-            len(history.entries),
-            extra={
-                "event_name": "context.retrieved",
-                "event_fields": {
-                    "total_ms": total_retrieval_ms,
-                    "history_ms": history_ms,
-                    "reply_chain_ms": reply_chain_ms,
-                    "source": history.source,
-                    "scoped_messages": len(history.entries),
+            total_retrieval_ms = max(0, round((time.monotonic() - retrieval_started) * 1_000))
+            logger.info(
+                "Context retrieved — total_ms=%d history_ms=%d reply_chain_ms=%d source=%s scoped=%d",
+                total_retrieval_ms,
+                history_ms,
+                reply_chain_ms,
+                history.source,
+                len(history.entries),
+                extra={
+                    "event_name": "context.retrieved",
+                    "event_fields": {
+                        "total_ms": total_retrieval_ms,
+                        "history_ms": history_ms,
+                        "reply_chain_ms": reply_chain_ms,
+                        "source": history.source,
+                        "scoped_messages": len(history.entries),
+                    },
                 },
-            },
-        )
-        # On unprompted random interjections, block any explicit [REPLY_TO:<id>] aimed at a
-        # message [YOU] already answered. On direct/speculative turns, only block targets that
-        # [YOU] answered *after* this trigger arrived (while queued), so a user who subsequently
-        # asks for elaboration or missed an earlier reply can still get another reply on that
-        # message when the situation calls for it.
-        admitted_seq = _admitted_bot_reply_seq.get()
-        if interaction_type == "RANDOM INTERJECTION":
-            already_replied_ids = frozenset(
-                str(entry["reply_to_id"])
-                for entry in (*history.entries, *reply_result.ancestors)
-                if entry.get("is_bot") and entry.get("reply_to_id") is not None
-            ) | get_recent_replied_targets(
-                platform.platform_name,
-                effective_msg.chat.id,
-                coordination_scope=platform.coordination_scope,
-                thread_id=effective_msg.chat.thread_id,
             )
-        else:
-            already_replied_ids = frozenset(
-                str(entry["reply_to_id"])
-                for entry in (*history.entries, *reply_result.ancestors)
-                if entry.get("is_bot")
-                and entry.get("reply_to_id") is not None
-                and chronological_sort_key(entry, uses_integer_message_ids=platform.uses_integer_message_ids)
-                > trigger_order
-            )
-            if admitted_seq is not None:
-                already_replied_ids |= get_recent_replied_targets(
+            # On unprompted random interjections, block any explicit [REPLY_TO:<id>] aimed at a
+            # message [YOU] already answered. On direct/speculative turns, only block targets that
+            # [YOU] answered *after* this trigger arrived (while queued), so a user who subsequently
+            # asks for elaboration or missed an earlier reply can still get another reply on that
+            # message when the situation calls for it.
+            admitted_seq = _admitted_bot_reply_seq.get()
+            if interaction_type == "RANDOM INTERJECTION":
+                already_replied_ids = frozenset(
+                    str(entry["reply_to_id"])
+                    for entry in (*history.entries, *reply_result.ancestors)
+                    if entry.get("is_bot") and entry.get("reply_to_id") is not None
+                ) | get_recent_replied_targets(
                     platform.platform_name,
                     effective_msg.chat.id,
                     coordination_scope=platform.coordination_scope,
                     thread_id=effective_msg.chat.thread_id,
-                    after_seq=admitted_seq,
                 )
+            else:
+                already_replied_ids = frozenset(
+                    str(entry["reply_to_id"])
+                    for entry in (*history.entries, *reply_result.ancestors)
+                    if entry.get("is_bot")
+                    and entry.get("reply_to_id") is not None
+                    and chronological_sort_key(
+                        entry, uses_integer_message_ids=platform.uses_integer_message_ids
+                    )
+                    > trigger_order
+                )
+                if admitted_seq is not None:
+                    already_replied_ids |= get_recent_replied_targets(
+                        platform.platform_name,
+                        effective_msg.chat.id,
+                        coordination_scope=platform.coordination_scope,
+                        thread_id=effective_msg.chat.thread_id,
+                        after_seq=admitted_seq,
+                    )
 
-        return await _execute_frozen_message(
-            platform=platform,
-            msg=effective_msg,
-            prompt=prompt,
-            conversation=transcript.rendered,
-            context_block=context_block,
-            reply_summary=reply_summary,
-            transcript_stats=transcript,
-            already_replied_ids=already_replied_ids,
-        )
+            return await _execute_frozen_message(
+                platform=platform,
+                msg=effective_msg,
+                prompt=prompt,
+                conversation=transcript.rendered,
+                context_block=context_block,
+                reply_summary=reply_summary,
+                transcript_stats=transcript,
+                already_replied_ids=already_replied_ids,
+            )
 
 
 async def _resolve_reply_chain_safe(
@@ -886,12 +890,13 @@ async def _execute_frozen_message(
     typing_session = await start_typing(platform, msg.chat.id)
 
     try:
-        answer, pending_actions = await call_ai_provider(
-            msg=msg,
-            system_prompt=system_prompt,
-            prompt=enriched_prompt,
-            platform=platform,
-        )
+        with memory_snapshot_scope():
+            answer, pending_actions = await call_ai_provider(
+                msg=msg,
+                system_prompt=system_prompt,
+                prompt=enriched_prompt,
+                platform=platform,
+            )
 
         if not has_provider_reply(answer, pending_actions):
             logger.warning(

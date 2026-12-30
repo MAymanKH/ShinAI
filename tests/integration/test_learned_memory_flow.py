@@ -1,5 +1,6 @@
 """Exercise learned notes through provider dispatch, delivery, and the next chat turn."""
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,6 +10,7 @@ from openai.types.chat import ChatCompletionMessage
 
 from shin_ai.core import handler
 from shin_ai.core.chat_tools import dispatch_tool
+from shin_ai.core.provider_router import call_ai_provider
 from shin_ai.core.request_context import InteractionHistory
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
 from shin_ai.providers import gemini, tool_loop
@@ -210,3 +212,90 @@ async def test_speaker_impressions_cannot_crowd_out_core_chat_memories(interacti
     listed, _ = await dispatch_tool("test", "update_memory", {"action": "list"}, (platform, group))
     for key in ("chat_0", "chat_1", "chat_2"):
         assert key in context and key in listed
+
+
+@pytest.mark.parametrize(
+    ("newer_action", "expected_fragment"),
+    [
+        ({"action": "forget", "scope": "user", "key": "nickname"}, ""),
+        (
+            {"action": "remember", "scope": "user", "key": "nickname", "value": "Sami"},
+            "nickname: Sami",
+        ),
+    ],
+)
+async def test_stale_group_a_invocation_after_retry_cannot_clobber_group_b_forget_or_correction(
+    interaction, monkeypatch, newer_action, expected_fragment
+):
+    platform, msg = interaction
+    group_a = replace(msg, id=101, chat=UnifiedChat(-10, "Group A", "GROUP"))
+    group_b = replace(msg, id=102, chat=UnifiedChat(-20, "Group B", "GROUP"))
+    monkeypatch.setattr(handler, "check_group_rate_limit_shared", AsyncMock(return_value=True))
+
+    group_a_started = asyncio.Event()
+    group_b_committed = asyncio.Event()
+    group_a_timestamps: list[int] = []
+
+    async def provider_for(*, msg, system_prompt, prompt, platform=None, **_kwargs):
+        if msg.chat.id == group_a.chat.id:
+
+            async def execute(provider, current_msg, *_args, **_kw):
+                if provider.name == "primary":
+                    group_a_started.set()
+                    await group_b_committed.wait()
+                    _, staged = await dispatch_tool(
+                        provider.name,
+                        "update_memory",
+                        {"action": "remember", "scope": "user", "key": "nickname", "value": "Attempt1"},
+                        (platform, current_msg),
+                    )
+                    assert staged
+                    group_a_timestamps.append(staged["staged_at"])
+                    raise RuntimeError("transient provider failure")
+                _, staged = await dispatch_tool(
+                    provider.name,
+                    "update_memory",
+                    {"action": "remember", "scope": "user", "key": "nickname", "value": "StaleSammy"},
+                    (platform, current_msg),
+                )
+                assert staged
+                group_a_timestamps.append(staged["staged_at"])
+                return "Got it!", [staged]
+
+            return await call_ai_provider(
+                msg=msg,
+                system_prompt=system_prompt,
+                prompt=prompt,
+                platform=platform,
+                provider_chain=[
+                    SimpleNamespace(name="primary", type="openai"),
+                    SimpleNamespace(name="fallback", type="openai"),
+                ],
+                executor=execute,
+                max_retries=1,
+            )
+
+        _, newer = await dispatch_tool("fast", "update_memory", newer_action, (platform, msg))
+        assert newer
+        return "Done!", [newer]
+
+    monkeypatch.setattr(handler, "call_ai_provider", provider_for)
+
+    task_a = asyncio.create_task(handler._run_interaction(platform, group_a))
+    await group_a_started.wait()
+
+    # Group B starts after Group A snapshotted, invokes update_memory, and commits first.
+    assert await handler._run_interaction(platform, group_b) == ("delivered", None)
+    group_b_committed.set()
+
+    # Group A now invokes remember on both primary and fallback AFTER Group B committed.
+    assert await task_a == ("delivered", None)
+    assert len(group_a_timestamps) == 2
+    assert group_a_timestamps[0] == group_a_timestamps[1]
+
+    context = await load_learned_memory_context(group_b)
+    assert "StaleSammy" not in context
+    if expected_fragment:
+        assert expected_fragment in context
+    else:
+        assert context == ""

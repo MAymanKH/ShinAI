@@ -334,3 +334,38 @@ def test_store_uses_ranked_index_and_keeps_raw_values_separate_from_presentation
         )
     assert "learned_memories_rank" in plan
     assert "USE TEMP B-TREE" not in plan
+
+
+@pytest.mark.asyncio
+async def test_equal_snapshot_preserves_in_turn_order_without_beating_newer_turn() -> None:
+    from shin_ai.core.request_context import memory_snapshot_scope
+
+    msg = _make_message()
+    with memory_snapshot_scope(1_000):
+        _, first, _ = await stage_memory_update(msg, _memory_action("user", "hobby", "Cycling"))
+        _, second, _ = await stage_memory_update(msg, _memory_action("user", "hobby", "Road cycling"))
+        _, third, _ = await stage_memory_update(msg, _memory_action("user", "temp", "Draft"))
+        _, fourth, _ = await stage_memory_update(msg, _memory_action("user", "temp", action="forget"))
+    assert first and second and third and fourth
+    assert {a["staged_at"] for a in (first, second, third, fourth)} == {1_000}
+
+    # Commit a newer turn at T=1001 before the older turn's multi-write batch lands.
+    with memory_snapshot_scope(1_001):
+        _, newer_correction, _ = await stage_memory_update(msg, _memory_action("user", "hobby", "Synths"))
+    assert newer_correction and newer_correction["staged_at"] == 1_001
+    assert await commit_memory_updates(msg, [newer_correction]) == 1
+
+    # Older turn's sequential writes cannot outrun T=1001, while its own untouched key stays ordered.
+    await commit_memory_updates(msg, [first, second, third, fourth])
+    context = await load_learned_memory_context(msg)
+    assert "hobby: Synths" in context
+    assert "temp:" not in context
+
+    # Equal per-turn timestamps still order sequential remember -> correction -> forget -> remember.
+    with memory_snapshot_scope(2_000):
+        _, a1, _ = await stage_memory_update(msg, _memory_action("user", "note", "v1"))
+        _, a2, _ = await stage_memory_update(msg, _memory_action("user", "note", "v2"))
+        _, a3, _ = await stage_memory_update(msg, _memory_action("user", "note", action="forget"))
+        _, a4, _ = await stage_memory_update(msg, _memory_action("user", "note", "v3"))
+    assert await commit_memory_updates(msg, [a1, a2, a3, a4]) == 4
+    assert "note: v3" in await load_learned_memory_context(msg)

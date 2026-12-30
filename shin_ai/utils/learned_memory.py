@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from shin_ai.core.request_context import get_memory_snapshot_ns, take_memory_snapshot_ns
 from shin_ai.core.transcript import escape_conversation_tags, sanitize_single_line
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.utils.chat_identity import normalize_chat_id, normalize_thread_id
@@ -238,8 +238,20 @@ def _list_notes_sync(resolved: _ResolvedScope, scope: str | None, query: str | N
     )
 
 
+def _resolve_snapshot_ns(snapshot_ns: int | None = None) -> int:
+    if type(snapshot_ns) is int and snapshot_ns > 0:
+        return snapshot_ns
+    active = get_memory_snapshot_ns()
+    if type(active) is int and active > 0:
+        return active
+    return take_memory_snapshot_ns()
+
+
 async def stage_memory_update(
-    msg: UnifiedMessage, args: dict[str, Any]
+    msg: UnifiedMessage,
+    args: dict[str, Any],
+    *,
+    snapshot_ns: int | None = None,
 ) -> tuple[str, dict[str, Any] | None, str]:
     """Validate an update_memory tool call and either list notes or stage a pending write."""
     resolved = _resolve_scope(msg)
@@ -278,7 +290,7 @@ async def stage_memory_update(
                 reason = f"Cannot downgrade an existing {IMPORTANCE_NAMES[existing.rank]} note."
                 return _json_payload(status="rejected", error=reason), None, "rejected"
             pending["importance"] = IMPORTANCE_NAMES[existing.rank]
-    pending["staged_at"] = time.time_ns()
+    pending["staged_at"] = _resolve_snapshot_ns(snapshot_ns)
     reply = {field: pending[field] for field in ("action", "scope", "key", "importance") if field in pending}
     return _json_payload(status="staged", **reply), pending, "ok"
 
@@ -290,7 +302,9 @@ def _build_note_writes(
     default_timestamp_ns: int,
 ) -> list[NoteWrite]:
     writes: list[NoteWrite] = []
-    for idx, raw in enumerate(list(actions)[:MAX_WRITES_PER_TURN]):
+    for raw in actions:
+        if len(writes) >= MAX_WRITES_PER_TURN:
+            break
         if not isinstance(raw, dict) or raw.get("type") != "memory_update":
             continue
         parsed, error = _parse_write(raw)
@@ -301,7 +315,7 @@ def _build_note_writes(
             continue
         raw_timestamp = raw.get("staged_at")
         timestamp_ns = (
-            raw_timestamp if type(raw_timestamp) is int and raw_timestamp > 0 else default_timestamp_ns + idx
+            raw_timestamp if type(raw_timestamp) is int and raw_timestamp > 0 else default_timestamp_ns
         )
         importance = 0 if parsed["action"] == "forget" else IMPORTANCES[parsed["importance"]]
         writes.append(
@@ -318,11 +332,16 @@ def _build_note_writes(
     return writes
 
 
-def _commit_sync(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
+def _commit_sync(
+    msg: UnifiedMessage,
+    actions: Sequence[dict[str, Any]],
+    *,
+    default_timestamp_ns: int,
+) -> int:
     resolved = _resolve_scope(msg)
     if resolved is None or resolved.user is None:
         return 0
-    writes = _build_note_writes(resolved, actions, default_timestamp_ns=time.time_ns())
+    writes = _build_note_writes(resolved, actions, default_timestamp_ns=default_timestamp_ns)
     return commit_note_writes(
         writes,
         source_chat_id=resolved.chat_key,
@@ -331,11 +350,22 @@ def _commit_sync(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
     )
 
 
-async def commit_memory_updates(msg: UnifiedMessage, actions: Sequence[dict[str, Any]]) -> int:
+async def commit_memory_updates(
+    msg: UnifiedMessage,
+    actions: Sequence[dict[str, Any]],
+    *,
+    snapshot_ns: int | None = None,
+) -> int:
     """Commit staged memory_update actions atomically off the event loop."""
     if not actions:
         return 0
-    applied = await asyncio.to_thread(_commit_sync, msg, actions)
+    default_timestamp_ns = _resolve_snapshot_ns(snapshot_ns)
+    applied = await asyncio.to_thread(
+        _commit_sync,
+        msg,
+        actions,
+        default_timestamp_ns=default_timestamp_ns,
+    )
     if applied:
         logger.info("Learned memory committed — platform=%s applied=%d", msg.platform, applied)
     return applied

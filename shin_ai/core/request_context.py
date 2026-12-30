@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import contextvars
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +56,42 @@ _interaction_history: contextvars.ContextVar[InteractionHistory | None] = contex
     "interaction_history",
     default=None,
 )
+_memory_snapshot_ns: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "memory_snapshot_ns",
+    default=None,
+)
+_snapshot_clock_lock = threading.Lock()
+_last_snapshot_ns = 0
+
+
+def take_memory_snapshot_ns() -> int:
+    """Return a strictly increasing epoch-nanosecond timestamp for memory ordering."""
+    global _last_snapshot_ns
+    now = time.time_ns()
+    with _snapshot_clock_lock:
+        if now <= _last_snapshot_ns:
+            now = _last_snapshot_ns + 1
+        _last_snapshot_ns = now
+        return now
+
+
+def get_memory_snapshot_ns() -> int | None:
+    return _memory_snapshot_ns.get()
+
+
+@contextmanager
+def memory_snapshot_scope(snapshot_ns: int | None = None) -> Iterator[int]:
+    """Bind one learned-memory ordering timestamp for an interaction if not already bound."""
+    existing = _memory_snapshot_ns.get()
+    if snapshot_ns is None and existing is not None:
+        yield existing
+        return
+    resolved = take_memory_snapshot_ns() if snapshot_ns is None else snapshot_ns
+    token = _memory_snapshot_ns.set(resolved)
+    try:
+        yield resolved
+    finally:
+        _memory_snapshot_ns.reset(token)
 
 
 def get_interaction_history() -> InteractionHistory | None:
@@ -88,3 +128,4 @@ def reset_request_context() -> None:
     web_search_start_time.set(0.0)
     web_search_exhausted.set(False)
     _interaction_history.set(None)
+    _memory_snapshot_ns.set(None)

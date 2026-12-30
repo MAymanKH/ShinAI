@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal
 
+from shin_ai.core.request_context import memory_snapshot_scope
 from shin_ai.core.response_policy import has_provider_reply
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
@@ -89,102 +90,103 @@ async def call_ai_provider(
         quota_retry_remaining=0.0 if preflight else ai.quota_retry_seconds,
     )
 
-    for index, provider in enumerate(chain):
-        if budget.remaining() <= 0:
-            logger.error(
-                "Global AI timeout exhausted — budget=%.0fs",
-                global_timeout_seconds,
-                extra={"event_name": "provider.deadline"},
-            )
-            break
+    with memory_snapshot_scope():
+        for index, provider in enumerate(chain):
+            if budget.remaining() <= 0:
+                logger.error(
+                    "Global AI timeout exhausted — budget=%.0fs",
+                    global_timeout_seconds,
+                    extra={"event_name": "provider.deadline"},
+                )
+                break
 
-        rotates_keys = provider.type == "gemini"
-        attempts = 1 if rotates_keys else max(1, max_retries)
-        options: dict[str, object] = {}
-        if preflight:
-            options["preflight"] = True
-        elif provider.type == "openai" and attempts > 1 and executor is None:
-            options["conversation"] = OpenAIConversation()
-        has_fallback = index + 1 < len(chain)
-        provider_start_remaining = budget.remaining()
-        provider_share = provider_start_remaining / (len(chain) - index)
-        # Gemini manages its reserve inside the rotation. OpenAI shares one
-        # deadline across queueing, retries, tool turns and nested generation.
-        fallback_reserve = 0.0 if rotates_keys else provider_start_remaining - provider_share
-        with bind_budget(budget, reserved=fallback_reserve):
-            for attempt in range(1, attempts + 1):
-                remaining = budget.remaining()
-                if remaining <= 0:
-                    if has_fallback:
-                        break
-                    logger.error(
-                        "Global AI timeout exhausted during retry",
-                        extra={"event_name": "provider.deadline"},
-                    )
-                    break
-                attempt_cap = min(attempt_timeout_seconds, remaining)
-                if rotates_keys:
-                    options["rotation_budget_seconds"] = provider_share
-                try:
-                    with capture_provider_execution() as attempt_info:
-                        answer, pending_actions = await execute(
-                            provider,
-                            msg,
-                            system_prompt,
-                            prompt,
-                            platform,
-                            attempt_timeout_seconds=attempt_cap,
-                            **options,
+            rotates_keys = provider.type == "gemini"
+            attempts = 1 if rotates_keys else max(1, max_retries)
+            options: dict[str, object] = {}
+            if preflight:
+                options["preflight"] = True
+            elif provider.type == "openai" and attempts > 1 and executor is None:
+                options["conversation"] = OpenAIConversation()
+            has_fallback = index + 1 < len(chain)
+            provider_start_remaining = budget.remaining()
+            provider_share = provider_start_remaining / (len(chain) - index)
+            # Gemini manages its reserve inside the rotation. OpenAI shares one
+            # deadline across queueing, retries, tool turns and nested generation.
+            fallback_reserve = 0.0 if rotates_keys else provider_start_remaining - provider_share
+            with bind_budget(budget, reserved=fallback_reserve):
+                for attempt in range(1, attempts + 1):
+                    remaining = budget.remaining()
+                    if remaining <= 0:
+                        if has_fallback:
+                            break
+                        logger.error(
+                            "Global AI timeout exhausted during retry",
+                            extra={"event_name": "provider.deadline"},
                         )
-                    if not has_provider_reply(answer, pending_actions):
-                        raise RuntimeError("AI provider returned empty response")
-                    used_provider = attempt_info["provider"] or provider.name
-                    used_model = attempt_info["model"] or getattr(provider, "model", None)
-                    record_provider_execution(used_provider, used_model)
-                    logger.info(
-                        "AI provider succeeded — provider=%s model=%s attempt=%s",
-                        used_provider,
-                        used_model or "unknown",
-                        attempt,
-                        extra={
-                            "event_name": "provider.succeeded",
-                            "event_fields": {
-                                "provider": used_provider,
-                                "model": used_model,
-                                "attempt": attempt,
+                        break
+                    attempt_cap = min(attempt_timeout_seconds, remaining)
+                    if rotates_keys:
+                        options["rotation_budget_seconds"] = provider_share
+                    try:
+                        with capture_provider_execution() as attempt_info:
+                            answer, pending_actions = await execute(
+                                provider,
+                                msg,
+                                system_prompt,
+                                prompt,
+                                platform,
+                                attempt_timeout_seconds=attempt_cap,
+                                **options,
+                            )
+                        if not has_provider_reply(answer, pending_actions):
+                            raise RuntimeError("AI provider returned empty response")
+                        used_provider = attempt_info["provider"] or provider.name
+                        used_model = attempt_info["model"] or getattr(provider, "model", None)
+                        record_provider_execution(used_provider, used_model)
+                        logger.info(
+                            "AI provider succeeded — provider=%s model=%s attempt=%s",
+                            used_provider,
+                            used_model or "unknown",
+                            attempt,
+                            extra={
+                                "event_name": "provider.succeeded",
+                                "event_fields": {
+                                    "provider": used_provider,
+                                    "model": used_model,
+                                    "attempt": attempt,
+                                },
                             },
-                        },
-                    )
-                    return answer, pending_actions
-                except Exception as error:
-                    last_error = error
-                    if rotates_keys or attempt == attempts:
-                        break
-                    policy = _openai_retry_policy(error, has_fallback=has_fallback)
-                    if policy == "stop":
-                        break
-                    logger.info(
-                        "Retrying provider=%s after %s (status=%s)",
-                        provider.name,
-                        type(error).__name__,
-                        _error_status_code(error),
-                        extra={"event_name": "provider.retry"},
-                    )
-                    if policy == "backoff":
-                        delay = min(0.5 * attempt, 1.5, budget.remaining() * 0.2)
-                        if delay > 0:
-                            await _retry_sleep(delay)
+                        )
+                        return answer, pending_actions
+                    except Exception as error:
+                        last_error = error
+                        if rotates_keys or attempt == attempts:
+                            break
+                        policy = _openai_retry_policy(error, has_fallback=has_fallback)
+                        if policy == "stop":
+                            break
+                        logger.info(
+                            "Retrying provider=%s after %s (status=%s)",
+                            provider.name,
+                            type(error).__name__,
+                            _error_status_code(error),
+                            extra={"event_name": "provider.retry"},
+                        )
+                        if policy == "backoff":
+                            delay = min(0.5 * attempt, 1.5, budget.remaining() * 0.2)
+                            if delay > 0:
+                                await _retry_sleep(delay)
 
-        if index + 1 < len(chain):
-            logger.warning(
-                "Provider failed; falling back — provider=%s attempts=%s",
-                provider.name,
-                attempts,
-                extra={
-                    "event_name": "provider.fallback",
-                    "event_fields": {"provider": provider.name, "attempts": attempts},
-                },
-            )
+            if index + 1 < len(chain):
+                logger.warning(
+                    "Provider failed; falling back — provider=%s attempts=%s",
+                    provider.name,
+                    attempts,
+                    extra={
+                        "event_name": "provider.fallback",
+                        "event_fields": {"provider": provider.name, "attempts": attempts},
+                    },
+                )
 
     if last_error:
         # The type matters: a bare TimeoutError stringifies to "", which made
