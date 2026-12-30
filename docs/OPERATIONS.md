@@ -230,10 +230,16 @@ environment's Python. Keep a rotating off-host copy. To restore, stop the bot
 and point `memory.database_path` at a writable copy of the backup in a fresh
 location. Avoid stale SQLite journal files from another database.
 
-If Qdrant data is lost, keep the archive, choose a new `memory.collection`,
-and run the following with bot writers stopped. Rebuild marks all archive
-rows pending, reuses cached vectors and never deletes existing Qdrant data.
-After an interruption resume with `sync`.
+If Qdrant data is lost, or if an existing Qdrant collection was created before
+ShinAI persisted `embedding_spec` in Qdrant collection metadata, keep the
+archive, choose a new `memory.collection`, and run the following with bot
+writers stopped. ShinAI validates `config.metadata.embedding_spec` on first
+index write, on first semantic search, and on `verify`, and refuses to guess a
+populated collection's missing metadata. When SQLite already stores a verified
+full `embedding_spec`, `rebuild` marks all archive rows pending, reuses cached
+vectors without re-embedding, creates the fresh Qdrant collection with
+`embedding_spec` metadata, and never deletes existing Qdrant data. After an
+interruption resume with `sync`.
 
 Use the same procedure if an earlier release already indexed legacy
 timestamps as strings in Qdrant. SQLite can order those records locally,
@@ -270,12 +276,14 @@ or `document_prompt_name` override:
    or `sync` resumes without discarding completed batches. Pass `--force` only
    when recomputing vectors that already match the active embedding spec.
 
-Existing pre-spec `intfloat/multilingual-e5-large` (1024d) archives continue to
-work with `backup`, `sync`, `rebuild`, `verify`, and semantic recall without
-re-embedding while default E5 settings remain active. Archives from `d72ed11`
-that recorded only `(model, dimension)` without truncation or prompt metadata
-for other models still support `backup`, `status`, and `reembed`, and require
-`reembed` before `sync`, `verify`, or recall.
+Legacy SQLite archives that recorded only `(model, dimension)` without the full
+`spec` column (including pre-spec or `d72ed11` E5 and Gemma archives) lack
+verified truncation and prompt provenance. They still support `backup`,
+`status`, offline metadata lookups, and `reembed`, and require `reembed` into a
+fresh Qdrant collection before `sync`, `rebuild`, `verify`, or semantic recall.
+Initial migration directly from a legacy Chroma 1.5.x `chat_memories` directory
+with default `intfloat/multilingual-e5-large` (1024d) settings still reuses
+vectors and records the full `embedding_spec` in the new archive.
 
 ```bash
 python -m shin_ai.services.memory_admin reembed

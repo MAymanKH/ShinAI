@@ -13,13 +13,7 @@ from pathlib import Path
 
 import orjson
 
-from shin_ai.settings import (
-    LEGACY_CHROMA_EMBEDDING_DIM,
-    LEGACY_CHROMA_EMBEDDING_MODEL,
-    EmbeddingSettings,
-    EmbeddingSpec,
-    get_settings,
-)
+from shin_ai.settings import EmbeddingSettings, EmbeddingSpec, get_settings
 from shin_ai.utils.memory_lookup_filters import exact, parse_timestamp_epoch, sql_filter
 
 
@@ -79,8 +73,6 @@ _INDEXES = (
         platform, scope_type, scope_id, chat_scope, importance DESC, updated_at DESC, note_key ASC
     )""",
 )
-
-_LEGACY_E5_SPEC = EmbeddingSpec(model=LEGACY_CHROMA_EMBEDDING_MODEL)
 
 
 class MemoryArchive:
@@ -182,30 +174,20 @@ class MemoryArchive:
         )
 
     def _validate_stored_spec(self, stored: ArchiveEmbeddingSpec) -> int:
-        if stored.spec is not None:
-            if stored.model != self.spec.model:
-                raise ValueError("Embedding model differs from the archive")
-            if stored.spec.truncate_dim != self.spec.truncate_dim or (
-                self.spec.truncate_dim is not None and stored.dimension != self.spec.truncate_dim
-            ):
-                raise ValueError("Embedding dimension or truncation differs from the archive")
-            if stored.spec != self.spec:
-                raise ValueError("Embedding prompt configuration differs from the archive")
-            return stored.dimension
-
-        # Legacy (model, dimension)-only schema (pre-spec / d72ed11).
         if stored.model != self.spec.model:
             raise ValueError("Embedding model differs from the archive")
-        if (
-            stored.model == LEGACY_CHROMA_EMBEDDING_MODEL
-            and stored.dimension == LEGACY_CHROMA_EMBEDDING_DIM
-            and self.spec == _LEGACY_E5_SPEC
+        if stored.spec is None:
+            raise ValueError(
+                "Archive uses legacy model/dimension-only embedding metadata without verified "
+                "truncation or prompt provenance; run reembed against a fresh Qdrant collection"
+            )
+        if stored.spec.truncate_dim != self.spec.truncate_dim or (
+            self.spec.truncate_dim is not None and stored.dimension != self.spec.truncate_dim
         ):
-            return stored.dimension
-        raise ValueError(
-            "Archive uses legacy model/dimension-only embedding metadata without verified "
-            "truncation or prompt provenance; run reembed to rebuild vectors"
-        )
+            raise ValueError("Embedding dimension or truncation differs from the archive")
+        if stored.spec != self.spec:
+            raise ValueError("Embedding prompt configuration differs from the archive")
+        return stored.dimension
 
     def _check_vectors(self, db: sqlite3.Connection, vectors: dict[str, bytes]) -> None:
         dimension = len(next(iter(vectors.values()))) // 4

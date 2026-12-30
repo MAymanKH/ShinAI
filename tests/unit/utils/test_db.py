@@ -148,10 +148,11 @@ def test_embedding_spec_persists_semantic_fields_and_invalidates_truncation_and_
     assert archive_prompt.embedding_spec().spec == prompt_spec
 
 
-def test_legacy_d72ed11_schema_preserves_e5_path_without_inferring_unverifiable_provenance(tmp_path):
+def test_legacy_two_column_schema_rejects_unverifiable_e5_and_gemma_provenance(tmp_path):
     from shin_ai.settings import EmbeddingSpec
 
-    # 1. Legacy pre-spec E5 archive (model/dimension-only table) stays compatible under default E5 config.
+    # 1. Legacy two-column E5 1024d archive could have been created under d72ed11 with
+    # prompt overrides, so we MUST NOT infer default E5 prompts from (model, dimension).
     e5_path = tmp_path / "legacy_e5.sqlite3"
     e5_vec = bytes(1024 * 4)
     with closing(sqlite3.connect(e5_path)) as db, db:
@@ -160,28 +161,28 @@ def test_legacy_d72ed11_schema_preserves_e5_path_without_inferring_unverifiable_
             " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
             "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
             "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
-            "INSERT INTO memories VALUES('m1','doc','{}','passage: doc',1,10);"
+            'INSERT INTO memories VALUES(\'m1\',\'doc\',\'{"platform":"telegram","username":"sam","timestamp":10}\',\'passage: doc\',1,10);'
             "INSERT INTO embedding_spec VALUES('intfloat/multilingual-e5-large', 1024);"
         )
         db.execute("INSERT INTO vectors VALUES('m1', ?)", (e5_vec,))
 
     e5_archive = MemoryArchive(e5_path, EmbeddingSpec(model="intfloat/multilingual-e5-large"))
-    assert e5_archive.indexed_dimension() == 1024
+    # Offline SQLite reads and status remain available without vector provenance.
+    assert e5_archive.status() == {"total": 1, "pending": 0, "vectors": 1}
+    assert [doc for doc, _, _ in e5_archive.newest(exact("platform", "telegram"), 5)] == ["doc"]
     # Migration added nullable spec column without fabricating provenance onto the legacy row.
     assert e5_archive.embedding_spec().spec is None
-    # New E5 vectors can still be cached cleanly on the affordable E5 path.
-    e5_archive.insert([Memory("m2", "doc2", {}, "passage: doc2")])
-    e5_archive.cache_vectors({"m2": e5_vec})
-    assert e5_archive.embedding_spec().spec is None
-
-    # Non-default E5 prompt override refuses the legacy row until reembedded.
-    e5_custom = MemoryArchive(
-        e5_path, EmbeddingSpec(model="intfloat/multilingual-e5-large", query_prefix="custom: ")
-    )
     with pytest.raises(ValueError, match="legacy model/dimension-only"):
-        e5_custom.indexed_dimension()
+        e5_archive.indexed_dimension()
+    with pytest.raises(ValueError, match="legacy model/dimension-only"):
+        e5_archive.cache_vectors({"m2": e5_vec})
+    assert e5_archive.needs_reembed() is True
+    assert e5_archive.reset_embeddings() is True
+    assert e5_archive.status() == {"total": 1, "pending": 1, "vectors": 0}
+    e5_archive.cache_vectors({"m1": e5_vec})
+    assert e5_archive.embedding_spec().spec == EmbeddingSpec(model="intfloat/multilingual-e5-large")
 
-    # 2. Legacy d72ed11 Gemma 2 archive (model/dimension-only) does NOT infer truncation or prompt provenance.
+    # 2. Legacy d72ed11 Gemma 2 archive (model/dimension-only) also rejects unverifiable provenance.
     gemma_path = tmp_path / "legacy_gemma.sqlite3"
     with closing(sqlite3.connect(gemma_path)) as db, db:
         db.executescript(

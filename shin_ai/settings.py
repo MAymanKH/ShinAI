@@ -179,26 +179,21 @@ class EmbeddingSpec:
             and self.document_prompt_name is None
         )
 
+    def to_dict(self) -> dict[str, str | int | None]:
+        return {
+            "model": self.model,
+            "truncate_dim": self.truncate_dim,
+            "query_prefix": self.query_prefix,
+            "document_prefix": self.document_prefix,
+            "query_prompt_name": self.query_prompt_name,
+            "document_prompt_name": self.document_prompt_name,
+        }
+
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "model": self.model,
-                "truncate_dim": self.truncate_dim,
-                "query_prefix": self.query_prefix,
-                "document_prefix": self.document_prefix,
-                "query_prompt_name": self.query_prompt_name,
-                "document_prompt_name": self.document_prompt_name,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
 
     @classmethod
-    def from_json(cls, raw: str) -> EmbeddingSpec:
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise ValueError("Invalid persisted embedding specification") from error
+    def from_dict(cls, data: Any) -> EmbeddingSpec:
         if not isinstance(data, dict):
             raise ValueError("Invalid persisted embedding specification")
         model = data.get("model")
@@ -229,6 +224,14 @@ class EmbeddingSpec:
                 data["document_prompt_name"].strip() if data.get("document_prompt_name") is not None else None
             ),
         )
+
+    @classmethod
+    def from_json(cls, raw: str) -> EmbeddingSpec:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise ValueError("Invalid persisted embedding specification") from error
+        return cls.from_dict(data)
 
 
 @dataclass(frozen=True, slots=True)

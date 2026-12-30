@@ -41,7 +41,9 @@ async def sync(
 ) -> dict:
     if reembed:
         if archive.needs_reembed(force=force):
-            await index.ensure_fresh_collection(expected_dimension=archive.spec.truncate_dim)
+            await index.ensure_fresh_collection(
+                expected_dimension=archive.spec.truncate_dim, spec=archive.spec
+            )
             archive.reset_embeddings(force=force)
     else:
         archive.indexed_dimension()
@@ -70,7 +72,7 @@ async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
             raise ValueError("Invalid archive vector dimensions")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("Archive SQLite quick_check failed")
-        await index.verify_collection(dimension, status["total"])
+        await index.verify_collection(dimension, status["total"], spec=archive.spec)
         ids = (row[0] for row in db.execute("SELECT id FROM memories JOIN vectors USING(id)"))
         verified = 0
         for group in batched(ids, 512):
@@ -83,7 +85,7 @@ async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
 
 async def _maintain(archive, command, *, force: bool = False):
     settings = get_settings()
-    index = QdrantIndex(settings.memory)
+    index = QdrantIndex(settings.memory, archive.spec)
     try:
         async with index.client:
             if command == "verify":
