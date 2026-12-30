@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from shin_ai.core.request_context import get_memory_snapshot_ns, take_memory_snapshot_ns
+from shin_ai.core.request_context import get_memory_snapshot_ns
 from shin_ai.core.transcript import escape_conversation_tags, sanitize_single_line
 from shin_ai.platforms.models import UnifiedMessage
 from shin_ai.utils.chat_identity import normalize_chat_id, normalize_thread_id
@@ -238,18 +238,14 @@ def _list_notes_sync(resolved: _ResolvedScope, scope: str | None, query: str | N
     )
 
 
-def count_memory_writes(actions: Sequence[dict[str, Any]]) -> int:
-    """Return the number of staged memory_update writes in a pending-action sequence."""
-    return sum(1 for action in actions if isinstance(action, dict) and action.get("type") == "memory_update")
-
-
-def _resolve_snapshot_ns(snapshot_ns: int | None = None) -> int:
-    if type(snapshot_ns) is int and snapshot_ns > 0:
-        return snapshot_ns
-    active = get_memory_snapshot_ns()
-    if type(active) is int and active > 0:
-        return active
-    return take_memory_snapshot_ns()
+def count_memory_writes(*action_lists: Sequence[dict[str, Any]]) -> int:
+    """Return the number of staged memory_update writes across pending-action sequences."""
+    return sum(
+        1
+        for actions in action_lists
+        for action in actions
+        if isinstance(action, dict) and action.get("type") == "memory_update"
+    )
 
 
 async def stage_memory_update(
@@ -257,7 +253,6 @@ async def stage_memory_update(
     args: dict[str, Any],
     *,
     staged_writes: int = 0,
-    snapshot_ns: int | None = None,
 ) -> tuple[str, dict[str, Any] | None, str]:
     """Validate an update_memory tool call and either list notes or stage a pending write."""
     resolved = _resolve_scope(msg)
@@ -299,7 +294,7 @@ async def stage_memory_update(
                 reason = f"Cannot downgrade an existing {IMPORTANCE_NAMES[existing.rank]} note."
                 return _json_payload(status="rejected", error=reason), None, "rejected"
             pending["importance"] = IMPORTANCE_NAMES[existing.rank]
-    pending["staged_at"] = _resolve_snapshot_ns(snapshot_ns)
+    pending["staged_at"] = get_memory_snapshot_ns()
     reply = {field: pending[field] for field in ("action", "scope", "key", "importance") if field in pending}
     return _json_payload(status="staged", **reply), pending, "ok"
 
@@ -362,13 +357,11 @@ def _commit_sync(
 async def commit_memory_updates(
     msg: UnifiedMessage,
     actions: Sequence[dict[str, Any]],
-    *,
-    snapshot_ns: int | None = None,
 ) -> int:
     """Commit staged memory_update actions atomically off the event loop."""
     if not actions:
         return 0
-    default_timestamp_ns = _resolve_snapshot_ns(snapshot_ns)
+    default_timestamp_ns = get_memory_snapshot_ns()
     applied = await asyncio.to_thread(
         _commit_sync,
         msg,

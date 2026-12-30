@@ -64,19 +64,21 @@ _snapshot_clock_lock = threading.Lock()
 _last_snapshot_ns = 0
 
 
-def take_memory_snapshot_ns() -> int:
+def _next_snapshot_ns() -> int:
     """Return a strictly increasing epoch-nanosecond timestamp for memory ordering."""
     global _last_snapshot_ns
-    now = time.time_ns()
     with _snapshot_clock_lock:
+        now = time.time_ns()
         if now <= _last_snapshot_ns:
             now = _last_snapshot_ns + 1
         _last_snapshot_ns = now
         return now
 
 
-def get_memory_snapshot_ns() -> int | None:
-    return _memory_snapshot_ns.get()
+def get_memory_snapshot_ns() -> int:
+    """Return the active interaction snapshot timestamp, or a fresh monotonic timestamp."""
+    active = _memory_snapshot_ns.get()
+    return active if active is not None else _next_snapshot_ns()
 
 
 @contextmanager
@@ -86,7 +88,7 @@ def memory_snapshot_scope(snapshot_ns: int | None = None) -> Iterator[int]:
     if snapshot_ns is None and existing is not None:
         yield existing
         return
-    resolved = take_memory_snapshot_ns() if snapshot_ns is None else snapshot_ns
+    resolved = _next_snapshot_ns() if snapshot_ns is None else snapshot_ns
     token = _memory_snapshot_ns.set(resolved)
     try:
         yield resolved

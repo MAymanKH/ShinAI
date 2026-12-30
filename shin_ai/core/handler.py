@@ -889,13 +889,12 @@ async def _execute_frozen_message(
     typing_session = await start_typing(platform, msg.chat.id)
 
     try:
-        with memory_snapshot_scope():
-            answer, pending_actions = await call_ai_provider(
-                msg=msg,
-                system_prompt=system_prompt,
-                prompt=enriched_prompt,
-                platform=platform,
-            )
+        answer, pending_actions = await call_ai_provider(
+            msg=msg,
+            system_prompt=system_prompt,
+            prompt=enriched_prompt,
+            platform=platform,
+        )
 
         platform_actions, memory_actions = [], []
         for action in pending_actions:

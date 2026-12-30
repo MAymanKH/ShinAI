@@ -728,11 +728,12 @@ async def _run_gemini_generation_loop(
                 if lease is not None:
                     await lease.release_for_tool()
                 try:
-                    staged_memory_writes = count_memory_writes(
-                        conversation.pending_actions
-                    ) + count_memory_writes(tools.actions)
                     extra = (
-                        {"staged_memory_writes": staged_memory_writes}
+                        {
+                            "staged_memory_writes": count_memory_writes(
+                                conversation.pending_actions, tools.actions
+                            )
+                        }
                         if fn_call.name == "update_memory"
                         else {}
                     )

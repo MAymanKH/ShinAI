@@ -392,3 +392,19 @@ async def test_write_limit_rejects_ninth_remember_or_forget_before_acknowledging
     )
     assert list_status == "ok" and list_staged is None
     assert json.loads(list_payload)["status"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_direct_stage_falls_back_to_increasing_timestamps_and_nested_scope_reuses_outer() -> None:
+    from shin_ai.core.request_context import memory_snapshot_scope
+
+    msg = _make_message()
+    _, first, _ = await stage_memory_update(msg, _memory_action("user", "k1", "v1"))
+    _, second, _ = await stage_memory_update(msg, _memory_action("user", "k2", "v2"))
+    assert first and second and second["staged_at"] > first["staged_at"]
+
+    with memory_snapshot_scope(5_000) as outer:
+        with memory_snapshot_scope() as inner:
+            _, third, _ = await stage_memory_update(msg, _memory_action("user", "k3", "v3"))
+    assert outer == inner == 5_000
+    assert third and third["staged_at"] == 5_000

@@ -116,8 +116,10 @@ async def run_tool_calling_chat(
         turn_actions = []
         image_parts = [] if supports_vision else None
         for tool_call in tool_calls:
-            staged_memory_writes = count_memory_writes(conversation.pending_actions) + count_memory_writes(
-                turn_actions
+            staged_memory_writes = (
+                count_memory_writes(conversation.pending_actions, turn_actions)
+                if tool_call.function.name == "update_memory"
+                else 0
             )
             with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(
