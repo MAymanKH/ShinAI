@@ -447,6 +447,15 @@ def test_extended_leaked_memory_call_shapes_strip_cleanly_including_fenced_and_t
         'functions.update_memory: {"value":"secret"}',
         '`functions.update_memory(value="secret")`',
         '`{"name":"update_memory","arguments":{"value":"secret"}}`',
+        '{"arguments":{"value":"secret"},"name":"update_memory"}',
+        '{"arguments":{"value":"secret --- [SKIP]"},"name":"update_memory"}',
+        '[ {"name":"update_memory","arguments":{"value":"secret"}} ]',
+        '{"function":{"name":"update_memory","arguments":{"value":"secret"}}}',
+        '{"tool_calls":[{"type":"function","function":{"name":"update_memory","arguments":{"value":"secret"}}}]}',
+        '{"tool_calls":[{"type":"function","function":{"arguments":{"value":"secret"},"name":"update_memory"}}]}',
+        '[{"update_memory":{"value":"secret"}}]',
+        '`{"arguments":{"value":"secret"},"name":"update_memory"}`',
+        '`[{"name":"update_memory","arguments":{"value":"secret"}}]`',
     )
     for leaked in complete_cases:
         alone = parse_model_response(leaked, has_actions=False)
@@ -474,6 +483,10 @@ def test_extended_leaked_memory_call_shapes_strip_cleanly_including_fenced_and_t
         '{"update_memory":{"value":"secret [REPLY_TO:99]',
         '[update_memory](value="secret --- [SKIP]',
         'functions.update_memory(action="remember", value="secret --- [SKIP]',
+        '{"arguments":{"value":"secret --- [SKIP]"},"name":"update_memory',
+        '[ {"name":"update_memory","arguments":{"value":"secret --- [SKIP]',
+        '{"function":{"name":"update_memory","arguments":{"value":"secret --- [SKIP]',
+        '{"tool_calls":[{"type":"function","function":{"name":"update_memory","arguments":{"value":"secret --- [SKIP]',
     )
     for leaked in truncated_cases:
         alone = parse_model_response(leaked, has_actions=False)
@@ -498,6 +511,11 @@ def test_extended_leaked_memory_call_shapes_strip_cleanly_including_fenced_and_t
         '```python\nfunctions.update_memory(value="secret --- [SKIP]\n```',
         '```\n[update_memory](value="secret',
         '```json\nupdate_memory: {"value":"secret',
+        '```json\n{"arguments":{"value":"secret"},"name":"update_memory"}\n```',
+        '```json\n[ {"name":"update_memory","arguments":{"value":"secret"}} ]\n```',
+        '```json\n{"function":{"name":"update_memory","arguments":{"value":"secret"}}}\n```',
+        '```json\n{"tool_calls":[{"type":"function","function":{"name":"update_memory","arguments":{"value":"secret"}}}]}\n```',
+        '```json\n{"tool_calls":[{"type":"function","function":{"name":"update_memory","arguments":{"value":"secret\n```',
     )
     for fenced in fenced_cases:
         decision = parse_model_response(fenced, has_actions=False)
@@ -520,6 +538,11 @@ def test_unrelated_json_and_prose_around_memory_terms_remain_intact() -> None:
         '{"note": "update_memory is mentioned here"}',
         '{"update_memory": true}',
         '{"update_memory": "enabled"}',
+        '[{"name": "Alice", "arguments": {"value": "hi"}}]',
+        '{"tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"note": "update_memory"}}}]}',
+        '{"config": {"update_memory": true}}',
+        '{"note": "don\'t emit {\\"name\\": \\"update_memory\\"}"}',
+        '{"status": "ok"} Mentioning update_memory in prose is fine',
         '```json\n{"name": "Alice", "arguments": {"value": "hi"}}\n```',
         "Mentioning functions.update_memory in prose is fine",
         "Note about update_memory: it saves facts",
@@ -530,8 +553,21 @@ def test_unrelated_json_and_prose_around_memory_terms_remain_intact() -> None:
         assert decision.stripped_leaked_tags == 0, text
         assert has_provider_reply(text, []) is True, text
 
-    mixed_json = '```json\n{"status": "ok"}\n{"name":"update_memory","arguments":{"value":"secret"}}\n```'
-    mixed_decision = parse_model_response(mixed_json, has_actions=False)
-    assert mixed_decision.messages == (('```json\n{"status": "ok"}\n```', None),)
-    assert mixed_decision.stripped_leaked_tags == 1
-    assert has_provider_reply(mixed_json, []) is True
+    for mixed_json, expected in (
+        (
+            '```json\n{"status": "ok"}\n{"name":"update_memory","arguments":{"value":"secret"}}\n```',
+            '```json\n{"status": "ok"}\n```',
+        ),
+        (
+            '```json\n{"status": "ok"}\n{"arguments":{"value":"secret"},"name":"update_memory"}\n```',
+            '```json\n{"status": "ok"}\n```',
+        ),
+        (
+            '{"status": "ok"}\n{"tool_calls":[{"type":"function","function":{"name":"update_memory","arguments":{"value":"secret"}}}]}',
+            '{"status": "ok"}',
+        ),
+    ):
+        mixed_decision = parse_model_response(mixed_json, has_actions=False)
+        assert mixed_decision.messages == ((expected, None),), mixed_json
+        assert mixed_decision.stripped_leaked_tags == 1, mixed_json
+        assert has_provider_reply(mixed_json, []) is True, mixed_json

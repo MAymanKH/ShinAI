@@ -66,8 +66,14 @@ _LEAKED_MEMORY_CALL_START = re.compile(
     rf"(?<!\w){_MEMORY_CALL_NAME}(?:\*\*|`)*\s*(?::\s*\{{|[\(\{{])"
     rf"|\[\s*{_MEMORY_CALL_NAME}\s*\][ \t]*(?::[ \t]*\{{|[\(\{{])"
     rf"|\[\s*{_MEMORY_CALL_NAME}\b"
-    rf"|\{{\s*[\"'](?:name|tool(?:_name)?|function)[\"']\s*:\s*[\"']{_MEMORY_CALL_NAME}(?:[\"']|$)"
-    rf"|\{{\s*[\"']{_MEMORY_CALL_NAME}[\"']\s*:(?=\s*\{{)"
+    r"|(?P<json>\{\s*[\"']|\[\s*[\{\[])"
+    r")",
+    re.IGNORECASE,
+)
+_JSON_MEMORY_CALL_MARKER = re.compile(
+    r"[{,]\s*(?:"
+    rf"[\"'](?:name|tool(?:_name)?|function)[\"']\s*:\s*[\"']{_MEMORY_CALL_NAME}(?:[\"']|\r?\n|$)"
+    rf"|[\"']{_MEMORY_CALL_NAME}[\"']\s*:\s*\{{"
     r")",
     re.IGNORECASE,
 )
@@ -358,7 +364,17 @@ def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
     length = len(text)
     while match := _LEAKED_MEMORY_CALL_START.search(text, cursor):
         start, idx = match.span()
-        open_ch = text[idx - 1] if text[idx - 1] in "({" else text[start:idx].lstrip("*`")[0]
+        json_start = match.start("json")
+        if json_start != -1:
+            open_idx = json_start
+            scan_start = idx = open_idx + 1
+        elif text[idx - 1] in "({":
+            open_idx = idx - 1
+            scan_start = idx
+        else:
+            open_idx = text.index("[", start, idx)
+            scan_start = idx
+        open_ch = text[open_idx]
         close_ch = {"(": ")", "{": "}", "[": "]"}[open_ch]
         depth = 1
         quote: str | None = None
@@ -370,13 +386,16 @@ def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
                     continue
                 if ch == quote:
                     quote = None
-            elif ch == '"' or (ch == "'" and (idx == match.end() or not text[idx - 1].isalnum())):
+            elif ch == '"' or (ch == "'" and (idx == scan_start or not text[idx - 1].isalnum())):
                 quote = ch
             elif ch == open_ch:
                 depth += 1
             elif ch == close_ch:
                 depth -= 1
             idx += 1
+        if json_start != -1 and _JSON_MEMORY_CALL_MARKER.search(text, open_idx, idx) is None:
+            cursor = idx if depth == 0 else open_idx + 1
+            continue
         if depth == 0:
             trailing = _TRAILING_WRAPPER.match(text, idx)
             end = trailing.end() if trailing else idx
@@ -389,7 +408,7 @@ def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
 
 
 def _strip_leaked_memory_calls(text: str) -> tuple[str, int]:
-    if not text:
+    if not text or "update_memory" not in text.lower():
         return text, 0
     return _strip_spans(text, _find_leaked_memory_call_spans(text))
 
