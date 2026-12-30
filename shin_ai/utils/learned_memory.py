@@ -238,6 +238,11 @@ def _list_notes_sync(resolved: _ResolvedScope, scope: str | None, query: str | N
     )
 
 
+def count_memory_writes(actions: Sequence[dict[str, Any]]) -> int:
+    """Return the number of staged memory_update writes in a pending-action sequence."""
+    return sum(1 for action in actions if isinstance(action, dict) and action.get("type") == "memory_update")
+
+
 def _resolve_snapshot_ns(snapshot_ns: int | None = None) -> int:
     if type(snapshot_ns) is int and snapshot_ns > 0:
         return snapshot_ns
@@ -251,6 +256,7 @@ async def stage_memory_update(
     msg: UnifiedMessage,
     args: dict[str, Any],
     *,
+    staged_writes: int = 0,
     snapshot_ns: int | None = None,
 ) -> tuple[str, dict[str, Any] | None, str]:
     """Validate an update_memory tool call and either list notes or stage a pending write."""
@@ -275,6 +281,9 @@ async def stage_memory_update(
     pending, error = _parse_write(args)
     if error or pending is None:
         return error or "Invalid update_memory arguments.", None, "invalid_args"
+    if staged_writes >= MAX_WRITES_PER_TURN:
+        reason = f"Reached the limit of {MAX_WRITES_PER_TURN} memory updates for this turn."
+        return _json_payload(status="rejected", error=reason), None, "rejected"
     bucket = resolved.user if pending["scope"] == "user" else resolved.chat
     try:
         existing = await asyncio.to_thread(lookup_note_meta, bucket, pending["key"])

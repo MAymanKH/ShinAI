@@ -18,6 +18,7 @@ from shin_ai.core.chat_tools import (
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.services.media import ImageBudget
+from shin_ai.utils.learned_memory import count_memory_writes
 
 
 @dataclass(slots=True)
@@ -115,6 +116,9 @@ async def run_tool_calling_chat(
         turn_actions = []
         image_parts = [] if supports_vision else None
         for tool_call in tool_calls:
+            staged_memory_writes = count_memory_writes(conversation.pending_actions) + count_memory_writes(
+                turn_actions
+            )
             with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(
                     provider_name,
@@ -122,6 +126,7 @@ async def run_tool_calling_chat(
                     tool_context,
                     image_parts=image_parts,
                     image_budget=conversation.image_budget,
+                    staged_memory_writes=staged_memory_writes,
                 )
             if pending_action is not None:
                 turn_actions.append(pending_action)
@@ -153,12 +158,21 @@ async def _execute_tool_call(
     *,
     image_parts: list[dict] | None = None,
     image_budget: ImageBudget | None = None,
+    staged_memory_writes: int = 0,
 ) -> tuple[str, dict | None]:
     try:
         args = json.loads(tool_call.function.arguments)
     except (TypeError, json.JSONDecodeError):
         return "Invalid tool arguments. Expected a JSON object.", None
     name = tool_call.function.name
+    if name == "update_memory":
+        return await dispatch_tool(
+            provider_name,
+            name,
+            args,
+            tool_context,
+            staged_memory_writes=staged_memory_writes,
+        )
     if image_parts is None or name != "ask_gemini_about_image":
         return await dispatch_tool(provider_name, name, args, tool_context)
 

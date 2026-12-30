@@ -369,3 +369,26 @@ async def test_equal_snapshot_preserves_in_turn_order_without_beating_newer_turn
         _, a4, _ = await stage_memory_update(msg, _memory_action("user", "note", "v3"))
     assert await commit_memory_updates(msg, [a1, a2, a3, a4]) == 4
     assert "note: v3" in await load_learned_memory_context(msg)
+
+
+@pytest.mark.asyncio
+async def test_write_limit_rejects_ninth_remember_or_forget_before_acknowledging_while_allowing_list() -> (
+    None
+):
+    msg = _make_message()
+    for action in (
+        _memory_action("user", "extra", "value"),
+        _memory_action("user", "extra", action="forget"),
+    ):
+        payload, staged, status = await stage_memory_update(msg, action, staged_writes=MAX_WRITES_PER_TURN)
+        assert status == "rejected"
+        assert staged is None
+        parsed = json.loads(payload)
+        assert parsed["status"] == "rejected"
+        assert str(MAX_WRITES_PER_TURN) in parsed["error"]
+
+    list_payload, list_staged, list_status = await stage_memory_update(
+        msg, {"action": "list"}, staged_writes=MAX_WRITES_PER_TURN
+    )
+    assert list_status == "ok" and list_staged is None
+    assert json.loads(list_payload)["status"] == "ok"

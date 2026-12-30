@@ -1,6 +1,7 @@
 """Exercise learned notes through provider dispatch, delivery, and the next chat turn."""
 
 import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -8,15 +9,22 @@ from unittest.mock import AsyncMock
 import pytest
 from openai.types.chat import ChatCompletionMessage
 
+from shin_ai.coordination.store import InMemoryCoordinationStore
 from shin_ai.core import handler
 from shin_ai.core.chat_tools import dispatch_tool
 from shin_ai.core.provider_router import call_ai_provider
 from shin_ai.core.request_context import InteractionHistory
 from shin_ai.platforms.models import UnifiedChat, UnifiedMessage, UnifiedUser
-from shin_ai.providers import gemini, tool_loop
+from shin_ai.providers import gemini, openai_compatible, tool_loop
+from shin_ai.providers.gemini_scheduler import GeminiScheduler
 from shin_ai.services.memory_admin import backup
+from shin_ai.settings import ProviderSettings
 from shin_ai.utils import db
-from shin_ai.utils.learned_memory import commit_memory_updates, load_learned_memory_context
+from shin_ai.utils.learned_memory import (
+    MAX_WRITES_PER_TURN,
+    commit_memory_updates,
+    load_learned_memory_context,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -299,3 +307,262 @@ async def test_stale_group_a_invocation_after_retry_cannot_clobber_group_b_forge
         assert expected_fragment in context
     else:
         assert context == ""
+
+
+def _openai_memory_call(call_id: str, **args) -> dict:
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "update_memory", "arguments": json.dumps(args)},
+    }
+
+
+def _openai_reply(content: str | None, calls: list[dict] | None = None):
+    message = ChatCompletionMessage(role="assistant", content=content, tool_calls=calls)
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+
+async def test_openai_loop_enforces_write_cap_across_same_turn_retries_and_fallback(interaction, monkeypatch):
+    platform, msg = interaction
+
+    # 1. Same turn: 8 remembers accepted, 9th forget rejected before ack, list still allowed.
+    same_turn_calls = [
+        _openai_memory_call(f"r{i}", action="remember", scope="user", key=f"k_{i}", value=f"val {i}")
+        for i in range(MAX_WRITES_PER_TURN)
+    ] + [
+        _openai_memory_call("f9", action="forget", scope="user", key="k_0"),
+        _openai_memory_call("l10", action="list", scope="user"),
+    ]
+    seen_tool_messages: list[dict] = []
+
+    async def complete_same_turn(*, messages, **_kwargs):
+        if len(messages) == 2:
+            return _openai_reply(None, same_turn_calls)
+        seen_tool_messages.extend(m for m in messages if m.get("role") == "tool")
+        return _openai_reply("Done")
+
+    answer, actions = await tool_loop.run_tool_calling_chat(
+        provider_name="test",
+        create_completion=complete_same_turn,
+        system_prompt="sys",
+        prompt="hi",
+        model="m",
+        tool_context=(platform, msg),
+    )
+    assert answer == "Done"
+    assert len(actions) == MAX_WRITES_PER_TURN
+    results_by_id = {m["tool_call_id"]: json.loads(m["content"]) for m in seen_tool_messages}
+    assert all(results_by_id[f"r{i}"]["status"] == "staged" for i in range(MAX_WRITES_PER_TURN))
+    assert results_by_id["f9"]["status"] == "rejected"
+    assert results_by_id["l10"]["status"] == "ok"
+
+    # 2. Failed mid-turn retry does not leak staged count; completed round 1 + retry round 2 enforces 8.
+    conversation = tool_loop.OpenAIConversation()
+    round1_calls = [
+        _openai_memory_call(f"a{i}", action="remember", scope="user", key=f"a_{i}", value=f"v{i}")
+        for i in range(5)
+    ]
+    round2_calls = [
+        _openai_memory_call(f"b{i}", action="remember", scope="user", key=f"b_{i}", value=f"v{i}")
+        for i in range(3)
+    ] + [_openai_memory_call("b_forget", action="forget", scope="user", key="a_0")]
+
+    attempt = 0
+    retry_results: list[dict] = []
+
+    async def complete_with_retry(*, messages, **_kwargs):
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            return _openai_reply(None, round1_calls)
+        if attempt == 2:
+            raise TimeoutError("transient")
+        if attempt == 3:
+            return _openai_reply(None, round2_calls)
+        retry_results.extend(m for m in messages if m.get("role") == "tool")
+        return _openai_reply("Recovered")
+
+    with pytest.raises(TimeoutError):
+        await tool_loop.run_tool_calling_chat(
+            provider_name="test",
+            create_completion=complete_with_retry,
+            system_prompt="sys",
+            prompt="hi",
+            model="m",
+            tool_context=(platform, msg),
+            conversation=conversation,
+        )
+    answer, actions = await tool_loop.run_tool_calling_chat(
+        provider_name="test",
+        create_completion=complete_with_retry,
+        system_prompt="sys",
+        prompt="hi",
+        model="m",
+        tool_context=(platform, msg),
+        conversation=conversation,
+    )
+    assert answer == "Recovered"
+    assert len(actions) == MAX_WRITES_PER_TURN
+    retry_by_id = {m["tool_call_id"]: json.loads(m["content"]) for m in retry_results}
+    assert all(retry_by_id[f"b{i}"]["status"] == "staged" for i in range(3))
+    assert retry_by_id["b_forget"]["status"] == "rejected"
+
+    # 3. Failed primary provider after 8 writes does not consume fallback provider's write budget.
+    primary = ProviderSettings(name="primary", type="openai", base_url="url", api_key="k", model="m1")
+    fallback = ProviderSettings(name="fallback", type="openai", base_url="url", api_key="k", model="m2")
+    primary_calls = [
+        _openai_memory_call(f"p{i}", action="remember", scope="user", key=f"p_{i}", value=f"v{i}")
+        for i in range(MAX_WRITES_PER_TURN)
+    ]
+    fallback_calls = [
+        _openai_memory_call(f"fb{i}", action="remember", scope="user", key=f"fb_{i}", value=f"v{i}")
+        for i in range(MAX_WRITES_PER_TURN)
+    ]
+    primary_turns = 0
+    fallback_turns = 0
+
+    async def complete_chain(*, model, **_kwargs):
+        nonlocal primary_turns, fallback_turns
+        if model == "m1":
+            primary_turns += 1
+            if primary_turns == 1:
+                return _openai_reply(None, primary_calls)
+            raise RuntimeError("primary died")
+        fallback_turns += 1
+        if fallback_turns == 1:
+            return _openai_reply(None, fallback_calls)
+        return _openai_reply("Fallback ok")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=complete_chain)))
+    monkeypatch.setattr(openai_compatible, "_get_client", AsyncMock(return_value=client))
+    fb_answer, fb_actions = await call_ai_provider(
+        msg=msg,
+        platform=platform,
+        system_prompt="sys",
+        prompt="hi",
+        provider_chain=[primary, fallback],
+        max_retries=1,
+    )
+    assert fb_answer == "Fallback ok"
+    assert len(fb_actions) == MAX_WRITES_PER_TURN
+    assert [a["key"] for a in fb_actions] == [f"fb_{i}" for i in range(MAX_WRITES_PER_TURN)]
+
+
+async def test_gemini_loop_enforces_write_cap_across_same_turn_key_retry_and_model_rotation(
+    interaction, monkeypatch
+):
+    from google.genai import types
+
+    platform, msg = interaction
+
+    def fn_response(calls: list[SimpleNamespace]):
+        content = types.Content(
+            role="model",
+            parts=[types.Part(function_call=types.FunctionCall(name=c.name, args=c.args)) for c in calls],
+        )
+        return SimpleNamespace(
+            candidates=[SimpleNamespace(content=content)],
+            function_calls=calls,
+            usage_metadata=None,
+        )
+
+    def text_response(text: str):
+        content = types.Content(role="model", parts=[types.Part(text=text)])
+        return SimpleNamespace(
+            candidates=[SimpleNamespace(content=content)],
+            function_calls=None,
+            usage_metadata=None,
+        )
+
+    # 1. Same turn: 8 remembers + 9th forget + list.
+    same_turn_calls = [
+        SimpleNamespace(
+            name="update_memory",
+            args={"action": "remember", "scope": "user", "key": f"g_{i}", "value": f"val {i}"},
+        )
+        for i in range(MAX_WRITES_PER_TURN)
+    ] + [
+        SimpleNamespace(name="update_memory", args={"action": "forget", "scope": "user", "key": "g_0"}),
+        SimpleNamespace(name="update_memory", args={"action": "list", "scope": "user"}),
+    ]
+    recorded_results: list[dict] = []
+
+    async def generate_same_turn(*, contents, **_kwargs):
+        if len(contents) == 1:
+            return fn_response(same_turn_calls)
+        for item in contents[2:]:
+            for part in getattr(item, "parts", []) or []:
+                fr = getattr(part, "function_response", None)
+                if fr is not None:
+                    recorded_results.append(json.loads(fr.response["result"]))
+        return text_response("Gemini done")
+
+    scheduler = GeminiScheduler({"k1": "s1"}, ["m1"], InMemoryCoordinationStore())
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_same_turn)))
+    monkeypatch.setattr(gemini, "_get_genai_client", lambda _: client)
+
+    answer, actions = await gemini.gemini_api("sys", "hi", tool_context=(platform, msg), scheduler=scheduler)
+    assert answer == "Gemini done"
+    assert len(actions) == MAX_WRITES_PER_TURN
+    assert [r["status"] for r in recorded_results] == ["staged"] * MAX_WRITES_PER_TURN + ["rejected", "ok"]
+
+    # 2. Model 1 stages 8 writes and fails on round 2 -> rotates to Model 2 with a clean 8-write budget;
+    #    Model 2 stages 5 writes, hits 429 on key 1, resumes on key 2, accepts 3 more and rejects 9th.
+    m1_calls = [
+        SimpleNamespace(
+            name="update_memory",
+            args={"action": "remember", "scope": "user", "key": f"m1_{i}", "value": f"v{i}"},
+        )
+        for i in range(MAX_WRITES_PER_TURN)
+    ]
+    m2_round1 = [
+        SimpleNamespace(
+            name="update_memory",
+            args={"action": "remember", "scope": "user", "key": f"m2_{i}", "value": f"v{i}"},
+        )
+        for i in range(5)
+    ]
+    m2_round2 = [
+        SimpleNamespace(
+            name="update_memory",
+            args={"action": "remember", "scope": "user", "key": f"m2_b{i}", "value": f"v{i}"},
+        )
+        for i in range(3)
+    ] + [SimpleNamespace(name="update_memory", args={"action": "forget", "scope": "user", "key": "m2_0"})]
+    m2_round2_results: list[dict] = []
+    m2_round2_failed_once = False
+
+    def client_for_key(api_key: str):
+        async def generate(*, model, contents, **_kwargs):
+            nonlocal m2_round2_failed_once
+            if model == "m1":
+                if len(contents) == 1:
+                    return fn_response(m1_calls)
+                raise RuntimeError("500 internal error")
+            # model == "m2"
+            if len(contents) == 1:
+                return fn_response(m2_round1)
+            if len(contents) == 1 + 1 + 5:
+                if not m2_round2_failed_once:
+                    m2_round2_failed_once = True
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED")
+                return fn_response(m2_round2)
+            for item in contents[-4:]:
+                for part in getattr(item, "parts", []) or []:
+                    fr = getattr(part, "function_response", None)
+                    if fr is not None:
+                        m2_round2_results.append(json.loads(fr.response["result"]))
+            return text_response(f"Model 2 via {api_key}")
+
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+
+    scheduler2 = GeminiScheduler({"k1": "s1", "k2": "s2"}, ["m1", "m2"], InMemoryCoordinationStore())
+    monkeypatch.setattr(gemini, "_get_genai_client", client_for_key)
+
+    answer2, actions2 = await gemini.gemini_api(
+        "sys", "hi", tool_context=(platform, msg), scheduler=scheduler2
+    )
+    assert answer2.startswith("Model 2 via ")
+    assert len(actions2) == MAX_WRITES_PER_TURN
+    assert all(a["key"].startswith("m2_") for a in actions2)
+    assert [r["status"] for r in m2_round2_results] == ["staged", "staged", "staged", "rejected"]

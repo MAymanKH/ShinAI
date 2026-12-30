@@ -45,6 +45,7 @@ from shin_ai.providers.usage import (
 )
 from shin_ai.services.media import ImageBudget
 from shin_ai.settings import ProviderSettings, get_settings
+from shin_ai.utils.learned_memory import count_memory_writes
 from shin_ai.utils.logger_config import logger
 
 # Cache genai.Client instances per API key to avoid recreating connections
@@ -727,12 +728,21 @@ async def _run_gemini_generation_loop(
                 if lease is not None:
                     await lease.release_for_tool()
                 try:
+                    staged_memory_writes = count_memory_writes(
+                        conversation.pending_actions
+                    ) + count_memory_writes(tools.actions)
+                    extra = (
+                        {"staged_memory_writes": staged_memory_writes}
+                        if fn_call.name == "update_memory"
+                        else {}
+                    )
                     with provider_time(local=True):
                         tool_result_str, pending_action = await _dispatch_gemini_tool(
                             fn_call,
                             tool_context,
                             analyze_image=prepare_image,
                             image_budget=conversation.image_budget,
+                            **extra,
                         )
                 except DeferredImageAnalysis as deferred:
                     tools.vision_contents = _build_gemini_contents(deferred.question, deferred.images)
@@ -830,6 +840,7 @@ async def _dispatch_gemini_tool(
     *,
     analyze_image: ImageAnalyzer | None = None,
     image_budget: ImageBudget | None = None,
+    staged_memory_writes: int = 0,
 ) -> tuple[str, dict | None]:
     return await dispatch_tool(
         "Gemini",
@@ -838,4 +849,5 @@ async def _dispatch_gemini_tool(
         tool_context,
         analyze_image=analyze_image,
         image_budget=image_budget,
+        staged_memory_writes=staged_memory_writes,
     )
