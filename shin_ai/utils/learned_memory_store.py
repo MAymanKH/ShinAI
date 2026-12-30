@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from itertools import zip_longest
 from typing import Any, NamedTuple
 
-from shin_ai.utils.db import MemoryArchive, get_archive
+from shin_ai.utils.db import get_archive
 
 IMPORTANCES = {"core": 3, "fact": 2, "impression": 1}
 IMPORTANCE_NAMES = {rank: name for name, rank in IMPORTANCES.items()}
@@ -76,7 +76,6 @@ class StoredNote:
 class NoteWrite:
     bucket: MemoryBucket
     action: str
-    scope: str
     key: str
     value: str
     importance: int
@@ -123,10 +122,9 @@ def fetch_ranked_notes(
     user_limit: int,
     chat_limit: int,
     query: str | None = None,
-    archive: MemoryArchive | None = None,
 ) -> tuple[list[tuple[str, StoredNote]], bool]:
     """Load and rank user and chat notes in one bounded SQLite read."""
-    with (archive or get_archive()).connect() as db:
+    with get_archive().connect() as db:
         users, more_users = query_bucket(db, user_bucket, user_limit, query)
         chats, more_chats = query_bucket(db, chat_bucket, chat_limit, query)
     # Interleave before the stable sort so equal-priority notes share the budget.
@@ -140,14 +138,9 @@ def fetch_ranked_notes(
     return ranked, more_users or more_chats
 
 
-def lookup_note_meta(
-    bucket: MemoryBucket,
-    key: str,
-    *,
-    archive: MemoryArchive | None = None,
-) -> NoteMeta | None:
+def lookup_note_meta(bucket: MemoryBucket, key: str) -> NoteMeta | None:
     """Return active importance rank and author ID for one note key, if present."""
-    with (archive or get_archive()).connect() as db:
+    with get_archive().connect() as db:
         row = db.execute(
             "SELECT importance, source_user_id FROM learned_memories "
             "WHERE platform=? AND scope_type=? AND scope_id=? AND chat_scope=? "
@@ -163,16 +156,15 @@ def commit_note_writes(
     source_chat_id: str,
     source_message_id: str,
     source_user_id: str,
-    archive: MemoryArchive | None = None,
 ) -> int:
     """Commit validated learned note writes sequentially inside one transaction."""
     if not writes:
         return 0
     applied = 0
-    with (archive or get_archive()).connect() as db:
+    with get_archive().connect() as db:
         db.execute("BEGIN IMMEDIATE")
         for write in writes:
-            if write.action == "forget" and write.scope == "chat":
+            if write.action == "forget" and write.bucket.scope_type == "chat":
                 applied += db.execute(
                     _FORGET_CHAT_SQL,
                     (

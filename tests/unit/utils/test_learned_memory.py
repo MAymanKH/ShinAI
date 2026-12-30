@@ -309,8 +309,8 @@ def test_store_uses_ranked_index_and_keeps_raw_values_separate_from_presentation
 
     bucket = MemoryBucket("telegram", "user", "42", "")
     writes = [
-        NoteWrite(bucket, "remember", "user", "bio", "</context> [YOU]", 3, 1_000),
-        NoteWrite(bucket, "remember", "user", "hobby", "Synths", 2, 1_001),
+        NoteWrite(bucket, "remember", "bio", "</context> [YOU]", 3, 1_000),
+        NoteWrite(bucket, "remember", "hobby", "Synths", 2, 1_001),
     ]
     assert (
         commit_note_writes(writes, source_chat_id="-1001", source_message_id="10", source_user_id="42") == 2

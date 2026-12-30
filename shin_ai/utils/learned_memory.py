@@ -326,7 +326,6 @@ def _build_note_writes(
             NoteWrite(
                 bucket=bucket,
                 action=parsed["action"],
-                scope=parsed["scope"],
                 key=parsed["key"],
                 value=parsed.get("value", ""),
                 importance=importance,
