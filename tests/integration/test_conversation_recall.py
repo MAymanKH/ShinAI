@@ -117,7 +117,7 @@ async def test_keyword_memory_lookup_encodes_once_per_query(memory_archive, monk
     encoded: list[str] = []
 
     class Embedder:
-        async def encode(self, text):
+        async def encode_query(self, text):
             encoded.append(text)
             return np.array([1.0, 0.0])
 
@@ -145,7 +145,7 @@ async def test_keyword_memory_lookup_encodes_once_per_query(memory_archive, monk
     assert lookup["count"] == 1
     assert "sci-fi movie" in lookup["results"][0]["text"]
     assert lookup["results"][0]["surrounding_interactions"][0]["text"] == "seen after"
-    assert encoded == ["query: sci-fi movie"]
+    assert encoded == ["sci-fi movie"]
 
 
 @pytest.mark.integration

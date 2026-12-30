@@ -212,7 +212,7 @@ async def _fetch_keyword_rows(
     try:
         if not index.available:
             raise ConnectionError("Qdrant retry cooldown")
-        query = (await get_embedding_service().encode(f"query: {normalized}")).tolist()
+        query = (await get_embedding_service().encode_query(normalized)).tolist()
         if len(query) != dimension:
             raise ValueError("Query dimension differs from the memory archive")
         gate = get_settings().retrieval.lookup_max_distance

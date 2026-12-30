@@ -165,3 +165,67 @@ async def test_backup_and_rebuild_from_cached_vectors(source, memory_archive, tm
     assert index.upsert.await_args_list[0] == index.upsert.await_args_list[1]
     assert (await verify(restored, index))["verified"] == 4
     assert set(index.verify_ids.await_args.args[0]) == {"first", "bad", "recent", "tail"}
+
+
+@pytest.mark.asyncio
+async def test_reembed_switches_model_preserves_learned_memories_and_resumes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from shin_ai.services import memory_index
+    from shin_ai.utils.db import Memory
+
+    db_path = tmp_path / "memories.sqlite3"
+    old_archive = MemoryArchive(db_path, "intfloat/multilingual-e5-large")
+    old_archive.insert(
+        [
+            Memory("m1", "doc1", {"timestamp": 1}, "passage: User (Ali) said: hi", _FIRST),
+            Memory("m2", "doc2", {"timestamp": 2}, "User (Sam) said: hello", _SECOND),
+        ]
+    )
+    old_archive.acknowledge(["m1", "m2"])
+    with old_archive.connect() as db:
+        db.execute(
+            """INSERT INTO learned_memories
+               (platform,scope_type,scope_id,chat_scope,note_key,importance,value,
+                source_chat_id,source_message_id,source_user_id,created_at,updated_at)
+               VALUES('telegram','user','42','','preferred_name',3,'Ali','-1','m1','42',1,1)"""
+        )
+
+    new_archive = MemoryArchive(db_path, "google/embeddinggemma-2")
+    with pytest.raises(ValueError, match="Embedding model differs"):
+        new_archive.indexed_dimension()
+
+    encode_calls: list[object] = []
+
+    async def fake_encode_document(texts):
+        encode_calls.append(texts)
+        count = 1 if isinstance(texts, str) else len(texts)
+        return np.tile(np.array([1.0, 0.0, 0.0], dtype="<f4"), (count, 1))
+
+    monkeypatch.setattr(
+        memory_index,
+        "get_embedding_service",
+        lambda: SimpleNamespace(encode_document=fake_encode_document),
+    )
+    index = AsyncMock()
+
+    status = await sync(new_archive, index, reembed=True)
+    assert status == {"total": 2, "pending": 0, "vectors": 2}
+    assert new_archive.indexed_dimension() == 3
+    assert len(encode_calls) == 1
+
+    # Rerunning reembed when already on the target model/dimension does not wipe vectors.
+    status_again = await sync(new_archive, index, reembed=True)
+    assert status_again == {"total": 2, "pending": 0, "vectors": 2}
+    assert len(encode_calls) == 1
+
+    # Force re-embeds even on the same model/dimension.
+    await sync(new_archive, index, reembed=True, force=True)
+    assert len(encode_calls) == 2
+
+    # Learned memories are completely untouched.
+    with new_archive.connect() as db:
+        row = db.execute("SELECT value FROM learned_memories WHERE scope_id='42'").fetchone()
+    assert row == ("Ali",)

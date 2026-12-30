@@ -31,8 +31,18 @@ def backup(archive: MemoryArchive, destination: Path) -> None:
         raise
 
 
-async def sync(archive: MemoryArchive, index: QdrantIndex, *, rebuild=False) -> dict:
-    if rebuild:
+async def sync(
+    archive: MemoryArchive,
+    index: QdrantIndex,
+    *,
+    rebuild: bool = False,
+    reembed: bool = False,
+    force: bool = False,
+    expected_dimension: int | None = None,
+) -> dict:
+    if reembed:
+        archive.reset_embeddings(expected_dimension=expected_dimension, force=force)
+    elif rebuild:
         archive.requeue()
     completed = 0
     while count := await index_batch(archive, index):
@@ -67,13 +77,21 @@ async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
     return {**status, "verified": verified}
 
 
-async def _maintain(archive, command):
-    index = QdrantIndex(get_settings().memory)
+async def _maintain(archive, command, *, force: bool = False):
+    settings = get_settings()
+    index = QdrantIndex(settings.memory)
     try:
         async with index.client:
             if command == "verify":
                 return await verify(archive, index)
-            return await sync(archive, index, rebuild=command == "rebuild")
+            return await sync(
+                archive,
+                index,
+                rebuild=command == "rebuild",
+                reembed=command == "reembed",
+                force=force,
+                expected_dimension=settings.embedding.truncate_dim,
+            )
     finally:
         await close_embedding_service()
 
@@ -97,6 +115,15 @@ def main() -> None:
     )
     commands.add_parser("sync", help="Index pending rows, embedding missing vectors")
     commands.add_parser("rebuild", help="Requeue all rows and upsert from the local archive")
+    reembed_cmd = commands.add_parser(
+        "reembed",
+        help="Clear cached vectors when switching embedding models/dimensions and re-index into a fresh collection",
+    )
+    reembed_cmd.add_argument(
+        "--force",
+        action="store_true",
+        help="Clear and recompute vectors even if the archive already records the active model",
+    )
     commands.add_parser("verify", help="Check SQLite and verify every local ID in Qdrant")
     args = parser.parse_args()
     archive = get_archive()
@@ -110,7 +137,7 @@ def main() -> None:
     elif args.command == "status":
         result = archive.status()
     else:
-        result = asyncio.run(_maintain(archive, args.command))
+        result = asyncio.run(_maintain(archive, args.command, force=getattr(args, "force", False)))
     print(json.dumps(result))
 
 

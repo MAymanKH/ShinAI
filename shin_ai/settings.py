@@ -131,12 +131,43 @@ class TranscriptionSettings:
     local: LocalTranscriptionSettings = field(default_factory=LocalTranscriptionSettings)
 
 
+DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
+
+
+EmbeddingDtype = Literal["float32", "bfloat16", "auto"]
+
+
+def is_e5_embedding_model(model_name: str) -> bool:
+    """Return True for E5 models that expect explicit 'query: ' / 'passage: ' prefixes."""
+    name = model_name.strip().lower().rsplit("/", 1)[-1]
+    return bool(re.search(r"(?:^|[-_])e5(?:$|[-_])", name)) and "instruct" not in name
+
+
+def default_lookup_max_distance(model_name: str) -> float:
+    """Pick a calibrated default cosine-distance gate for the active embedding model."""
+    name = model_name.strip().lower()
+    if is_e5_embedding_model(name):
+        # E5 models cluster tightly in cosine space (~0.80+ even for unrelated pairs).
+        return 0.16
+    if "embeddinggemma" in name:
+        # Calibrated on multilingual/Arabic recall: pos ~0.70-0.77, unrelated <=0.66.
+        return 0.34
+    return 0.55
+
+
 @dataclass(frozen=True, slots=True)
 class EmbeddingSettings:
     model: str
     max_concurrency: int
     batch_size: int
     cpu_threads: int | None = None
+    dtype: EmbeddingDtype = "float32"
+    text_only: bool = True
+    truncate_dim: int | None = None
+    query_prefix: str | None = None
+    document_prefix: str | None = None
+    query_prompt_name: str | None = None
+    document_prompt_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -861,8 +892,48 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
             name="embedding.cpu_threads",
             default=2,
         )
+    truncate_dim_raw = embedding_raw.get("truncate_dim")
+    if truncate_dim_raw is None:
+        embedding_truncate_dim: int | None = None
+    elif isinstance(truncate_dim_raw, bool):
+        raise ValueError("embedding.truncate_dim must be a positive integer or null.")
+    else:
+        embedding_truncate_dim = _positive_int(
+            truncate_dim_raw,
+            name="embedding.truncate_dim",
+            default=0,
+        )
+    dtype_raw = str(embedding_raw.get("dtype", "float32")).strip().lower()
+    if dtype_raw not in ("float32", "bfloat16", "auto"):
+        raise ValueError("embedding.dtype must be one of: float32, bfloat16, auto.")
+    embedding_dtype: EmbeddingDtype = dtype_raw  # type: ignore[assignment]
+    text_only_raw = embedding_raw.get("text_only", True)
+    if not isinstance(text_only_raw, bool):
+        raise ValueError("embedding.text_only must be a boolean.")
+
+    def _optional_prefix(value: Any, name: str) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a string or null.")
+        return value
+
+    query_prefix = _optional_prefix(embedding_raw.get("query_prefix"), "embedding.query_prefix")
+    document_prefix = _optional_prefix(embedding_raw.get("document_prefix"), "embedding.document_prefix")
+    query_prompt_name = _optional_string(embedding_raw.get("query_prompt_name"))
+    document_prompt_name = _optional_string(embedding_raw.get("document_prompt_name"))
+    if query_prefix is not None and query_prompt_name is not None:
+        raise ValueError("Set only one of embedding.query_prefix or embedding.query_prompt_name.")
+    if document_prefix is not None and document_prompt_name is not None:
+        raise ValueError("Set only one of embedding.document_prefix or embedding.document_prompt_name.")
+
+    embedding_model_name = str(
+        embedding_raw.get("model", raw.get("embedding_model", DEFAULT_EMBEDDING_MODEL))
+    ).strip()
+    if not embedding_model_name:
+        raise ValueError("embedding.model must be a non-empty string.")
     embedding = EmbeddingSettings(
-        model=str(embedding_raw.get("model", raw.get("embedding_model", "intfloat/multilingual-e5-large"))),
+        model=embedding_model_name,
         max_concurrency=_positive_int(
             embedding_raw.get("max_concurrency"),
             name="embedding.max_concurrency",
@@ -870,6 +941,13 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         ),
         batch_size=_positive_int(embedding_raw.get("batch_size"), name="embedding.batch_size", default=16),
         cpu_threads=embedding_cpu_threads,
+        dtype=embedding_dtype,
+        text_only=text_only_raw,
+        truncate_dim=embedding_truncate_dim,
+        query_prefix=query_prefix,
+        document_prefix=document_prefix,
+        query_prompt_name=query_prompt_name,
+        document_prompt_name=document_prompt_name,
     )
 
     retrieval_raw = raw.get("retrieval") or {}
@@ -877,7 +955,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
         lookup_max_distance=_cosine_distance(
             retrieval_raw.get("lookup_max_distance"),
             name="retrieval.lookup_max_distance",
-            default=0.16,
+            default=default_lookup_max_distance(embedding.model),
         ),
     )
 

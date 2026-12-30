@@ -176,6 +176,25 @@ class MemoryArchive:
         with self.connect() as db:
             db.execute("UPDATE memories SET indexed=0 WHERE indexed=1")
 
+    def reset_embeddings(self, *, expected_dimension: int | None = None, force: bool = False) -> bool:
+        """Drop cached vectors and requeue memories when switching models or dimensions.
+
+        Preserves all archived conversations and learned memories. Returns True if
+        existing vectors were cleared, or False when already aligned (so an interrupted
+        reembed can resume cleanly without recomputing completed batches).
+        """
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            spec = db.execute("SELECT model, dimension FROM embedding_spec").fetchone()
+            same_model = spec is not None and spec[0] == self.model
+            same_dim = expected_dimension is None or (spec is not None and spec[1] == expected_dimension)
+            if not force and spec is not None and same_model and same_dim:
+                return False
+            db.execute("DELETE FROM vectors")
+            db.execute("DELETE FROM embedding_spec")
+            db.execute("UPDATE memories SET indexed=0 WHERE indexed=1")
+            return True
+
     def status(self) -> dict:
         with self.connect() as db:
             return {

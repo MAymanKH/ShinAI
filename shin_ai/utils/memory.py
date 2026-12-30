@@ -93,7 +93,7 @@ async def save_memory(
 
     # Only the interaction itself is embedded so shared timestamp/chat headers
     # do not flatten vector separation; time and chat are filtered via metadata.
-    searchable_text = f"passage: User ({speaker}) said: {prompt}\nBot replied: {response}"
+    searchable_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
     record = Memory(mem_id, memory_text, meta, searchable_text)
     for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
         try:

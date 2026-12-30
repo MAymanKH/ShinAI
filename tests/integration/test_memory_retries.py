@@ -74,7 +74,7 @@ async def test_restart_retries_unconfirmed_points_without_embedding_twice(memory
 
     settings = MemorySettings(memory_archive.path, "http://test", "memories", 1)
     embed = AsyncMock(return_value=np.array([1.0, 0.0]))
-    monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_background=embed))
+    monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_document=embed))
     await memory.save_memory("telegram", 1, "sam", "private prompt", "answer")
     index = worker.QdrantIndex(settings, transport=httpx.MockTransport(server))
     async with index.client:
@@ -106,7 +106,7 @@ async def test_timeout_is_bounded_and_keeps_archive(memory_archive, monkeypatch)
     monkeypatch.setattr(
         worker,
         "get_embedding_service",
-        lambda: SimpleNamespace(encode_background=AsyncMock(return_value=[1, 0])),
+        lambda: SimpleNamespace(encode_document=AsyncMock(return_value=[1, 0])),
     )
     await memory.save_memory("telegram", 1, "sam", "request", "response")
     async with index.client:
@@ -126,7 +126,7 @@ async def test_worker_starts_with_pending_rows_and_recovers_without_new_messages
     monkeypatch.setattr(
         worker,
         "get_embedding_service",
-        lambda: SimpleNamespace(encode_background=AsyncMock(return_value=[1, 0])),
+        lambda: SimpleNamespace(encode_document=AsyncMock(return_value=[1, 0])),
     )
     completed = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -191,7 +191,7 @@ async def test_index_batch_sorts_missing_by_length_and_preserves_order(memory_ar
         ]
     )
     encode = AsyncMock(return_value=np.array([[20, 1], [12, 1], [5, 1]], dtype="<f4"))
-    monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_background=encode))
+    monkeypatch.setattr(worker, "get_embedding_service", lambda: SimpleNamespace(encode_document=encode))
     index = AsyncMock()
     assert await worker.index_batch(memory_archive, index) == 4
     encode.assert_awaited_once_with(["b" * 20, "m" * 12, "a" * 5])

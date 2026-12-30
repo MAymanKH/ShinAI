@@ -150,7 +150,7 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
         # Sort missing passages longest-first so chunked background encoding minimizes padding.
         missing.sort(key=lambda row: len(row.passage), reverse=True)
         texts = [row.passage for row in missing]
-        encoded = await get_embedding_service().encode_background(texts[0] if len(texts) == 1 else texts)
+        encoded = await get_embedding_service().encode_document(texts[0] if len(texts) == 1 else texts)
         matrix = np.atleast_2d(np.asarray(encoded, dtype="<f4"))
         if matrix.ndim != 2 or not np.isfinite(matrix).all() or (np.linalg.norm(matrix, axis=1) == 0).any():
             raise ValueError("Invalid memory embedding")

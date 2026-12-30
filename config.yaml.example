@@ -132,21 +132,36 @@ web_search:
 # 0.0 = identical, 1.0 = unrelated. These gate what actually reaches the model.
 #
 # E5 embeddings have a compressed similarity range: two completely unrelated
-# messages still sit around 0.15-0.20 apart. Measured on real data, 0.16 keeps
-# roughly 70% of genuine matches while rejecting ~93% of unrelated ones.
-# Raise these to recall more (and admit more noise); lower them to be stricter.
+# Cosine distance gate for semantic recall (distance = 1 - cosine_similarity).
+# If omitted, ShinAI picks a model-aware default: 0.34 for EmbeddingGemma 2,
+# 0.16 for E5 models, or 0.55 for models like Qwen3-Embedding and BGE-M3.
+# Raise this to recall more (and admit more noise); lower it to be stricter.
 retrieval:
   # Gate for the explicit memory_lookup_tool.
-  lookup_max_distance: 0.16
+  lookup_max_distance: 0.34
 
 # --- Embeddings ---
 # One shared, bounded service is used by long-term memory.
+# Supports google/embeddinggemma-2 (270M text-only backbone, Apache 2.0),
+# Qwen/Qwen3-Embedding-0.6B, BAAI/bge-m3, intfloat/multilingual-e5-large, etc.
+# Prompts/prefixes are auto-detected per model; override only if needed.
 embedding:
-  model: intfloat/multilingual-e5-large
+  model: google/embeddinggemma-2
   max_concurrency: 1
   batch_size: 16
   # Max PyTorch CPU threads for embedding inference (set to null to keep PyTorch's default).
   cpu_threads: 2
+  # float32 is ~5.8x faster than bfloat16 on CPUs without native BF16; use bfloat16 to save RAM.
+  dtype: float32
+  # Drop vision/audio encoders on multimodal models like google/embeddinggemma-2.
+  text_only: true
+  # Optional Matryoshka truncation (e.g. 512 or 256) when supported by the model.
+  truncate_dim: null
+  # Optional prompt overrides (leave null for automatic model-aware prompts).
+  query_prompt_name: null
+  document_prompt_name: null
+  query_prefix: null
+  document_prefix: null
 
 # SQLite is authoritative. Qdrant is a separately hosted, rebuildable search index.
 memory:

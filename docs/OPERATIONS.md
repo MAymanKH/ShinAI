@@ -245,6 +245,28 @@ python -m shin_ai.services.memory_admin rebuild
 python -m shin_ai.services.memory_admin verify
 ```
 
+### Switching embedding models
+
+To switch `embedding.model` (for example from `intfloat/multilingual-e5-large` to
+`google/embeddinggemma-2` or `Qwen/Qwen3-Embedding-0.6B`) or change
+`embedding.truncate_dim`:
+
+1. Stop the bot and back up `data/memories.sqlite3`.
+2. Update `embedding.model` (and `memory.collection` to a fresh Qdrant
+   collection name) in `config.yaml`. If `retrieval.lookup_max_distance` was
+   pinned to E5's `0.16`, remove it or adjust it (model-aware defaults are
+   `0.34` for `embeddinggemma-2`, `0.16` for E5, and `0.55` for other models).
+3. Run `reembed` and `verify`. All archived conversations and learned notes stay
+   intact; only cached vectors are cleared and recomputed. If interrupted,
+   rerunning `reembed` or `sync` resumes without discarding completed batches.
+   Pass `--force` only when recomputing vectors with the same model and
+   dimension.
+
+```bash
+python -m shin_ai.services.memory_admin reembed
+python -m shin_ai.services.memory_admin verify
+```
+
 ## Inspect local requests
 
 Run the tracker from the repository with the same configuration as the bot.

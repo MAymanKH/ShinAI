@@ -247,3 +247,144 @@ async def test_background_batch_yields_to_interactive_query_between_batches() ->
     finally:
         release_first.set()
         await service.close()
+
+
+def test_build_model_load_kwargs_handles_text_only_and_truncate_dim() -> None:
+    from shin_ai.services.embeddings import build_model_load_kwargs
+
+    assert build_model_load_kwargs("google/embeddinggemma-2") == {
+        "config_kwargs": {"vision_config": None, "audio_config": None},
+        "model_kwargs": {"dtype": "float32"},
+    }
+    assert build_model_load_kwargs("google/embeddinggemma-2", text_only=True, truncate_dim=512) == {
+        "truncate_dim": 512,
+        "config_kwargs": {"vision_config": None, "audio_config": None},
+        "model_kwargs": {"dtype": "float32"},
+    }
+    assert build_model_load_kwargs("google/embeddinggemma-2", dtype="auto", text_only=False) == {}
+    assert build_model_load_kwargs(
+        "Qwen/Qwen3-Embedding-0.6B", dtype="bfloat16", text_only=True, truncate_dim=256
+    ) == {
+        "truncate_dim": 256,
+        "model_kwargs": {"dtype": "bfloat16"},
+    }
+    assert build_model_load_kwargs("intfloat/multilingual-e5-large", dtype="auto") == {}
+
+
+@pytest.mark.asyncio
+async def test_encode_query_and_document_adapt_to_model_prompts_and_strip_legacy_prefixes() -> None:
+    from shin_ai.services.embeddings import interaction_embedding_scope
+
+    class _PromptModel:
+        def __init__(self, prompts: dict[str, str]) -> None:
+            self.prompts = prompts
+            self.calls: list[tuple[str, object, str | None]] = []
+
+        def encode(self, texts, **kwargs):
+            self.calls.append(("encode", texts, kwargs.get("prompt_name")))
+            return texts
+
+        def encode_query(self, texts, **kwargs):
+            self.calls.append(("encode_query", texts, kwargs.get("prompt_name")))
+            return texts
+
+        def encode_document(self, texts, **kwargs):
+            self.calls.append(("encode_document", texts, kwargs.get("prompt_name")))
+            return texts
+
+    # EmbeddingGemma 2 style: SearchQuery / Document prompts; strips legacy E5 prefixes.
+    gemma = _PromptModel({"SearchQuery": "q: ", "Document": "d: "})
+    svc_gemma = EmbeddingService("google/embeddinggemma-2", model_factory=lambda _n: gemma)
+    with interaction_embedding_scope():
+        await svc_gemma.encode_query("  who built you  ")
+        await svc_gemma.encode_query("query: who   built you")
+    await svc_gemma.encode_document(["passage: User (Ali) said: hi", "User (Omar) said: yo"])
+    assert gemma.calls == [
+        ("encode_query", "who built you", "SearchQuery"),
+        ("encode_document", ["User (Ali) said: hi", "User (Omar) said: yo"], "Document"),
+    ]
+    await svc_gemma.close()
+
+    # Qwen3-Embedding style: query prompt only, plain documents.
+    qwen = _PromptModel({"query": "Instruct: ..."})
+    svc_qwen = EmbeddingService("Qwen/Qwen3-Embedding-0.6B", model_factory=lambda _n: qwen)
+    await svc_qwen.encode_query("test query")
+    await svc_qwen.encode_document("passage: legacy row")
+    assert qwen.calls == [
+        ("encode_query", "test query", "query"),
+        ("encode_document", "legacy row", None),
+    ]
+    await svc_qwen.close()
+
+    # E5 style: no registered prompts -> auto-adds query: / passage: without double-prefixing.
+    e5 = _PromptModel({})
+    svc_e5 = EmbeddingService("intfloat/multilingual-e5-large", model_factory=lambda _n: e5)
+    await svc_e5.encode_query("find this")
+    await svc_e5.encode_document(["passage: already prefixed", "plain row"])
+    assert e5.calls == [
+        ("encode", "query: find this", None),
+        ("encode", ["passage: already prefixed", "passage: plain row"], None),
+    ]
+    await svc_e5.close()
+
+    # Explicit overrides take priority over auto-detection.
+    custom = _PromptModel({"SearchQuery": "q: "})
+    svc_custom = EmbeddingService(
+        "google/embeddinggemma-2",
+        query_prefix="Q> ",
+        document_prompt_name="CustomDoc",
+        model_factory=lambda _n: custom,
+    )
+    await svc_custom.encode_query("hello")
+    await svc_custom.encode_document("world")
+    assert custom.calls == [
+        ("encode", "Q> hello", None),
+        ("encode", "world", "CustomDoc"),
+    ]
+    await svc_custom.close()
+
+
+def test_embedding_settings_defaults_and_validation(tmp_path) -> None:
+    from shin_ai.settings import parse_settings
+
+    base_provider = {
+        "ai": {
+            "primary": "test_openai",
+            "providers": [
+                {
+                    "name": "test_openai",
+                    "type": "openai",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key": "k",
+                    "model": "m",
+                }
+            ],
+        }
+    }
+    settings = parse_settings(base_provider, project_root=tmp_path)
+    assert settings.embedding.model == "google/embeddinggemma-2"
+    assert settings.embedding.dtype == "float32"
+    assert settings.embedding.text_only is True
+    assert settings.embedding.truncate_dim is None
+    assert settings.retrieval.lookup_max_distance == 0.34
+
+    e5_settings = parse_settings(
+        {**base_provider, "embedding": {"model": "intfloat/multilingual-e5-large"}},
+        project_root=tmp_path,
+    )
+    assert e5_settings.retrieval.lookup_max_distance == 0.16
+
+    qwen_settings = parse_settings(
+        {**base_provider, "embedding": {"model": "Qwen/Qwen3-Embedding-0.6B"}},
+        project_root=tmp_path,
+    )
+    assert qwen_settings.retrieval.lookup_max_distance == 0.55
+
+    with pytest.raises(ValueError, match="query_prefix"):
+        parse_settings(
+            {
+                **base_provider,
+                "embedding": {"query_prefix": "q: ", "query_prompt_name": "SearchQuery"},
+            },
+            project_root=tmp_path,
+        )

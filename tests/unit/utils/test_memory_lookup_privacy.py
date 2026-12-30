@@ -78,7 +78,7 @@ async def test_semantic_recall_rejects_stale_hits_cooldown_and_untyped_neighbors
     )
     hits = [("private-dm", 1.0), ("legacy-other", 0.99), ("public-group", 0.95)]
     index = SimpleNamespace(available=True, search=AsyncMock(return_value=hits))
-    embed = SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0])))
+    embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
     chat = ("telegram", 55)
@@ -110,9 +110,9 @@ async def test_legacy_dm_hits_cannot_fill_the_first_page_of_group_recall(memory_
         return [(record.id, 1.0) for record in records[:limit]]
 
     index = SimpleNamespace(available=True, search=search)
-    embed = SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0])))
+    embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
     result = await _lookup(keywords="topic", all_chats=True, viewer_scope=("telegram", 55))
     assert [row["text"] for row in result["results"]] == ["visible"]
-    embed.encode.assert_awaited_once()
+    embed.encode_query.assert_awaited_once()

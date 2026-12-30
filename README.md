@@ -431,7 +431,7 @@ User (@username) said: What's your favorite anime?
 Bot replied: steins gate obviously, are you even asking?
 ```
 
-- **Semantic search** uses a separate Qdrant server. A background worker stores normalized embeddings in SQLite before indexing them, using `intfloat/multilingual-e5-large` by default. Compose includes Qdrant.
+- **Semantic search** uses a separate Qdrant server. A background worker stores normalized embeddings in SQLite before indexing them, using `google/embeddinggemma-2` (270M text-only backbone) by default, with model-aware prompts so you can swap models via `config.yaml` and `memory_admin reembed`. Compose includes Qdrant.
 - **Archive search** runs when the model calls `memory_lookup_tool`. It searches past exchanges by topic, username, chat title, platform or time. The current chat gets priority. Wider searches can include other groups. DMs and records without a known chat type are only available inside their original chat.
 - **Older records**: Scoped recall requires stored platform and chat IDs. A legacy name or title may require its original capitalization.
 

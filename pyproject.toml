@@ -18,9 +18,10 @@ dependencies = [
     "protobuf>=6.33.6,<7",
 
     # Vector store and embeddings
-    # The +cpu local version needs PyTorch's wheel index; see requirements.txt.
+    # The +cpu local versions need PyTorch's wheel index; see requirements.txt.
     "torch==2.12.1+cpu",
-    "sentence-transformers>=5.7,<6",
+    "torchvision==0.27.1+cpu",
+    "sentence-transformers>=6.1,<7",
     "numpy>=1.26,<3",
     "orjson>=3.10,<4",
 

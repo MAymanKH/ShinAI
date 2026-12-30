@@ -30,13 +30,13 @@ async def test_search_rechecks_scope_and_scores_before_reranking(memory_archive,
         ]
     )
     index = SimpleNamespace(
-        available=True, search=AsyncMock(return_value=[("private", 1), ("weak", 0.5), ("best", 0.9)])
+        available=True, search=AsyncMock(return_value=[("private", 1), ("weak", 0.3), ("best", 0.9)])
     )
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(
         memory_lookup,
         "get_embedding_service",
-        lambda: SimpleNamespace(encode=AsyncMock(return_value=np.array([1.0, 0.0]))),
+        lambda: SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0]))),
     )
     result = json.loads(await memory_lookup.memory_lookup_tool(keywords="query", chat_scope=("telegram", 20)))
     assert [row["text"] for row in result["results"]] == ["best"]

@@ -466,11 +466,11 @@ async def test_save_memory_uses_background_priority_and_logs_timings_without_con
     calls: list[tuple[str, str]] = []
 
     class PrioritySpyEmbedder:
-        async def encode(self, text):
+        async def encode_query(self, text):
             calls.append(("interactive", text))
             return np.array([1.0, 0.0], dtype=np.float32)
 
-        async def encode_background(self, text):
+        async def encode_document(self, text):
             calls.append(("background", text))
             return np.array([1.0, 0.0], dtype=np.float32)
 
