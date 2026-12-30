@@ -566,3 +566,78 @@ async def test_gemini_loop_enforces_write_cap_across_same_turn_key_retry_and_mod
     assert len(actions2) == MAX_WRITES_PER_TURN
     assert all(a["key"].startswith("m2_") for a in actions2)
     assert [r["status"] for r in m2_round2_results] == ["staged", "staged", "staged", "rejected"]
+
+
+@pytest.mark.parametrize(
+    "leaked_reply",
+    [
+        'update_memory(action="remember", scope="user", key="name", value="Sam")',
+        'update_memory(action="remember", scope="user", key="name", value="Sam --- [SKIP] [REPLY_TO:99]',
+    ],
+)
+async def test_literal_or_incomplete_memory_call_falls_back_in_handler_and_never_leaks(
+    interaction, monkeypatch, leaked_reply
+):
+    platform, msg = interaction
+    sent: list[list] = []
+
+    async def capture_send(*, messages, **_kwargs):
+        sent.append(list(messages))
+        return [text for text, _ in messages]
+
+    monkeypatch.setattr(handler, "execute_text_messages", capture_send)
+
+    async def routed_provider(*, msg, system_prompt, prompt, platform=None, **_kwargs):
+        async def execute(provider, *_args, **_kw):
+            if provider.name == "primary":
+                return leaked_reply, []
+            return "Sure, Sam!", []
+
+        return await call_ai_provider(
+            msg=msg,
+            system_prompt=system_prompt,
+            prompt=prompt,
+            platform=platform,
+            provider_chain=[
+                SimpleNamespace(name="primary", type="openai"),
+                SimpleNamespace(name="fallback", type="openai"),
+            ],
+            executor=execute,
+            max_retries=1,
+        )
+
+    monkeypatch.setattr(handler, "call_ai_provider", routed_provider)
+    assert await handler._run_interaction(platform, msg) == ("delivered", None)
+    assert sent == [[("Sure, Sam!", None)]]
+
+
+async def test_empty_text_reaction_with_staged_note_succeeds_through_router_and_commits(
+    interaction, monkeypatch
+):
+    platform, msg = interaction
+
+    async def routed_provider(*, msg, system_prompt, prompt, platform=None, **_kwargs):
+        async def execute(_provider, current_msg, *_args, **_kw):
+            _, staged = await dispatch_tool(
+                "primary",
+                "update_memory",
+                {"action": "remember", "scope": "user", "key": "name", "value": "Sam"},
+                (platform, current_msg),
+            )
+            assert staged
+            return "", [{"type": "reaction", "emoji": "👍"}, staged]
+
+        return await call_ai_provider(
+            msg=msg,
+            system_prompt=system_prompt,
+            prompt=prompt,
+            platform=platform,
+            provider_chain=[SimpleNamespace(name="primary", type="openai")],
+            executor=execute,
+            max_retries=1,
+        )
+
+    monkeypatch.setattr(handler, "call_ai_provider", routed_provider)
+    assert await handler._run_interaction(platform, msg) == ("delivered", None)
+    platform.react.assert_awaited_once_with(msg.chat.id, msg.id, "👍")
+    assert "name: Sam" in await load_learned_memory_context(msg)

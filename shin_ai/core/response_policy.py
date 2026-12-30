@@ -59,15 +59,12 @@ _INLINE_BRACKETED_SKIP = re.compile(
     re.IGNORECASE,
 )
 _BARE_SKIP = re.compile(r"^[.,!?\s]*SKIP[.,!?\s]*$", re.IGNORECASE)
-# Remove the whole call before interpreting reply separators or tags in quoted values.
-_QUOTED_ARG = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
-_LEAKED_MEMORY_CALL = re.compile(
-    r"(?:\*\*|`)*(?:"
-    rf"""(?<!\w)update_memory\s*\((?:{_QUOTED_ARG}|[^"'()])*\)"""
-    rf"""|\[\s*update_memory\b(?:{_QUOTED_ARG}|[^"'\[\]])*\]"""
-    r")(?:\*\*|`)*",
+# Remove complete or incomplete update_memory calls before parsing reply separators or tags.
+_LEAKED_MEMORY_CALL_START = re.compile(
+    r"(?:\*\*|`)*(?:(?<!\w)update_memory\s*[\(\{]|\[\s*update_memory\b)",
     re.IGNORECASE,
 )
+_TRAILING_WRAPPER = re.compile(r"(?:\*\*|`)*")
 _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Legacy action:<kind>:<arg> text syntax (must run before unbracketed sticker/file_id patterns).
     re.compile(
@@ -158,15 +155,18 @@ def is_platform_action(action: dict) -> bool:
 
 
 def has_provider_reply(answer: str | None, pending_actions: Sequence[dict]) -> bool:
-    """An internal note alone cannot take the place of a reply or a platform action."""
-    return isinstance(answer, str) and (
-        bool(answer.strip()) or any(is_platform_action(action) for action in pending_actions)
-    )
+    """Return True when the provider gave visible text, an intentional skip, or a platform action."""
+    if not isinstance(answer, str):
+        return False
+    if any(is_platform_action(action) for action in pending_actions):
+        return True
+    decision = parse_model_response(answer, has_actions=False)
+    return bool(decision.messages) or decision.skip_token_found
 
 
 def parse_model_response(answer: str, *, has_actions: bool) -> ResponseDecision:
     """Remove control syntax and return only user-visible response messages."""
-    answer, stripped_leaked_tags = _strip_pattern(answer or "", _LEAKED_MEMORY_CALL)
+    answer, stripped_leaked_tags = _strip_leaked_memory_calls(answer or "")
     skip_found, remaining = extract_skip_token(answer)
     raw_messages = split_reply_messages(remaining)
 
@@ -335,6 +335,47 @@ def _strip_leaked_action_tags(text: str) -> tuple[str, int]:
     return cleaned, total_stripped
 
 
+def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    length = len(text)
+    while match := _LEAKED_MEMORY_CALL_START.search(text, cursor):
+        start, idx = match.span()
+        open_ch, close_ch = {"(": ("(", ")"), "{": ("{", "}")}.get(text[idx - 1], ("[", "]"))
+        depth = 1
+        quote: str | None = None
+        while idx < length and depth > 0:
+            ch = text[idx]
+            if quote is not None:
+                if ch == "\\":
+                    idx += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch == '"' or (ch == "'" and (idx == match.end() or not text[idx - 1].isalnum())):
+                quote = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            trailing = _TRAILING_WRAPPER.match(text, idx)
+            end = trailing.end() if trailing else idx
+        else:
+            # Strip truncated or unclosed calls through the end so note text and control tags never leak.
+            end = length
+        spans.append((start, end))
+        cursor = end
+    return spans
+
+
+def _strip_leaked_memory_calls(text: str) -> tuple[str, int]:
+    if not text:
+        return text, 0
+    return _strip_spans(text, _find_leaked_memory_call_spans(text))
+
+
 def _strip_pattern(
     text: str,
     pattern: re.Pattern[str],
@@ -344,13 +385,19 @@ def _strip_pattern(
     matches = list(pattern.finditer(text))
     if not matches:
         return text, 0
+    if on_match is not None:
+        for match in matches:
+            on_match(match)
+    return _strip_spans(text, [match.span() for match in matches])
+
+
+def _strip_spans(text: str, spans: Sequence[tuple[int, int]]) -> tuple[str, int]:
+    if not spans:
+        return text, 0
 
     parts: list[str] = []
     cursor = 0
-    for match in matches:
-        if on_match is not None:
-            on_match(match)
-        start, end = match.span()
+    for start, end in spans:
         before = text[cursor:start]
         after = text[end:]
 
@@ -382,7 +429,7 @@ def _strip_pattern(
     combined = "".join(parts)
     lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in combined.splitlines()]
     cleaned = "\n".join(lines).strip()
-    return re.sub(r"\n{3,}", "\n\n", cleaned), len(matches)
+    return re.sub(r"\n{3,}", "\n\n", cleaned), len(spans)
 
 
 def is_trivial_message(msg: UnifiedMessage) -> bool:

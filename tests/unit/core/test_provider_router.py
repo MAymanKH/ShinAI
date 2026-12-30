@@ -80,6 +80,51 @@ def test_internal_memory_update_alone_does_not_suppress_provider_fallback() -> N
     assert result == ("hello", [])
 
 
+def test_literal_or_incomplete_tool_call_triggers_fallback_while_skip_is_retained() -> None:
+    for bad_answer in (
+        'update_memory(action="remember", scope="user", key="name", value="Sam")',
+        'update_memory(action="remember", scope="user", key="name", value="Sam --- [SKIP]',
+        'send_reaction(emoji="👍")',
+    ):
+
+        async def execute(provider, *_args, _bad=bad_answer, **_kwargs):
+            if provider.name == "primary":
+                return _bad, [{"type": "memory_update"}]
+            return "fallback reply", []
+
+        result = run(
+            call_ai_provider(
+                msg=None,
+                system_prompt="system",
+                prompt="hello",
+                provider_chain=[_provider("primary"), _provider("fallback")],
+                executor=execute,
+                max_retries=1,
+            )
+        )
+        assert result == ("fallback reply", [])
+
+    # Intentional [SKIP] does not fall back to the secondary provider.
+    seen: list[str] = []
+
+    async def execute_skip(provider, *_args, **_kwargs):
+        seen.append(provider.name)
+        return "[SKIP]", []
+
+    skip_result = run(
+        call_ai_provider(
+            msg=None,
+            system_prompt="system",
+            prompt="hello",
+            provider_chain=[_provider("primary"), _provider("fallback")],
+            executor=execute_skip,
+            max_retries=1,
+        )
+    )
+    assert skip_result == ("[SKIP]", [])
+    assert seen == ["primary"]
+
+
 def test_router_lets_a_slow_provider_finish_its_own_rotation(monkeypatch) -> None:
     """The router must not cut a provider off: rotation is the provider's job.
 

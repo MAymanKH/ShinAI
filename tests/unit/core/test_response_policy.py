@@ -1,4 +1,5 @@
 from shin_ai.core.response_policy import (
+    has_provider_reply,
     is_trivial_message,
     parse_model_response,
     split_reply_messages,
@@ -270,3 +271,60 @@ def test_filter_already_replied_targets_drops_blocked_segments_and_continuations
     )
     assert kept_leading == (("answer trigger", None),)
     assert dropped_leading == 2
+
+
+def test_incomplete_leaked_memory_calls_strip_note_text_and_control_tags() -> None:
+    incomplete_cases = (
+        'update_memory(action="remember", scope="user", key="secret", value="private note',
+        'update_memory(action="remember", key="secret", value="private --- [SKIP]',
+        'update_memory(action="remember", key="secret", value="private [REPLY_TO:99] extra',
+        'update_memory(key="secret", value="unclosed quote)',
+        '[update_memory action="remember" key="secret" value="private --- [SKIP]',
+        'update_memory{"action": "remember", "value": "private [SKIP]',
+        '`update_memory(action="remember", value="private note',
+    )
+    for leaked in incomplete_cases:
+        alone = parse_model_response(leaked, has_actions=False)
+        assert alone.messages == (), leaked
+        assert alone.skip_token_found is False, leaked
+        assert alone.stripped_leaked_tags == 1, leaked
+        assert has_provider_reply(leaked, []) is False, leaked
+
+        prefixed = parse_model_response(f"Got it!\n{leaked}", has_actions=False)
+        assert prefixed.messages == (("Got it!", None),), leaked
+        assert prefixed.skip_token_found is False, leaked
+        assert prefixed.stripped_leaked_tags == 1, leaked
+        assert has_provider_reply(f"Got it!\n{leaked}", []) is True, leaked
+
+        with_skip = parse_model_response(f"[SKIP]\n{leaked}", has_actions=False)
+        assert with_skip.skip_token_found is True, leaked
+        assert with_skip.skips_all_text is True, leaked
+        assert has_provider_reply(f"[SKIP]\n{leaked}", []) is True, leaked
+
+
+def test_has_provider_reply_rejects_literal_tool_only_output_and_keeps_valid_replies() -> None:
+    # Literal tool calls with no visible text, no intentional SKIP, and no platform action must fail.
+    for literal_only in (
+        'update_memory(action="remember", scope="user", key="name", value="Sam")',
+        '[update_memory key="name" value="Sam"]',
+        'update_memory(key="hobby", value="Cycling --- [SKIP]")',
+        'update_memory(action="remember", key="name", value="Sam',
+        'send_reaction(emoji="👍")',
+        "[REPLY_TO:123]",
+    ):
+        assert has_provider_reply(literal_only, []) is False, literal_only
+        assert has_provider_reply(literal_only, [{"type": "memory_update"}]) is False, literal_only
+
+    # Intentional SKIP, other visible text, normal prose, and platform actions remain valid replies.
+    assert has_provider_reply("[SKIP]", []) is True
+    assert has_provider_reply('update_memory(key="name", value="Sam") [SKIP]', []) is True
+    assert has_provider_reply('Sure! update_memory(key="name", value="Sam")', []) is True
+    assert has_provider_reply("Mentioning update_memory in prose is fine", []) is True
+    assert has_provider_reply("", [{"type": "reaction", "emoji": "👍"}]) is True
+    assert (
+        has_provider_reply(
+            'update_memory(key="name", value="Sam")',
+            [{"type": "reaction", "emoji": "👍"}],
+        )
+        is True
+    )
