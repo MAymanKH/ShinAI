@@ -30,7 +30,10 @@ def test_suite_always_uses_the_example_configuration() -> None:
     raw_example = yaml.safe_load(expected_path.read_text(encoding="utf-8"))
     assert raw_example["retrieval"]["lookup_max_distance"] is None
     raw_example["embedding"]["model"] = "intfloat/multilingual-e5-large"
-    assert settings.parse_settings(raw_example, project_root=settings.PROJECT_ROOT).retrieval.lookup_max_distance == 0.16
+    assert (
+        settings.parse_settings(raw_example, project_root=settings.PROJECT_ROOT).retrieval.lookup_max_distance
+        == 0.16
+    )
     assert parsed.runtime.media_max_items == 5
     assert parsed.runtime.media_max_total_bytes == 20_000_000
     assert parsed.memory.database_path == settings.PROJECT_ROOT / "data/memories.sqlite3"

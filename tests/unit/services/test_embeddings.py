@@ -276,7 +276,9 @@ def test_build_model_load_kwargs_handles_text_only_and_truncate_dim() -> None:
         "truncate_dim": 256,
         "model_kwargs": {"dtype": "bfloat16"},
     }
-    assert build_model_load_kwargs(EmbeddingSettings(model="intfloat/multilingual-e5-large", dtype="auto")) == {}
+    assert (
+        build_model_load_kwargs(EmbeddingSettings(model="intfloat/multilingual-e5-large", dtype="auto")) == {}
+    )
 
 
 @pytest.mark.asyncio
@@ -293,7 +295,12 @@ async def test_encode_query_and_document_adapt_to_model_prompts_and_st_override_
             prompt_name = kwargs.get("prompt_name")
             prompt = kwargs.get("prompt")
             # Mirror SentenceTransformer.encode_query / encode_document + _resolve_prompt exactly.
-            if method == "encode_query" and prompt_name is None and prompt is None and "query" in self.prompts:
+            if (
+                method == "encode_query"
+                and prompt_name is None
+                and prompt is None
+                and "query" in self.prompts
+            ):
                 prompt_name = "query"
             elif method == "encode_document" and prompt_name is None and prompt is None:
                 for candidate in ("document", "passage", "corpus"):
