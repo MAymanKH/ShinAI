@@ -32,7 +32,9 @@ is why the application is built inside `asyncio.run`, not at module scope.
    separators, stable `#id` and `[u:...]` IDs, bot `[YOU]` labels, reply links `↳ #id Name`,
    missing reply ancestors, and the triggering message) followed by `<context>` (compact
    platform/chat/time metadata, `Triggered by: #id [u:id]`, interaction type, and
-   a `People:` list with handles, preferred names, and per-member `[respect]` markers).
+   a `People:` list with handles, display and preferred names, relationships to the bot,
+   and per-member `[respect]` markers). Only matching platform handles bind speakers
+   to configured relationships. The cached system prompt retains the full backstories.
    Prompt building never queries admin/member statuses;
    live role checks remain strictly on action execution. The main chat prompt
    includes a bounded selection of learned notes. The model can search the

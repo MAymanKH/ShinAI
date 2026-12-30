@@ -263,10 +263,15 @@ Copy `shin_ai/data/stickers_template.py` to `shin_ai/data/stickers.py` and map s
 ### Member Configuration & Social Context (Optional)
 
 Add each member to `core_relationships` in `shin_ai/data/personality.py`.
-The prompt’s participant list shows their `preferred_name` when their handle matches the
-entry for the current platform. Display names and aliases alone cannot identify
-a member.
+When a handle matches on the current platform, the participant list pairs the
+account ID and display name with the configured `preferred_name` and `role`.
+Display names and nicknames alone never identify a member.
 
+- Write `role` as a short relationship to the bot, such as “Creator” or “Father-in-law”.
+  The static profile and the participant list use the same field. Keep longer stories in
+  `backstory` and use names to make it clear who is related to whom.
+- If people sometimes address the bot by a member’s nickname, explain the overlap in
+  `identity` so the bot can respond without confusing the two.
 - Set `telegram_username` to the Telegram handle without the leading `@`.
 - Set `discord_username` to the Discord account username.
 - Set `whatsapp_username` to the phone number, including the country code, using digits only.
@@ -442,7 +447,7 @@ Each AI request sends a static system prompt plus a two-block user prompt (`<con
 | Block / Capability | Window / Scope | Purpose |
 |--------------------|----------------|---------|
 | **`<conversation>`** | Up to 30 recent messages (including trigger) + up to 10 missing reply ancestors, targeting 24,000 characters after escaping (4,096 chars per historical message) | One chronological transcript with date separators, `#id`, speaker `[u:...]`, bot `[YOU]`, `↳ #id Name` reply links, mentions, and media labels. Prioritizes full trigger, direct parent, older ancestors, then newest. |
-| **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id [u:id]`, interaction type, and a `People:` list with handles, preferred names, and `[respect]` markers. |
+| **`<context>`** | Per-interaction compact metadata | Platform, chat name/type/id (and topic), local date/time, `Triggered by: #id [u:id]`, interaction type, and a `People:` list with handles, display and preferred names, relationships to the bot, and `[respect]` markers. |
 | **Chat History Search** | Up to `runtime.context.messages_per_chat` scoped messages (default 100) | Shared across `search_chat_history`, reply resolution, and media tools with no refetch per tool. |
 | **Learned notes** | Bounded selection on each chat turn | Gives priority to core facts about the speaker and the chat. |
 | **Conversation archive** | On demand (`memory_lookup_tool`) | Searches past conversations on demand by keywords, username, chat title, platform, or time range; delivered exchanges are archived before background indexing. |

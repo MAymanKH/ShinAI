@@ -1251,7 +1251,7 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
         interaction_type="DIRECT",
         participants=people,
     )
-    assert '- [u:201234567890] (preferred: "Mohamed")' in context_block.splitlines()
+    assert '- [u:201234567890] (preferred: "Mohamed") (display: "Mido")' in context_block.splitlines()
     assert "@201234567890" not in context_block
     assert "@45776516415716" not in context_block
 
@@ -1262,6 +1262,7 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
             "user_id": "201234567890",
             "username": "",
             "preferred_name": "Mohamed",
+            "display_name": "Mido",
         }
     ]
 

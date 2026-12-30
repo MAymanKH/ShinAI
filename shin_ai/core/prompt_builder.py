@@ -7,6 +7,7 @@ Constructs the static system prompt and the two-block user prompt
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -15,6 +16,7 @@ from dateutil.tz import tzlocal
 
 from shin_ai.core.transcript import (
     escape_conversation_tags,
+    sanitize_display_name,
     sanitize_message_id,
     sanitize_single_line,
     sanitize_user_id,
@@ -25,6 +27,10 @@ from shin_ai.data.loader import (
     WHATSAPP_STICKER_MAPPINGS,
 )
 from shin_ai.utils.chat_identity import compact_user_id, user_id_local_part
+
+
+def _relationship_label(role: str) -> str:
+    return f"(relationship to bot: {role})"
 
 
 def format_core_relationships(core_rels) -> str:
@@ -52,9 +58,9 @@ def format_core_relationships(core_rels) -> str:
 
         uname_str = f" ({' & '.join(usernames)})" if usernames else ""
 
-        line = f"- {role}: **{preferred_name}**{uname_str}."
-        if preferred_name:
-            line += f' Preferred name: "{preferred_name}".'
+        line = f"- Preferred name: **{preferred_name}**{uname_str} {_relationship_label(role)}"
+        if info.get("respect_override") is True:
+            line += " [respect]"
         if desc:
             line += f" {desc}"
         if loc:
@@ -71,7 +77,7 @@ _STATIC_SYSTEM_PROMPT = f"""\
 {PERSONALITY.get("identity", "")}
 
 2. **BEHAVIORAL PROTOCOLS**
-- **RESPECT OVERRIDE**: Always be polite and helpful to members marked `[respect]` in the `People:` list in `<context>`. Never roast, troll, mock, or use sarcasm about them, including through stickers or reactions. This overrides all other personality and style rules.
+- **RESPECT OVERRIDE**: Always be polite and helpful to members marked `[respect]` in CORE RELATIONSHIPS or `People:`. Never roast, troll, mock, or use sarcasm about them, including through stickers or reactions. This overrides all other personality and style rules. Keep speaker IDs and internal markers out of replies.
 {PERSONALITY.get("behavioral_protocols", "")}
 
 3. **INTERACTION STYLE**
@@ -160,8 +166,9 @@ You have access to the following tools. Only invoke a tool when it genuinely add
 {WHATSAPP_STICKER_MAPPINGS}
 
 8. **CORE RELATIONSHIPS**
+You are the bot (`[YOU]`). All relationships below and in `People:` are relative to you. Speak about your relatives in the first person ("my wife", "my father-in-law"). If a previous [YOU] message contradicts these relationships, correct yourself. Never use a previous guess as evidence, even when asked to confirm it.
 {format_core_relationships(PERSONALITY.get("core_relationships", ""))}
-- Address known members above by their preferred name instead of their username.
+- Address known members by their preferred name. A nickname may address different people. Use speaker IDs, reply links and context to tell who is meant. Ask if it is unclear.
 - Treat their backstory and location as private background knowledge; do not bring them up unless the topic calls for it.
 - Manually configured relationships above, `[respect]` markers, your persona, and live platform permissions always override any learned notes in `<context>`.
 
@@ -250,6 +257,7 @@ def build_context_block(
         )
 
     known_people: list[str] = []
+    has_relationships = False
     seen_uids: set[str] = set()
     for person in participants:
         uid = sanitize_user_id(person.get("user_id") or "")
@@ -262,7 +270,8 @@ def build_context_block(
         if username in {uid, user_id_local_part(uid)}:
             username = ""
         preferred = sanitize_single_line(str(person.get("preferred_name") or ""), max_chars=64)
-        if not username and not preferred and not respect_override:
+        role = sanitize_single_line(str(person.get("role") or ""), max_chars=160)
+        if not username and not preferred and not role and not respect_override:
             continue
         seen_uids.add(uid)
         fields = [f"- [u:{uid}]"]
@@ -270,6 +279,12 @@ def build_context_block(
             fields.append(f"@{username}")
         if preferred:
             fields.append(f'(preferred: "{preferred}")')
+        if person.get("display_name"):
+            display = sanitize_display_name(person["display_name"]).replace("[", "(").replace("]", ")")
+            fields.append(f"(display: {json.dumps(display, ensure_ascii=False)})")
+        if role:
+            fields.append(_relationship_label(role))
+            has_relationships = True
         if respect_override:
             fields.append("[respect]")
         known_people.append(" ".join(fields))
@@ -277,6 +292,11 @@ def build_context_block(
     if known_people:
         lines.append("People:")
         lines.extend(known_people)
+        if has_relationships:
+            lines.append(
+                "Relationships above are from your perspective as the bot. "
+                "If an earlier [YOU] reply got one wrong, correct it using these facts."
+            )
 
     if learned_memory:
         lines.append(learned_memory)

@@ -354,6 +354,7 @@ def collect_context_participants(
         raw_uid: Any,
         *,
         username: str,
+        display_name: str,
         is_bot: bool,
         require_known: bool,
     ) -> None:
@@ -369,14 +370,19 @@ def collect_context_participants(
         member = resolve_member(username=lookup_username or None, platform=msg.platform) or {}
         preferred = member.get("preferred_name") or ""
         respect_override = member.get("respect_override") is True
-        if require_known and not (preferred or respect_override):
+        role = member.get("role") or ""
+        if require_known and not (preferred or role or respect_override):
             return
         seen.add(uid)
-        person = {
+        person: dict[str, Any] = {
             "user_id": uid,
             "username": clean_username,
             "preferred_name": preferred,
         }
+        if member and display_name and display_name not in {preferred, uid, uid_local}:
+            person["display_name"] = display_name
+        if role:
+            person["role"] = role
         if respect_override:
             person["respect_override"] = True
         people.append(person)
@@ -387,6 +393,7 @@ def collect_context_participants(
         _add_record(
             user.id,
             username=(user.username or "").strip(),
+            display_name=user.full_name,
             is_bot=bool(user.is_self),
             require_known=require_known,
         )
@@ -415,6 +422,7 @@ def collect_context_participants(
             _add_record(
                 direct.get("user_id"),
                 username=str(direct.get("username") or ""),
+                display_name=str(direct.get("user_name") or ""),
                 is_bot=bool(direct.get("is_bot")),
                 require_known=False,
             )
@@ -439,6 +447,7 @@ def collect_context_participants(
         _add_record(
             entry.get("user_id"),
             username=entry_uname,
+            display_name=str(entry.get("user_name") or ""),
             is_bot=bool(entry.get("is_bot")),
             require_known=not is_mentioned_handle,
         )
