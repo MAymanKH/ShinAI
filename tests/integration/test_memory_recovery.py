@@ -175,9 +175,38 @@ class _FakeQdrantServer:
         raise AssertionError(f"Unhandled Qdrant request: {request.method} {request.url}")
 
 
+def _make_legacy_archive(
+    path,
+    *,
+    model: str,
+    dim: int,
+    memory_id: str = "m1",
+    passage: str = "doc1",
+):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata TEXT NOT NULL,"
+            " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
+            "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
+            "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
+        )
+        db.execute(
+            "INSERT INTO memories VALUES(?, 'doc1', '{}', ?, 1, 10)",
+            (memory_id, passage),
+        )
+        db.execute("INSERT INTO embedding_spec VALUES(?, ?)", (model, dim))
+        db.execute("INSERT INTO vectors VALUES(?, ?)", (memory_id, _unit_vector_bytes(dim, 0)))
+    return path
+
+
 @pytest.fixture
 def source(tmp_path):
     return _make_chroma_source(tmp_path / "chroma")
+
+
+@pytest.fixture
+def archive_2d(tmp_path):
+    return MemoryArchive(tmp_path / "memories_2d.sqlite3", "test/embedder-2d")
 
 
 def test_import_refuses_unprovenanced_vectors_for_default_gemma_and_allows_e5_path(tmp_path):
@@ -235,14 +264,137 @@ def test_import_refuses_unprovenanced_vectors_for_default_gemma_and_allows_e5_pa
         import_chroma(e5_source, gemma_archive, reembed_all=True, source_model="google/embeddinggemma-2")
 
 
-def test_import_respects_independent_checkpoints_and_preserves_source(source, memory_archive):
-    original = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
-    report = import_chroma(source, memory_archive, dry_run=True, source_model=memory_archive.model)
+def test_import_dry_run_preserves_legacy_destination_bytes_and_defers_destination_check(tmp_path):
+    e5_source = _make_chroma_source(
+        tmp_path / "chroma_e5",
+        dim=1024,
+        vec_a=_unit_vector_bytes(1024, 0),
+        vec_b=_unit_vector_bytes(1024, 1),
+    )
+    legacy_path = _make_legacy_archive(
+        tmp_path / "legacy_dest.sqlite3",
+        model="intfloat/multilingual-e5-large",
+        dim=1024,
+        memory_id="e1",
+        passage="passage: doc1",
+    )
+    before = legacy_path.read_bytes()
+    e5_archive = MemoryArchive(legacy_path, "intfloat/multilingual-e5-large")
+
+    # Dry-run validates the Chroma source without opening or mutating the legacy destination.
+    report = import_chroma(e5_source, e5_archive, dry_run=True)
     assert report == {"documents": 4, "recovered_vectors": 3, "needs_embedding": 1, "inserted": 0}
-    assert not memory_archive.path.exists()
-    assert import_chroma(source, memory_archive, source_model=memory_archive.model)["inserted"] == 4
-    assert import_chroma(source, memory_archive, source_model=memory_archive.model)["inserted"] == 0
-    rows = {row.id: row for row in memory_archive.pending(10)}
+    assert legacy_path.read_bytes() == before
+    assert not (tmp_path / "legacy_dest.sqlite3-wal").exists()
+    assert not (tmp_path / "legacy_dest.sqlite3-shm").exists()
+
+    # Dry-run still runs source provenance checks while keeping destination byte-unchanged.
+    gemma_on_legacy = MemoryArchive(legacy_path, "google/embeddinggemma-2")
+    with pytest.raises(ValueError, match="--reembed-all"):
+        import_chroma(e5_source, gemma_on_legacy, dry_run=True)
+    assert legacy_path.read_bytes() == before
+
+    # Actual import runs the deferred destination check and rejects the legacy archive.
+    with pytest.raises(ValueError, match="legacy model/dimension-only"):
+        import_chroma(e5_source, e5_archive)
+
+    # Modern destination with mismatched dimension is untouched by dry-run and rejected on import.
+    modern_path = tmp_path / "modern_dest.sqlite3"
+    custom_archive = MemoryArchive(modern_path, "custom/embedder")
+    custom_archive.insert([Memory("existing", "doc", {"timestamp": 1}, "p", _unit_vector_bytes(512, 0))])
+    before_modern = modern_path.read_bytes()
+    dry_custom = import_chroma(
+        e5_source,
+        MemoryArchive(modern_path, "custom/embedder"),
+        dry_run=True,
+        source_model="custom/embedder",
+    )
+    assert dry_custom == {"documents": 4, "recovered_vectors": 3, "needs_embedding": 1, "inserted": 0}
+    assert modern_path.read_bytes() == before_modern
+    with pytest.raises(ValueError, match="differs from existing archive dimension"):
+        import_chroma(e5_source, custom_archive, source_model="custom/embedder")
+
+
+@pytest.mark.parametrize(
+    ("spec", "chroma_dim", "match"),
+    [
+        (EmbeddingSpec(model="google/embeddinggemma-2"), 1024, "native dimension 768"),
+        (EmbeddingSpec(model="google/embeddinggemma-2"), 512, "native dimension 768"),
+        (EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=1024), 1024, "exceeds native dimension"),
+        (
+            EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=512),
+            768,
+            "differs from configured truncate_dim",
+        ),
+        (EmbeddingSpec(model="intfloat/multilingual-e5-large"), 768, "native dimension 1024"),
+        (
+            EmbeddingSpec(model="intfloat/multilingual-e5-large", truncate_dim=2048),
+            2048,
+            "exceeds native dimension",
+        ),
+    ],
+)
+def test_explicit_source_model_rejects_impossible_known_model_dimensions(
+    tmp_path, monkeypatch, spec, chroma_dim, match
+):
+    monkeypatch.setattr(
+        memory_index,
+        "get_embedding_service",
+        lambda: pytest.fail("import_chroma must not load the embedding model"),
+    )
+    chroma_dir = _make_chroma_source(
+        tmp_path / f"chroma_{chroma_dim}",
+        dim=chroma_dim,
+        vec_a=_unit_vector_bytes(chroma_dim, 0),
+        vec_b=_unit_vector_bytes(chroma_dim, 1),
+    )
+    archive = MemoryArchive(tmp_path / "dest.sqlite3", spec)
+    with pytest.raises(ValueError, match=match):
+        import_chroma(chroma_dir, archive, dry_run=True, source_model=spec.model)
+    with pytest.raises(ValueError, match=match):
+        import_chroma(chroma_dir, archive, source_model=spec.model)
+    assert not archive.path.exists()
+
+
+@pytest.mark.parametrize(
+    ("spec", "chroma_dim"),
+    [
+        (EmbeddingSpec(model="google/embeddinggemma-2"), 768),
+        (EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=512), 512),
+        (EmbeddingSpec(model="intfloat/multilingual-e5-large"), 1024),
+        (EmbeddingSpec(model="intfloat/multilingual-e5-large", truncate_dim=512), 512),
+        (EmbeddingSpec(model="custom/unknown-embedder"), 1024),
+    ],
+)
+def test_explicit_source_model_allows_compatible_known_truncated_and_unknown_models(
+    tmp_path, monkeypatch, spec, chroma_dim
+):
+    monkeypatch.setattr(
+        memory_index,
+        "get_embedding_service",
+        lambda: pytest.fail("import_chroma must not load the embedding model"),
+    )
+    chroma_dir = _make_chroma_source(
+        tmp_path / f"chroma_{chroma_dim}",
+        dim=chroma_dim,
+        vec_a=_unit_vector_bytes(chroma_dim, 0),
+        vec_b=_unit_vector_bytes(chroma_dim, 1),
+    )
+    archive = MemoryArchive(tmp_path / "dest.sqlite3", spec)
+    report = import_chroma(chroma_dir, archive, source_model=spec.model)
+    assert report == {"documents": 4, "recovered_vectors": 3, "needs_embedding": 1, "inserted": 4}
+    assert archive.indexed_dimension() == chroma_dim
+    assert archive.embedding_spec().spec == spec
+
+
+def test_import_respects_independent_checkpoints_and_preserves_source(source, archive_2d):
+    original = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    report = import_chroma(source, archive_2d, dry_run=True, source_model=archive_2d.model)
+    assert report == {"documents": 4, "recovered_vectors": 3, "needs_embedding": 1, "inserted": 0}
+    assert not archive_2d.path.exists()
+    assert import_chroma(source, archive_2d, source_model=archive_2d.model)["inserted"] == 4
+    assert import_chroma(source, archive_2d, source_model=archive_2d.model)["inserted"] == 0
+    rows = {row.id: row for row in archive_2d.pending(10)}
     assert set(rows) == {"first", "bad", "recent", "tail"}
     assert rows["first"].vector == _FIRST
     assert rows["first"].metadata == {"timestamp": 10, "flag": True, "username": "sam"}
@@ -252,23 +404,23 @@ def test_import_respects_independent_checkpoints_and_preserves_source(source, me
     assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == original
 
 
-def test_recovery_rejects_pickle_globals_and_allows_sqlite_only(source, memory_archive):
+def test_recovery_rejects_pickle_globals_and_allows_sqlite_only(source, archive_2d):
     (source / _SEGMENT / "index_metadata.pickle").write_bytes(pickle.dumps(str))
     with pytest.raises(pickle.UnpicklingError):
-        import_chroma(source, memory_archive, source_model=memory_archive.model)
-    assert import_chroma(source, memory_archive, reembed_all=True)["needs_embedding"] == 4
-    assert memory_archive.status() == {"total": 4, "vectors": 0, "pending": 4}
+        import_chroma(source, archive_2d, source_model=archive_2d.model)
+    assert import_chroma(source, archive_2d, reembed_all=True)["needs_embedding"] == 4
+    assert archive_2d.status() == {"total": 4, "vectors": 0, "pending": 4}
 
 
-def test_recovery_requires_index_metadata_when_vector_checkpoint_exists(source, memory_archive):
+def test_recovery_requires_index_metadata_when_vector_checkpoint_exists(source, archive_2d):
     (source / _SEGMENT / "index_metadata.pickle").unlink()
     with pytest.raises(FileNotFoundError):
-        import_chroma(source, memory_archive, source_model=memory_archive.model)
-    assert import_chroma(source, memory_archive, reembed_all=True)["needs_embedding"] == 4
+        import_chroma(source, archive_2d, source_model=archive_2d.model)
+    assert import_chroma(source, archive_2d, reembed_all=True)["needs_embedding"] == 4
 
 
 @pytest.mark.parametrize("metadata_flushed", [True, False])
-def test_unflushed_segments_replay_the_queue(source, memory_archive, metadata_flushed):
+def test_unflushed_segments_replay_the_queue(source, archive_2d, metadata_flushed):
     (source / _SEGMENT / "index_metadata.pickle").unlink()
     with closing(sqlite3.connect(source / "chroma.sqlite3")) as db, db:
         db.execute("DELETE FROM max_seq_id WHERE segment_id=?", (_SEGMENT,))
@@ -283,39 +435,39 @@ def test_unflushed_segments_replay_the_queue(source, memory_archive, metadata_fl
             db.execute("DELETE FROM max_seq_id")
             db.execute("DELETE FROM embeddings")
 
-    preview = import_chroma(source, memory_archive, reembed_all=True, dry_run=True)
+    preview = import_chroma(source, archive_2d, reembed_all=True, dry_run=True)
     assert preview["needs_embedding"] == 2
-    assert import_chroma(source, memory_archive, source_model=memory_archive.model)["recovered_vectors"] == 2
-    rows = {row.id: row for row in memory_archive.pending(10)}
+    assert import_chroma(source, archive_2d, source_model=archive_2d.model)["recovered_vectors"] == 2
+    rows = {row.id: row for row in archive_2d.pending(10)}
     assert rows["recent"].document == ("recent" if metadata_flushed else "from queue")
     assert rows["recent"].vector == _SECOND
     assert rows["tail"].vector == _FIRST
 
 
-def test_import_refuses_conflicting_ids(source, memory_archive):
-    import_chroma(source, memory_archive, source_model=memory_archive.model)
+def test_import_refuses_conflicting_ids(source, archive_2d):
+    import_chroma(source, archive_2d, source_model=archive_2d.model)
     with closing(sqlite3.connect(source / "chroma.sqlite3")) as db, db:
         db.execute(
             "UPDATE embedding_metadata SET string_value='changed' WHERE id=1 AND key='chroma:document'"
         )
     with pytest.raises(ValueError, match="different exchange"):
-        import_chroma(source, memory_archive, source_model=memory_archive.model)
-    assert memory_archive.pending(1)[0].document == "first"
+        import_chroma(source, archive_2d, source_model=archive_2d.model)
+    assert archive_2d.pending(1)[0].document == "first"
 
 
 @pytest.mark.asyncio
-async def test_backup_and_rebuild_from_cached_vectors(source, memory_archive, tmp_path):
-    import_chroma(source, memory_archive, source_model=memory_archive.model)
-    memory_archive.cache_vectors({"bad": _FIRST})
+async def test_backup_and_rebuild_from_cached_vectors(source, archive_2d, tmp_path):
+    import_chroma(source, archive_2d, source_model=archive_2d.model)
+    archive_2d.cache_vectors({"bad": _FIRST})
     index = AsyncMock()
     with pytest.raises(ValueError, match="Pending"):
-        await verify(memory_archive, index)
-    assert (await sync(memory_archive, index))["pending"] == 0
+        await verify(archive_2d, index)
+    assert (await sync(archive_2d, index))["pending"] == 0
     destination = tmp_path / "backup.sqlite3"
-    backup(memory_archive, destination)
+    backup(archive_2d, destination)
     with pytest.raises(FileExistsError):
-        backup(memory_archive, destination)
-    restored = MemoryArchive(destination, memory_archive.spec)
+        backup(archive_2d, destination)
+    restored = MemoryArchive(destination, archive_2d.spec)
     assert (await sync(restored, index, rebuild=True))["pending"] == 0
     assert index.upsert.await_count == 2
     assert index.upsert.await_args_list[0] == index.upsert.await_args_list[1]
@@ -653,13 +805,13 @@ async def test_verify_rejects_qdrant_dimension_distance_count_and_legacy_d72ed11
         assert (await verify(e5_archive, fresh_e5_index))["verified"] == 1
 
 
-def test_memory_admin_cli_import_chroma_flags(source, memory_archive, monkeypatch, capsys):
+def test_memory_admin_cli_import_chroma_flags(source, archive_2d, monkeypatch, capsys):
     from shin_ai.services import memory_admin
 
-    monkeypatch.setattr(memory_admin, "get_archive", lambda: memory_archive)
+    monkeypatch.setattr(memory_admin, "get_archive", lambda: archive_2d)
     monkeypatch.setattr(
         "sys.argv",
-        ["memory_admin", "import-chroma", str(source), "--dry-run", "--source-model", memory_archive.model],
+        ["memory_admin", "import-chroma", str(source), "--dry-run", "--source-model", archive_2d.model],
     )
     memory_admin.main()
     out = json.loads(capsys.readouterr().out)

@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from shin_ai.settings import (
+    DEFAULT_EMBEDDING_MODEL,
     LEGACY_CHROMA_EMBEDDING_DIM,
     LEGACY_CHROMA_EMBEDDING_MODEL,
     EmbeddingSpec,
@@ -26,6 +27,10 @@ _LABEL = struct.Struct("<Q")
 _DOCUMENT = "chroma:document"
 _ADD, _UPDATE, _UPSERT, _DELETE = range(4)
 _LEGACY_E5_SPEC = EmbeddingSpec(model=LEGACY_CHROMA_EMBEDDING_MODEL)
+_KNOWN_NATIVE_DIMENSIONS = {
+    DEFAULT_EMBEDDING_MODEL.lower(): 768,
+    LEGACY_CHROMA_EMBEDDING_MODEL.lower(): LEGACY_CHROMA_EMBEDDING_DIM,
+}
 
 
 class _PlainData(pickle.Unpickler):
@@ -119,12 +124,11 @@ def _collection_info(db) -> tuple[str, int]:
 
 
 def _validate_vector_provenance(
-    archive: MemoryArchive,
+    active: EmbeddingSpec,
     chroma_dim: int,
     *,
     source_model: str | None,
 ) -> None:
-    active = archive.spec
     if source_model is not None:
         normalized = source_model.strip()
         if not normalized:
@@ -147,10 +151,24 @@ def _validate_vector_provenance(
                 "Cannot reuse Chroma vectors with custom prompt or prefix overrides. "
                 "Use --reembed-all to import documents only and re-embed."
             )
-        if active.truncate_dim is not None and active.truncate_dim != chroma_dim:
+        native_dim = _KNOWN_NATIVE_DIMENSIONS.get(active.model.strip().lower())
+        if active.truncate_dim is not None:
+            if native_dim is not None and active.truncate_dim > native_dim:
+                raise ValueError(
+                    f"Configured truncate_dim ({active.truncate_dim}) exceeds native dimension "
+                    f"({native_dim}) for {active.model!r}. "
+                    "Use --reembed-all to import documents only and re-embed."
+                )
+            if active.truncate_dim != chroma_dim:
+                raise ValueError(
+                    f"Chroma vector dimension ({chroma_dim}) differs from configured truncate_dim "
+                    f"({active.truncate_dim}). Use --reembed-all to import documents only and re-embed."
+                )
+        elif native_dim is not None and chroma_dim != native_dim:
             raise ValueError(
-                f"Chroma vector dimension ({chroma_dim}) differs from configured truncate_dim "
-                f"({active.truncate_dim}). Use --reembed-all to import documents only and re-embed."
+                f"Chroma vector dimension ({chroma_dim}) is incompatible with {active.model!r} "
+                f"(native dimension {native_dim}). "
+                "Use --reembed-all to import documents only and re-embed."
             )
     elif active != _LEGACY_E5_SPEC or chroma_dim != LEGACY_CHROMA_EMBEDDING_DIM:
         raise ValueError(
@@ -161,13 +179,6 @@ def _validate_vector_provenance(
             f"to reuse legacy E5 vectors, or pass --source-model {active.model!r} if you know "
             "Chroma was built with that model."
         )
-
-    if archive.path.is_file():
-        existing_dim = archive.indexed_dimension()
-        if existing_dim is not None and existing_dim != chroma_dim:
-            raise ValueError(
-                f"Chroma vector dimension ({chroma_dim}) differs from existing archive dimension ({existing_dim})"
-            )
 
 
 def _recover(db, root: Path, collection: str, dim: int, reembed_all: bool, stack: ExitStack):
@@ -259,7 +270,13 @@ def import_chroma(
             raise ValueError("Source SQLite quick_check failed")
         collection, dim = _collection_info(db)
         if not reembed_all:
-            _validate_vector_provenance(archive, dim, source_model=source_model)
+            _validate_vector_provenance(archive.spec, dim, source_model=source_model)
+            if not dry_run and archive.path.is_file():
+                existing_dim = archive.indexed_dimension()
+                if existing_dim is not None and existing_dim != dim:
+                    raise ValueError(
+                        f"Chroma vector dimension ({dim}) differs from existing archive dimension ({existing_dim})"
+                    )
         for records in batched(_recover(db, root, collection, dim, reembed_all, stack), 512):
             stats["documents"] += len(records)
             recovered = sum(row.vector is not None for row in records)
