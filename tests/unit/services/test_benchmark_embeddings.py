@@ -30,7 +30,9 @@ def test_benchmark_dataset_models_and_metrics() -> None:
         "intfloat/multilingual-e5-large",
     } <= model_names
 
-    assert bench._parse_model_specs(["google/embeddinggemma-2:bfloat16", "intfloat/multilingual-e5-large"]) == [
+    assert bench._parse_model_specs(
+        ["google/embeddinggemma-2:bfloat16", "intfloat/multilingual-e5-large"]
+    ) == [
         ("google/embeddinggemma-2", "bfloat16"),
         ("intfloat/multilingual-e5-large", "float32"),
     ]

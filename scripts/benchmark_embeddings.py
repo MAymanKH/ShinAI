@@ -288,58 +288,206 @@ CORPUS: list[dict[str, str]] = [
 # ---------------------------------------------------------------------------
 POSITIVE_QUERIES: list[dict[str, object]] = [
     # 1. Egyptian Arabic -> Egyptian Arabic
-    {"category": "egyptian_ar", "query": "مين اشترى كارت شاشة جديد وبيجربه على 1440p", "expected": ["gpu_4070"]},
+    {
+        "category": "egyptian_ar",
+        "query": "مين اشترى كارت شاشة جديد وبيجربه على 1440p",
+        "expected": ["gpu_4070"],
+    },
     {"category": "egyptian_ar", "query": "مين الباور بتاع جهازه اتحرق وطلع شياط", "expected": ["psu_burn"]},
     {"category": "egyptian_ar", "query": "أحمد عمل إيه في مشروع التخرج بتاعه", "expected": ["grad_cairo"]},
     {"category": "egyptian_ar", "query": "مين لقى شغل جديد في شركة فنتك", "expected": ["new_job_backend"]},
-    {"category": "egyptian_ar", "query": "النت والكهربا اللي فصلوا أثناء الاجتماع", "expected": ["power_outage"]},
-    {"category": "egyptian_ar", "query": "رحلة الساحل الشمالي وحجز الشاليه في مراسي", "expected": ["sahel_trip"]},
-    {"category": "egyptian_ar", "query": "اسم قطة مريم اللي بوظت الملف على الكمبيوتر", "expected": ["cat_meshmesh"]},
-    {"category": "egyptian_ar", "query": "سلمى بتحب تشرب إيه الصبح عشان تصحصح", "expected": ["coffee_addict"]},
-    {"category": "egyptian_ar", "query": "مين سافر ونقل شغله إسكندرية جنب البحر", "expected": ["moving_alex"]},
+    {
+        "category": "egyptian_ar",
+        "query": "النت والكهربا اللي فصلوا أثناء الاجتماع",
+        "expected": ["power_outage"],
+    },
+    {
+        "category": "egyptian_ar",
+        "query": "رحلة الساحل الشمالي وحجز الشاليه في مراسي",
+        "expected": ["sahel_trip"],
+    },
+    {
+        "category": "egyptian_ar",
+        "query": "اسم قطة مريم اللي بوظت الملف على الكمبيوتر",
+        "expected": ["cat_meshmesh"],
+    },
+    {
+        "category": "egyptian_ar",
+        "query": "سلمى بتحب تشرب إيه الصبح عشان تصحصح",
+        "expected": ["coffee_addict"],
+    },
+    {
+        "category": "egyptian_ar",
+        "query": "مين سافر ونقل شغله إسكندرية جنب البحر",
+        "expected": ["moving_alex"],
+    },
     {"category": "egyptian_ar", "query": "عمر عنده امتحان إيه بكرة وخايف منه", "expected": ["exam_stress"]},
     # 2. Cross-lingual: English query -> Egyptian Arabic / Arabic memory
-    {"category": "en_to_ar", "query": "buying a new graphics card for 1440p gaming", "expected": ["gpu_4070"]},
-    {"category": "en_to_ar", "query": "engineering graduation project Cairo University", "expected": ["grad_cairo"]},
-    {"category": "en_to_ar", "query": "offline shop inventory management project Makhzan", "expected": ["startup_makhzan"]},
-    {"category": "en_to_ar", "query": "best Egyptian koshary restaurant recommendation", "expected": ["koshary_spot"]},
-    {"category": "en_to_ar", "query": "OLED monitor burn-in risk when coding all day", "expected": ["monitor_oled"]},
-    {"category": "en_to_ar", "query": "used ThinkPad laptop upgraded RAM for Linux", "expected": ["laptop_thinkpad"]},
+    {
+        "category": "en_to_ar",
+        "query": "buying a new graphics card for 1440p gaming",
+        "expected": ["gpu_4070"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "engineering graduation project Cairo University",
+        "expected": ["grad_cairo"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "offline shop inventory management project Makhzan",
+        "expected": ["startup_makhzan"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "best Egyptian koshary restaurant recommendation",
+        "expected": ["koshary_spot"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "OLED monitor burn-in risk when coding all day",
+        "expected": ["monitor_oled"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "used ThinkPad laptop upgraded RAM for Linux",
+        "expected": ["laptop_thinkpad"],
+    },
     {"category": "en_to_ar", "query": "cat sleeping on keyboard deleting work", "expected": ["cat_meshmesh"]},
-    {"category": "en_to_ar", "query": "perovskite solar panel efficiency breakthrough", "expected": ["msa_solar"]},
-    {"category": "en_to_ar", "query": "Ibn Khaldun sociology history book recommendation", "expected": ["msa_book_history"]},
+    {
+        "category": "en_to_ar",
+        "query": "perovskite solar panel efficiency breakthrough",
+        "expected": ["msa_solar"],
+    },
+    {
+        "category": "en_to_ar",
+        "query": "Ibn Khaldun sociology history book recommendation",
+        "expected": ["msa_book_history"],
+    },
     {"category": "en_to_ar", "query": "beating Malenia boss fight in Elden Ring", "expected": ["elden_ring"]},
     # 3. Cross-lingual: Arabic query -> English memory
-    {"category": "ar_to_en", "query": "حساسية الفول السوداني قبل عشا الفريق يوم الجمعة", "expected": ["eng_allergies_peanuts"]},
-    {"category": "ar_to_en", "query": "السفر لليابان طوكيو وكيوتو في موسم الكرز", "expected": ["eng_japan_trip"]},
-    {"category": "ar_to_en", "query": "مشكلة deadlock في بايثون asyncio مع SQLite", "expected": ["eng_async_deadlock"]},
-    {"category": "ar_to_en", "query": "إعادة كتابة محلل اللوجات بلغة Rust عشان يبقى أسرع", "expected": ["eng_rust_rewrite"]},
-    {"category": "ar_to_en", "query": "تعلم العزف على الجيتار وتمرين الـ barre chords", "expected": ["eng_guitar_practice"]},
-    {"category": "ar_to_en", "query": "النسخ الاحتياطي لقواعد البيانات خارج نفس الهارد", "expected": ["eng_postgres_backup"]},
+    {
+        "category": "ar_to_en",
+        "query": "حساسية الفول السوداني قبل عشا الفريق يوم الجمعة",
+        "expected": ["eng_allergies_peanuts"],
+    },
+    {
+        "category": "ar_to_en",
+        "query": "السفر لليابان طوكيو وكيوتو في موسم الكرز",
+        "expected": ["eng_japan_trip"],
+    },
+    {
+        "category": "ar_to_en",
+        "query": "مشكلة deadlock في بايثون asyncio مع SQLite",
+        "expected": ["eng_async_deadlock"],
+    },
+    {
+        "category": "ar_to_en",
+        "query": "إعادة كتابة محلل اللوجات بلغة Rust عشان يبقى أسرع",
+        "expected": ["eng_rust_rewrite"],
+    },
+    {
+        "category": "ar_to_en",
+        "query": "تعلم العزف على الجيتار وتمرين الـ barre chords",
+        "expected": ["eng_guitar_practice"],
+    },
+    {
+        "category": "ar_to_en",
+        "query": "النسخ الاحتياطي لقواعد البيانات خارج نفس الهارد",
+        "expected": ["eng_postgres_backup"],
+    },
     # 4. Arabizi / Franco-Arabic
     {"category": "arabizi", "query": "الموقع والسيرفر وقعوا ومش شغالين", "expected": ["arabizi_server_down"]},
     {"category": "arabizi", "query": "who wants to play FIFA tonight", "expected": ["arabizi_fifa"]},
     {"category": "arabizi", "query": "مين بدأ يروح الجيم أربع أيام في الأسبوع", "expected": ["arabizi_gym"]},
-    {"category": "arabizi", "query": "car battery died in the street waiting for tow truck", "expected": ["arabizi_car_repair"]},
-    {"category": "arabizi", "query": "mechanical keyboard with brown switches", "expected": ["arabizi_bought_gpu"]},
-    {"category": "arabizi", "query": "نتيجة امتحان الايلتس نادين جابت كام", "expected": ["arabizi_exam_pass"]},
+    {
+        "category": "arabizi",
+        "query": "car battery died in the street waiting for tow truck",
+        "expected": ["arabizi_car_repair"],
+    },
+    {
+        "category": "arabizi",
+        "query": "mechanical keyboard with brown switches",
+        "expected": ["arabizi_bought_gpu"],
+    },
+    {
+        "category": "arabizi",
+        "query": "نتيجة امتحان الايلتس نادين جابت كام",
+        "expected": ["arabizi_exam_pass"],
+    },
     {"category": "arabizi", "query": "meen gab kart shasha gdeed 4070", "expected": ["gpu_4070"]},
-    {"category": "arabizi", "query": "el database beta3et chroma ba2et 641 giga", "expected": ["chroma_641gb"]},
+    {
+        "category": "arabizi",
+        "query": "el database beta3et chroma ba2et 641 giga",
+        "expected": ["chroma_641gb"],
+    },
     # 5. Code-switching & DevOps / Tech
-    {"category": "code_switch", "query": "مشكلة ملف ChromaDB اللي مساحته 641 جيجا", "expected": ["chroma_641gb"]},
-    {"category": "code_switch", "query": "تثبيت Arch Linux مع Hyprland على اللابتوب", "expected": ["arch_hyprland"]},
-    {"category": "code_switch", "query": "تشغيل البوت على سيرفر Oracle ARM64 بـ PM2", "expected": ["arm64_vps"]},
-    {"category": "code_switch", "query": "الـ container بتاع Docker بيضرب OOM مع الفيديوهات", "expected": ["docker_oom"]},
-    {"category": "code_switch", "query": "حل مشكلة database is locked في SQLite بـ WAL", "expected": ["sqlite_wal"]},
-    {"category": "code_switch", "query": "عزل faster-whisper في process منفصل لتوفير الرام", "expected": ["whisper_voice"]},
-    {"category": "code_switch", "query": "تيليجرام FloodWait بسبب تعديل الرسائل بسرعة", "expected": ["pyrogram_flood"]},
-    {"category": "code_switch", "query": "تعارضات git rebase على برانش main", "expected": ["git_rebase_mess"]},
+    {
+        "category": "code_switch",
+        "query": "مشكلة ملف ChromaDB اللي مساحته 641 جيجا",
+        "expected": ["chroma_641gb"],
+    },
+    {
+        "category": "code_switch",
+        "query": "تثبيت Arch Linux مع Hyprland على اللابتوب",
+        "expected": ["arch_hyprland"],
+    },
+    {
+        "category": "code_switch",
+        "query": "تشغيل البوت على سيرفر Oracle ARM64 بـ PM2",
+        "expected": ["arm64_vps"],
+    },
+    {
+        "category": "code_switch",
+        "query": "الـ container بتاع Docker بيضرب OOM مع الفيديوهات",
+        "expected": ["docker_oom"],
+    },
+    {
+        "category": "code_switch",
+        "query": "حل مشكلة database is locked في SQLite بـ WAL",
+        "expected": ["sqlite_wal"],
+    },
+    {
+        "category": "code_switch",
+        "query": "عزل faster-whisper في process منفصل لتوفير الرام",
+        "expected": ["whisper_voice"],
+    },
+    {
+        "category": "code_switch",
+        "query": "تيليجرام FloodWait بسبب تعديل الرسائل بسرعة",
+        "expected": ["pyrogram_flood"],
+    },
+    {
+        "category": "code_switch",
+        "query": "تعارضات git rebase على برانش main",
+        "expected": ["git_rebase_mess"],
+    },
     # 6. Pure English -> English / Tech
-    {"category": "english", "query": "reducing Qdrant RAM with on-disk HNSW vectors", "expected": ["eng_qdrant_cosine"]},
-    {"category": "english", "query": "asyncio event loop hang caused by blocking database lock", "expected": ["eng_async_deadlock"]},
-    {"category": "english", "query": "why same-disk replication does not replace off-site backups", "expected": ["eng_postgres_backup"]},
-    {"category": "english", "query": "speeding up log file parsing from Python to Rust", "expected": ["eng_rust_rewrite"]},
-    {"category": "english", "query": "team dinner food allergy warning", "expected": ["eng_allergies_peanuts"]},
+    {
+        "category": "english",
+        "query": "reducing Qdrant RAM with on-disk HNSW vectors",
+        "expected": ["eng_qdrant_cosine"],
+    },
+    {
+        "category": "english",
+        "query": "asyncio event loop hang caused by blocking database lock",
+        "expected": ["eng_async_deadlock"],
+    },
+    {
+        "category": "english",
+        "query": "why same-disk replication does not replace off-site backups",
+        "expected": ["eng_postgres_backup"],
+    },
+    {
+        "category": "english",
+        "query": "speeding up log file parsing from Python to Rust",
+        "expected": ["eng_rust_rewrite"],
+    },
+    {
+        "category": "english",
+        "query": "team dinner food allergy warning",
+        "expected": ["eng_allergies_peanuts"],
+    },
     {"category": "english", "query": "seeing Dune 2 in IMAX theater", "expected": ["dune_movie"]},
 ]
 
@@ -729,7 +877,7 @@ def main(argv: list[str] | None = None) -> None:
         m = data["metrics"]
         print(
             f"    DONE: params={data['params_m']}M dtype={data['dtype']} dim={data['dim']} "
-            f"R@1={m['recall_at_1']*100:.1f}% R@3={m['recall_at_3']*100:.1f}% MRR={m['mrr_at_10']*100:.1f}% "
+            f"R@1={m['recall_at_1'] * 100:.1f}% R@3={m['recall_at_3'] * 100:.1f}% MRR={m['mrr_at_10'] * 100:.1f}% "
             f"AUC={m['scores']['roc_auc']:.3f} q_med={data['query_latency_ms']['median']}ms "
             f"docs/s={data['doc_throughput_per_sec']} peak_RSS={data['rss_peak_mib']}MiB",
             flush=True,
