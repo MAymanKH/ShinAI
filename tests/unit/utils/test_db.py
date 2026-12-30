@@ -101,3 +101,116 @@ def test_legacy_archive_migrates_negative_rowids_and_reads_under_writer(tmp_path
         writer.execute("INSERT INTO memories VALUES('new','new','{}','p',0,20)")
         assert [doc for doc, _, _ in MemoryArchive(path, "test-model").newest(tg, 2)] == ["eleven", "nine"]
         writer.execute("ROLLBACK")
+
+
+def test_embedding_spec_persists_semantic_fields_and_invalidates_truncation_and_prompt_changes(tmp_path):
+    from shin_ai.settings import EmbeddingSpec
+
+    path = tmp_path / "spec.sqlite3"
+    vec_two = bytes(8)
+    vec_four = bytes(16)
+
+    trunc_spec = EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=2)
+    archive_trunc = MemoryArchive(path, trunc_spec)
+    archive_trunc.insert([Memory("m1", "doc1", {}, "p1", vec_two)])
+
+    persisted = archive_trunc.embedding_spec()
+    assert persisted is not None
+    assert persisted.model == "google/embeddinggemma-2"
+    assert persisted.dimension == 2
+    assert persisted.spec == trunc_spec
+    assert archive_trunc.indexed_dimension() == 2
+    assert archive_trunc.needs_reembed() is False
+
+    # Switching truncate_dim from 2 to None must invalidate cached vectors.
+    full_spec = EmbeddingSpec(model="google/embeddinggemma-2", truncate_dim=None)
+    archive_full = MemoryArchive(path, full_spec)
+    with pytest.raises(ValueError, match="truncation"):
+        archive_full.indexed_dimension()
+    assert archive_full.needs_reembed() is True
+    assert archive_full.reset_embeddings() is True
+    assert archive_full.status() == {"total": 1, "pending": 1, "vectors": 0}
+
+    archive_full.cache_vectors({"m1": vec_four})
+    assert archive_full.indexed_dimension() == 4
+    assert archive_full.needs_reembed() is False
+    # Resuming an already-aligned archive does not wipe vectors.
+    assert archive_full.reset_embeddings() is False
+
+    # Changing a prompt/prefix override on the same model and dimension must invalidate.
+    prompt_spec = EmbeddingSpec(model="google/embeddinggemma-2", query_prefix="Q> ")
+    archive_prompt = MemoryArchive(path, prompt_spec)
+    with pytest.raises(ValueError, match="prompt configuration"):
+        archive_prompt.indexed_dimension()
+    assert archive_prompt.needs_reembed() is True
+    assert archive_prompt.reset_embeddings() is True
+    archive_prompt.cache_vectors({"m1": vec_four})
+    assert archive_prompt.embedding_spec().spec == prompt_spec
+
+
+def test_legacy_d72ed11_schema_preserves_e5_path_without_inferring_unverifiable_provenance(tmp_path):
+    from shin_ai.settings import EmbeddingSpec
+
+    # 1. Legacy pre-spec E5 archive (model/dimension-only table) stays compatible under default E5 config.
+    e5_path = tmp_path / "legacy_e5.sqlite3"
+    e5_vec = bytes(1024 * 4)
+    with closing(sqlite3.connect(e5_path)) as db, db:
+        db.executescript(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata TEXT NOT NULL,"
+            " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
+            "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
+            "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
+            "INSERT INTO memories VALUES('m1','doc','{}','passage: doc',1,10);"
+            "INSERT INTO embedding_spec VALUES('intfloat/multilingual-e5-large', 1024);"
+        )
+        db.execute("INSERT INTO vectors VALUES('m1', ?)", (e5_vec,))
+
+    e5_archive = MemoryArchive(e5_path, EmbeddingSpec(model="intfloat/multilingual-e5-large"))
+    assert e5_archive.indexed_dimension() == 1024
+    # Migration added nullable spec column without fabricating provenance onto the legacy row.
+    assert e5_archive.embedding_spec().spec is None
+    # New E5 vectors can still be cached cleanly on the affordable E5 path.
+    e5_archive.insert([Memory("m2", "doc2", {}, "passage: doc2")])
+    e5_archive.cache_vectors({"m2": e5_vec})
+    assert e5_archive.embedding_spec().spec is None
+
+    # Non-default E5 prompt override refuses the legacy row until reembedded.
+    e5_custom = MemoryArchive(
+        e5_path, EmbeddingSpec(model="intfloat/multilingual-e5-large", query_prefix="custom: ")
+    )
+    with pytest.raises(ValueError, match="legacy model/dimension-only"):
+        e5_custom.indexed_dimension()
+
+    # 2. Legacy d72ed11 Gemma 2 archive (model/dimension-only) does NOT infer truncation or prompt provenance.
+    gemma_path = tmp_path / "legacy_gemma.sqlite3"
+    with closing(sqlite3.connect(gemma_path)) as db, db:
+        db.executescript(
+            "CREATE TABLE memories(id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata TEXT NOT NULL,"
+            " passage TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 0, timestamp INTEGER);"
+            "CREATE TABLE vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL);"
+            "CREATE TABLE embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL);"
+            "INSERT INTO memories VALUES('g1','doc','{}','doc',1,10);"
+            "INSERT INTO embedding_spec VALUES('google/embeddinggemma-2', 512);"
+        )
+        db.execute("INSERT INTO vectors VALUES('g1', ?)", (bytes(512 * 4),))
+
+    gemma_archive = MemoryArchive(gemma_path, EmbeddingSpec(model="google/embeddinggemma-2"))
+    assert gemma_archive.status() == {"total": 1, "pending": 0, "vectors": 1}
+    assert gemma_archive.embedding_spec().spec is None
+    with pytest.raises(ValueError, match="legacy model/dimension-only"):
+        gemma_archive.indexed_dimension()
+    assert gemma_archive.needs_reembed() is True
+    assert gemma_archive.reset_embeddings() is True
+    assert gemma_archive.status() == {"total": 1, "pending": 1, "vectors": 0}
+
+
+def test_vectors_without_embedding_spec_are_rejected(tmp_path):
+    path = tmp_path / "orphan_vectors.sqlite3"
+    archive = MemoryArchive(path, "google/embeddinggemma-2")
+    archive.insert([Memory("m1", "doc", {}, "p")])
+    with archive.connect() as db:
+        db.execute("INSERT INTO vectors VALUES('m1', ?)", (bytes(8),))
+    with pytest.raises(ValueError, match="without an embedding specification"):
+        archive.indexed_dimension()
+    with pytest.raises(ValueError, match="without an embedding specification"):
+        archive.cache_vectors({"m1": bytes(8)})

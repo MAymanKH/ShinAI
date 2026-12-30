@@ -169,10 +169,15 @@ intact for rollback. A damaged `link_lists.bin` can be a very large sparse
 file. If making another copy, use a filesystem snapshot or GNU
 `cp -a --sparse=always` and check free space first.
 
-1. Keep the original `embedding.model` when reusing vectors. Set
+1. Keep `embedding.model: intfloat/multilingual-e5-large` with default
+   prompts and `truncate_dim: null` when reusing 1024-dimensional legacy E5
+   vectors without re-embedding. Chroma does not record model provenance, so
+   importing old vectors under any other model (including the default
+   `google/embeddinggemma-2`) fails fast and requires `--reembed-all`, or an
+   explicit `--source-model MODEL` matching the active `embedding.model` when
+   you know Chroma was built with another model and default prompts. Set
    `memory.database_path` to a new file outside the source directory and
-   `memory.collection` to a fresh Qdrant collection name. The defaults work
-   on a new installation. Start Qdrant as above.
+   `memory.collection` to a fresh Qdrant collection name. Start Qdrant as above.
 2. Inspect the source before importing. The dry run does not create the
    destination archive or contact Qdrant.
 
@@ -248,19 +253,29 @@ python -m shin_ai.services.memory_admin verify
 ### Switching embedding models
 
 To switch `embedding.model` (for example from `intfloat/multilingual-e5-large` to
-`google/embeddinggemma-2` or `Qwen/Qwen3-Embedding-0.6B`) or change
-`embedding.truncate_dim`:
+`google/embeddinggemma-2` or `Qwen/Qwen3-Embedding-0.6B`), change
+`embedding.truncate_dim` (including removing truncation by setting it back to
+`null`), or change any `query_prefix`, `document_prefix`, `query_prompt_name`,
+or `document_prompt_name` override:
 
 1. Stop the bot and back up `data/memories.sqlite3`.
-2. Update `embedding.model` (and `memory.collection` to a fresh Qdrant
-   collection name) in `config.yaml`. If `retrieval.lookup_max_distance` was
-   pinned to E5's `0.16`, remove it or adjust it (model-aware defaults are
-   `0.34` for `embeddinggemma-2`, `0.16` for E5, and `0.55` for other models).
+2. Update the `embedding` settings and point `memory.collection` to a fresh
+   Qdrant collection name in `config.yaml`. Leave `retrieval.lookup_max_distance`
+   as `null` to use the model-aware defaults (`0.34` for `embeddinggemma-2`,
+   `0.16` for E5, and `0.55` for other models), or set a calibrated value.
 3. Run `reembed` and `verify`. All archived conversations and learned notes stay
-   intact; only cached vectors are cleared and recomputed. If interrupted,
-   rerunning `reembed` or `sync` resumes without discarding completed batches.
-   Pass `--force` only when recomputing vectors with the same model and
-   dimension.
+   intact; only cached vectors are cleared and recomputed. Starting a fresh
+   `reembed` refuses a non-empty Qdrant collection before clearing SQLite
+   vectors. If interrupted after the first batch completes, rerunning `reembed`
+   or `sync` resumes without discarding completed batches. Pass `--force` only
+   when recomputing vectors that already match the active embedding spec.
+
+Existing pre-spec `intfloat/multilingual-e5-large` (1024d) archives continue to
+work with `backup`, `sync`, `rebuild`, `verify`, and semantic recall without
+re-embedding while default E5 settings remain active. Archives from `d72ed11`
+that recorded only `(model, dimension)` without truncation or prompt metadata
+for other models still support `backup`, `status`, and `reembed`, and require
+`reembed` before `sync`, `verify`, or recall.
 
 ```bash
 python -m shin_ai.services.memory_admin reembed

@@ -13,7 +13,13 @@ from pathlib import Path
 
 import orjson
 
-from shin_ai.settings import get_settings
+from shin_ai.settings import (
+    LEGACY_CHROMA_EMBEDDING_DIM,
+    LEGACY_CHROMA_EMBEDDING_MODEL,
+    EmbeddingSettings,
+    EmbeddingSpec,
+    get_settings,
+)
 from shin_ai.utils.memory_lookup_filters import exact, parse_timestamp_epoch, sql_filter
 
 
@@ -26,6 +32,15 @@ class Memory:
     vector: bytes | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ArchiveEmbeddingSpec:
+    """Persisted archive vector identity. ``spec`` is None for legacy (model, dimension)-only rows."""
+
+    model: str
+    dimension: int
+    spec: EmbeddingSpec | None = None
+
+
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS memories(
         id TEXT PRIMARY KEY,
@@ -36,7 +51,7 @@ _TABLES = (
         timestamp INTEGER
     )""",
     "CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, vector BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS embedding_spec(model TEXT NOT NULL, dimension INTEGER NOT NULL, spec TEXT)",
     """CREATE TABLE IF NOT EXISTS learned_memories(
         platform TEXT NOT NULL,
         scope_type TEXT NOT NULL,
@@ -65,17 +80,34 @@ _INDEXES = (
     )""",
 )
 
+_LEGACY_E5_SPEC = EmbeddingSpec(model=LEGACY_CHROMA_EMBEDDING_MODEL)
+
 
 class MemoryArchive:
-    def __init__(self, path: Path, model: str):
+    def __init__(self, path: Path, embedding: str | EmbeddingSpec | EmbeddingSettings):
         self.path = path
-        self.model = model
+        if isinstance(embedding, EmbeddingSettings):
+            self.spec = embedding.spec
+        elif isinstance(embedding, EmbeddingSpec):
+            self.spec = embedding
+        elif isinstance(embedding, str):
+            self.spec = EmbeddingSpec(model=embedding)
+        else:
+            raise TypeError("embedding must be a model name, EmbeddingSpec, or EmbeddingSettings")
         self._ready = False
         self._lock = threading.Lock()
+
+    @property
+    def model(self) -> str:
+        return self.spec.model
 
     @staticmethod
     def _has_timestamp_column(db: sqlite3.Connection) -> bool:
         return any(row[1] == "timestamp" for row in db.execute("PRAGMA table_info(memories)"))
+
+    @staticmethod
+    def _has_spec_column(db: sqlite3.Connection) -> bool:
+        return any(row[1] == "spec" for row in db.execute("PRAGMA table_info(embedding_spec)"))
 
     @classmethod
     def _initialize(cls, db: sqlite3.Connection) -> None:
@@ -83,7 +115,9 @@ class MemoryArchive:
         for statement in _TABLES:
             db.execute(statement)
         with db:
-            if not cls._has_timestamp_column(db):
+            needs_timestamp = not cls._has_timestamp_column(db)
+            needs_spec = not cls._has_spec_column(db)
+            if needs_timestamp or needs_spec:
                 db.execute("BEGIN IMMEDIATE")
                 # Another process may have upgraded the archive while we waited.
                 if not cls._has_timestamp_column(db):
@@ -96,6 +130,9 @@ class MemoryArchive:
                     db.execute("UPDATE memories SET timestamp = _timestamp_epoch(metadata)")
                     db.execute("DROP INDEX IF EXISTS recent")
                     db.execute("DROP INDEX IF EXISTS chat")
+                if not cls._has_spec_column(db):
+                    # Leave existing legacy rows with spec=NULL rather than inferring provenance.
+                    db.execute("ALTER TABLE embedding_spec ADD COLUMN spec TEXT")
             for statement in _INDEXES:
                 db.execute(statement)
 
@@ -111,14 +148,82 @@ class MemoryArchive:
         with closing(sqlite3.connect(self.path, timeout=2)) as db, db:
             yield db
 
-    def _check_vectors(self, db, vectors: dict[str, bytes]) -> None:
+    @staticmethod
+    def _read_spec(db: sqlite3.Connection) -> ArchiveEmbeddingSpec | None:
+        rows = db.execute("SELECT model, dimension, spec FROM embedding_spec").fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ValueError("Corrupt archive embedding_spec table")
+        model, dimension, raw_spec = rows[0]
+        if (
+            not isinstance(model, str)
+            or not model.strip()
+            or isinstance(dimension, bool)
+            or not isinstance(dimension, int)
+            or dimension <= 0
+        ):
+            raise ValueError("Invalid persisted embedding specification")
+        if raw_spec is None:
+            return ArchiveEmbeddingSpec(model=model, dimension=dimension, spec=None)
+        if not isinstance(raw_spec, str):
+            raise ValueError("Invalid persisted embedding specification")
+        parsed = EmbeddingSpec.from_json(raw_spec)
+        if parsed.model != model:
+            raise ValueError("Inconsistent archive embedding specification")
+        return ArchiveEmbeddingSpec(model=model, dimension=dimension, spec=parsed)
+
+    def _is_fully_aligned(self, stored: ArchiveEmbeddingSpec | None) -> bool:
+        return (
+            stored is not None
+            and stored.spec is not None
+            and stored.spec == self.spec
+            and (self.spec.truncate_dim is None or stored.dimension == self.spec.truncate_dim)
+        )
+
+    def _validate_stored_spec(self, stored: ArchiveEmbeddingSpec) -> int:
+        if stored.spec is not None:
+            if stored.model != self.spec.model:
+                raise ValueError("Embedding model differs from the archive")
+            if stored.spec.truncate_dim != self.spec.truncate_dim or (
+                self.spec.truncate_dim is not None and stored.dimension != self.spec.truncate_dim
+            ):
+                raise ValueError("Embedding dimension or truncation differs from the archive")
+            if stored.spec != self.spec:
+                raise ValueError("Embedding prompt configuration differs from the archive")
+            return stored.dimension
+
+        # Legacy (model, dimension)-only schema (pre-spec / d72ed11).
+        if stored.model != self.spec.model:
+            raise ValueError("Embedding model differs from the archive")
+        if (
+            stored.model == LEGACY_CHROMA_EMBEDDING_MODEL
+            and stored.dimension == LEGACY_CHROMA_EMBEDDING_DIM
+            and self.spec == _LEGACY_E5_SPEC
+        ):
+            return stored.dimension
+        raise ValueError(
+            "Archive uses legacy model/dimension-only embedding metadata without verified "
+            "truncation or prompt provenance; run reembed to rebuild vectors"
+        )
+
+    def _check_vectors(self, db: sqlite3.Connection, vectors: dict[str, bytes]) -> None:
         dimension = len(next(iter(vectors.values()))) // 4
         if not dimension or any(len(v) != dimension * 4 for v in vectors.values()):
             raise ValueError("Inconsistent vector dimensions")
-        spec = db.execute("SELECT model, dimension FROM embedding_spec").fetchone()
-        if spec is None:
-            db.execute("INSERT INTO embedding_spec VALUES (?,?)", (self.model, dimension))
-        elif spec != (self.model, dimension):
+        if self.spec.truncate_dim is not None and dimension != self.spec.truncate_dim:
+            raise ValueError("Embedding dimension differs from configured truncate_dim")
+        stored = self._read_spec(db)
+        if stored is None:
+            if db.execute("SELECT 1 FROM vectors LIMIT 1").fetchone() is not None:
+                raise ValueError("Archive has cached vectors without an embedding specification")
+            db.execute(
+                "INSERT INTO embedding_spec(model, dimension, spec) VALUES (?,?,?)",
+                (self.spec.model, dimension, self.spec.to_json()),
+            )
+            return
+        expected_dimension = self._validate_stored_spec(stored)
+        if dimension != expected_dimension:
             raise ValueError("Embedding model or dimension differs from the archive")
 
     def insert(self, records: Iterable[Memory]) -> int:
@@ -176,19 +281,30 @@ class MemoryArchive:
         with self.connect() as db:
             db.execute("UPDATE memories SET indexed=0 WHERE indexed=1")
 
-    def reset_embeddings(self, *, expected_dimension: int | None = None, force: bool = False) -> bool:
-        """Drop cached vectors and requeue memories when switching models or dimensions.
+    def embedding_spec(self) -> ArchiveEmbeddingSpec | None:
+        """Return the persisted archive embedding spec without modifying the archive."""
+        with self.connect() as db:
+            return self._read_spec(db)
+
+    def needs_reembed(self, *, force: bool = False) -> bool:
+        """Return True when cached vectors must be cleared and recomputed for the active spec."""
+        if force:
+            return True
+        with self.connect() as db:
+            return not self._is_fully_aligned(self._read_spec(db))
+
+    def reset_embeddings(self, *, force: bool = False) -> bool:
+        """Drop cached vectors and requeue memories when switching models, truncation, or prompts.
 
         Preserves all archived conversations and learned memories. Returns True if
-        existing vectors were cleared, or False when already aligned (so an interrupted
-        reembed can resume cleanly without recomputing completed batches).
+        existing vectors were cleared, or False when already aligned to the active
+        full spec (so an interrupted reembed can resume cleanly without recomputing
+        completed batches).
         """
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            spec = db.execute("SELECT model, dimension FROM embedding_spec").fetchone()
-            same_model = spec is not None and spec[0] == self.model
-            same_dim = expected_dimension is None or (spec is not None and spec[1] == expected_dimension)
-            if not force and spec is not None and same_model and same_dim:
+            stored = self._read_spec(db)
+            if not force and self._is_fully_aligned(stored):
                 return False
             db.execute("DELETE FROM vectors")
             db.execute("DELETE FROM embedding_spec")
@@ -205,10 +321,12 @@ class MemoryArchive:
 
     def indexed_dimension(self) -> int | None:
         with self.connect() as db:
-            spec = db.execute("SELECT model,dimension FROM embedding_spec").fetchone()
-            if spec and spec[0] != self.model:
-                raise ValueError("Embedding model differs from the archive")
-            return spec[1] if spec else None
+            stored = self._read_spec(db)
+            if stored is None:
+                if db.execute("SELECT 1 FROM vectors LIMIT 1").fetchone() is not None:
+                    raise ValueError("Archive has cached vectors without an embedding specification")
+                return None
+            return self._validate_stored_spec(stored)
 
     def newest(self, where: dict, limit: int) -> list[tuple[str, dict, int]]:
         predicate, args = sql_filter(where)
@@ -284,10 +402,10 @@ class MemoryArchive:
 
 
 @lru_cache(maxsize=1)
-def _archive(path: Path, model: str) -> MemoryArchive:
-    return MemoryArchive(path, model)
+def _archive(path: Path, spec: EmbeddingSpec) -> MemoryArchive:
+    return MemoryArchive(path, spec)
 
 
 def get_archive() -> MemoryArchive:
     settings = get_settings()
-    return _archive(settings.memory.database_path, settings.embedding.model)
+    return _archive(settings.memory.database_path, settings.embedding.spec)

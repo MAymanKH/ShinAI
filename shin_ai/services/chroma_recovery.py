@@ -14,12 +14,18 @@ from pathlib import Path
 
 import numpy as np
 
+from shin_ai.settings import (
+    LEGACY_CHROMA_EMBEDDING_DIM,
+    LEGACY_CHROMA_EMBEDDING_MODEL,
+    EmbeddingSpec,
+)
 from shin_ai.utils.db import Memory, MemoryArchive
 
 _HEADER = struct.Struct("<IQQQQQQiIQQQdQ")
 _LABEL = struct.Struct("<Q")
 _DOCUMENT = "chroma:document"
 _ADD, _UPDATE, _UPSERT, _DELETE = range(4)
+_LEGACY_E5_SPEC = EmbeddingSpec(model=LEGACY_CHROMA_EMBEDDING_MODEL)
 
 
 class _PlainData(pickle.Unpickler):
@@ -102,13 +108,69 @@ def _valid(vector: bytes | None, dimension: int) -> bool:
     return bool(np.isfinite(values).all() and abs(float(np.linalg.norm(values)) - 1.0) < 0.01)
 
 
-def _recover(db, root: Path, reembed_all: bool, stack: ExitStack):
+def _collection_info(db) -> tuple[str, int]:
     collections = db.execute("SELECT id,dimension FROM collections WHERE name='chat_memories'").fetchall()
     if len(collections) != 1:
         raise ValueError("Expected exactly one chat_memories collection")
     collection, dim = collections[0]
-    if not isinstance(dim, int) or not 0 < dim <= 65536:
+    if isinstance(dim, bool) or not isinstance(dim, int) or not 0 < dim <= 65536:
         raise ValueError("Invalid collection dimension")
+    return collection, dim
+
+
+def _validate_vector_provenance(
+    archive: MemoryArchive,
+    chroma_dim: int,
+    *,
+    source_model: str | None,
+) -> None:
+    active = archive.spec
+    if source_model is not None:
+        normalized = source_model.strip()
+        if not normalized:
+            raise ValueError("source_model must be a non-empty model name")
+        if normalized != active.model:
+            raise ValueError(
+                f"Chroma source model {normalized!r} differs from active embedding model "
+                f"{active.model!r}. Use --reembed-all to import documents only and re-embed."
+            )
+        if any(
+            value is not None
+            for value in (
+                active.query_prefix,
+                active.document_prefix,
+                active.query_prompt_name,
+                active.document_prompt_name,
+            )
+        ):
+            raise ValueError(
+                "Cannot reuse Chroma vectors with custom prompt or prefix overrides. "
+                "Use --reembed-all to import documents only and re-embed."
+            )
+        if active.truncate_dim is not None and active.truncate_dim != chroma_dim:
+            raise ValueError(
+                f"Chroma vector dimension ({chroma_dim}) differs from configured truncate_dim "
+                f"({active.truncate_dim}). Use --reembed-all to import documents only and re-embed."
+            )
+    elif active != _LEGACY_E5_SPEC or chroma_dim != LEGACY_CHROMA_EMBEDDING_DIM:
+        raise ValueError(
+            f"Chroma collection (dim={chroma_dim}) cannot be reused automatically with active "
+            f"embedding model {active.model!r} because Chroma does not store model provenance. "
+            f"Use --reembed-all to import documents only and re-embed, keep "
+            f"{LEGACY_CHROMA_EMBEDDING_MODEL!r} ({LEGACY_CHROMA_EMBEDDING_DIM}d, default prompts) "
+            f"to reuse legacy E5 vectors, or pass --source-model {active.model!r} if you know "
+            "Chroma was built with that model."
+        )
+
+    if archive.path.is_file():
+        existing_dim = archive.indexed_dimension()
+        if existing_dim is not None and existing_dim != chroma_dim:
+            raise ValueError(
+                f"Chroma vector dimension ({chroma_dim}) differs from existing archive dimension ({existing_dim})"
+            )
+
+
+def _recover(db, root: Path, collection: str, dim: int, reembed_all: bool, stack: ExitStack):
     segments = dict(db.execute("SELECT scope,id FROM segments WHERE collection=?", (collection,)))
     metadata_id = segments["METADATA"]
     checkpoints = dict(db.execute("SELECT segment_id,seq_id FROM max_seq_id"))
@@ -175,7 +237,16 @@ def _recover(db, root: Path, reembed_all: bool, stack: ExitStack):
             yield record
 
 
-def import_chroma(root: Path, archive: MemoryArchive, *, dry_run=False, reembed_all=False) -> dict:
+def import_chroma(
+    root: Path,
+    archive: MemoryArchive,
+    *,
+    dry_run: bool = False,
+    reembed_all: bool = False,
+    source_model: str | None = None,
+) -> dict:
+    if reembed_all and source_model is not None:
+        raise ValueError("Do not combine --source-model with --reembed-all")
     root = root.resolve()
     if archive.path.resolve().is_relative_to(root):
         raise ValueError("Keep the memory archive outside the Chroma source directory")
@@ -186,7 +257,10 @@ def import_chroma(root: Path, archive: MemoryArchive, *, dry_run=False, reembed_
         db.execute("BEGIN")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("Source SQLite quick_check failed")
-        for records in batched(_recover(db, root, reembed_all, stack), 512):
+        collection, dim = _collection_info(db)
+        if not reembed_all:
+            _validate_vector_provenance(archive, dim, source_model=source_model)
+        for records in batched(_recover(db, root, collection, dim, reembed_all, stack), 512):
             stats["documents"] += len(records)
             recovered = sum(row.vector is not None for row in records)
             stats["recovered_vectors"] += recovered

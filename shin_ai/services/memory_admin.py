@@ -38,12 +38,15 @@ async def sync(
     rebuild: bool = False,
     reembed: bool = False,
     force: bool = False,
-    expected_dimension: int | None = None,
 ) -> dict:
     if reembed:
-        archive.reset_embeddings(expected_dimension=expected_dimension, force=force)
-    elif rebuild:
-        archive.requeue()
+        if archive.needs_reembed(force=force):
+            await index.ensure_fresh_collection(expected_dimension=archive.spec.truncate_dim)
+            archive.reset_embeddings(force=force)
+    else:
+        archive.indexed_dimension()
+        if rebuild:
+            archive.requeue()
     completed = 0
     while count := await index_batch(archive, index):
         completed += count
@@ -53,10 +56,10 @@ async def sync(
 
 
 async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
+    dimension = archive.indexed_dimension()
     status = archive.status()
     if status["pending"] or status["vectors"] != status["total"]:
         raise ValueError("Pending or missing vectors. Finish sync before verifying.")
-    dimension = archive.indexed_dimension()
     with archive.connect() as db:
         if status["total"] and (
             not dimension
@@ -67,6 +70,7 @@ async def verify(archive: MemoryArchive, index: QdrantIndex) -> dict:
             raise ValueError("Invalid archive vector dimensions")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError("Archive SQLite quick_check failed")
+        await index.verify_collection(dimension, status["total"])
         ids = (row[0] for row in db.execute("SELECT id FROM memories JOIN vectors USING(id)"))
         verified = 0
         for group in batched(ids, 512):
@@ -90,7 +94,6 @@ async def _maintain(archive, command, *, force: bool = False):
                 rebuild=command == "rebuild",
                 reembed=command == "reembed",
                 force=force,
-                expected_dimension=settings.embedding.truncate_dim,
             )
     finally:
         await close_embedding_service()
@@ -109,6 +112,11 @@ def main() -> None:
     recover.add_argument(
         "--reembed-all", action="store_true", help="Use SQLite documents only, ignoring all old vectors"
     )
+    recover.add_argument(
+        "--source-model",
+        default=None,
+        help="Explicitly declare the Chroma source model when reusing vectors from a non-default model",
+    )
     commands.add_parser("status", help="Show local counts without connecting to Qdrant")
     commands.add_parser("backup", help="Make a consistent, verified SQLite backup").add_argument(
         "destination", type=Path
@@ -117,18 +125,24 @@ def main() -> None:
     commands.add_parser("rebuild", help="Requeue all rows and upsert from the local archive")
     reembed_cmd = commands.add_parser(
         "reembed",
-        help="Clear cached vectors when switching embedding models/dimensions and re-index into a fresh collection",
+        help="Clear cached vectors when switching embedding models, truncation, or prompts and re-index into a fresh collection",
     )
     reembed_cmd.add_argument(
         "--force",
         action="store_true",
-        help="Clear and recompute vectors even if the archive already records the active model",
+        help="Clear and recompute vectors even if the archive already records the active embedding spec",
     )
     commands.add_parser("verify", help="Check SQLite and verify every local ID in Qdrant")
     args = parser.parse_args()
     archive = get_archive()
     if args.command == "import-chroma":
-        result = import_chroma(args.source, archive, dry_run=args.dry_run, reembed_all=args.reembed_all)
+        result = import_chroma(
+            args.source,
+            archive,
+            dry_run=args.dry_run,
+            reembed_all=args.reembed_all,
+            source_model=args.source_model,
+        )
     elif not archive.path.is_file():
         parser.error(f"No memory archive at {archive.path}")
     elif args.command == "backup":

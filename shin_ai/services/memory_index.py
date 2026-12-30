@@ -101,6 +101,38 @@ class QdrantIndex:
                     await self._request("PUT", "index?wait=true", {"field_name": key, "field_schema": kind})
             self.dimension = dimension
 
+    async def ensure_fresh_collection(self, expected_dimension: int | None = None) -> None:
+        info = await self._request("GET", "", allowed=(404,))
+        if info is None:
+            return
+        counted = await self._request("POST", "points/count", {"exact": True})
+        if counted["count"] > 0:
+            raise ValueError(
+                "Qdrant collection already contains points. Set memory.collection to a fresh collection name before reembedding."
+            )
+        params = info["config"]["params"]["vectors"]
+        if params.get("distance") != "Cosine" or (
+            expected_dimension is not None and params.get("size") != expected_dimension
+        ):
+            raise ValueError("Qdrant collection must match the active embedding dimension and use Cosine")
+
+    async def verify_collection(self, dimension: int | None, expected_count: int) -> None:
+        info = await self._request("GET", "", allowed=(404,))
+        if info is None:
+            if expected_count > 0:
+                raise ValueError("Qdrant collection does not exist. Run sync or rebuild before verifying.")
+            return
+        params = info["config"]["params"]["vectors"]
+        if dimension is not None and (
+            params.get("size") != dimension or params.get("distance") != "Cosine"
+        ):
+            raise ValueError("Qdrant collection must match the archive dimension and use Cosine")
+        counted = await self._request("POST", "points/count", {"exact": True})
+        if counted["count"] != expected_count:
+            raise ValueError(
+                "Qdrant point count differs from archive. Run rebuild against a fresh collection."
+            )
+
     async def upsert(self, records: list[Memory], vectors: dict[str, bytes]) -> None:
         import numpy as np
 
@@ -143,6 +175,8 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
         return 0
     dimension = await asyncio.to_thread(archive.indexed_dimension)
     vectors = {row.id: row.vector for row in records if row.vector is not None}
+    if vectors and dimension is None:
+        raise ValueError("Archive has cached vectors without an embedding specification")
     missing = [row for row in records if row.vector is None]
     if missing:
         import numpy as np
@@ -157,6 +191,8 @@ async def index_batch(archive: MemoryArchive, index: QdrantIndex, limit: int = 1
         fresh = {row.id: vector.tobytes() for row, vector in zip(missing, matrix, strict=True)}
         await asyncio.to_thread(archive.cache_vectors, fresh)
         vectors.update(fresh)
+        if dimension is None:
+            dimension = matrix.shape[1]
     if dimension and any(len(v) != dimension * 4 for v in vectors.values()):
         raise ValueError("Stored vector dimension mismatch")
     await index.upsert(records, vectors)
