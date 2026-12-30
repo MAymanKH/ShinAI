@@ -23,6 +23,24 @@ def _message(text: str | None = None, *, sticker: bool = False) -> UnifiedMessag
     )
 
 
+def test_respect_marker_is_private_even_in_multipart_replies() -> None:
+    decision = parse_model_response(
+        "[REPLY_TO:42] ده تماتم أبو مراتي---[respect] يا باشمهندس", has_actions=True
+    )
+    assert decision.messages == (("ده تماتم أبو مراتي", "42"), ("يا باشمهندس", None))
+    assert decision.stripped_leaked_tags == 1
+    assert not has_provider_reply("**[ RESPECT ]**", [])
+    assert parse_model_response("I respect [Sam]", has_actions=False).messages == (("I respect [Sam]", None),)
+
+
+def test_speaker_markers_are_not_delivered_as_mentions() -> None:
+    decision = parse_model_response("[u:10] هو اللي عملها---[YOU] عارف", has_actions=False)
+    assert decision.messages == (("هو اللي عملها", None), ("عارف", None))
+    assert not has_provider_reply("[u:123456@lid]", [])
+    assert not has_provider_reply("[YOU]", [])
+    assert has_provider_reply("<@123456>", [])
+
+
 def test_pure_skip_variants_never_become_visible_text() -> None:
     for answer in ("[SKIP]", "[skip].", "`[skip]`.", "SKIP"):
         decision = parse_model_response(answer, has_actions=False)

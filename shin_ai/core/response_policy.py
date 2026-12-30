@@ -127,7 +127,7 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:\*\*|`)*\[\s*action\s+queued\s*\](?:\*\*|`)*",
+        r"(?:\*\*|`)*\[\s*(?:action\s+queued|respect|you|u\s*:\s*-?\d+(?:@lid)?)\s*\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
 )
@@ -136,7 +136,7 @@ _FENCED_CODE_BLOCK_PATTERN = re.compile(r"(```[\s\S]*?```)")
 _FENCE_OPEN_PATTERN = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 # Any token that parse_model_response(..., has_actions=False) could strip without setting skip_token_found.
 _MAY_STRIP_TO_EMPTY = re.compile(
-    r"---|update_memory|reply|sticker|react|action|moderate_user|pin_group_message|rename_group|CAACAg",
+    r"---|update_memory|reply|\[\s*(?:respect|you|u\s*:)|sticker|react|action|moderate_user|pin_group_message|rename_group|CAACAg",
     re.IGNORECASE,
 )
 _BACKTICKED_MENTION_PATTERN = re.compile(
