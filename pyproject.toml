@@ -22,6 +22,8 @@ dependencies = [
     "torch==2.12.1+cpu",
     "torchvision==0.27.1+cpu",
     "sentence-transformers>=6.1,<7",
+    # google/embeddinggemma-2 support was added in transformers 5.19.0.
+    "transformers>=5.19.0,<6",
     "numpy>=1.26,<3",
     "orjson>=3.10,<4",
 
