@@ -426,3 +426,112 @@ def test_has_provider_reply_skips_full_parse_for_normal_text_without_blind_spots
             bool(decision.messages) or decision.skip_token_found
         )
         assert has_provider_reply(empty_after_parse, []) is False
+
+
+def test_extended_leaked_memory_call_shapes_strip_cleanly_including_fenced_and_truncated() -> None:
+    complete_cases = (
+        '{"name":"update_memory","arguments":{"value":"secret"}}',
+        '{\n  "name": "update_memory",\n  "arguments": {\n    "value": "secret --- [SKIP]"\n  }\n}',
+        r'{"name": "update_memory", "arguments": "{\"value\": \"secret\"}"}',
+        '{"name":"functions.update_memory","arguments":{"value":"secret"}}',
+        'update_memory: {"value":"secret"}',
+        'update_memory:\n{"value":"secret"}',
+        '`update_memory`: {"value":"secret"}',
+        '{"update_memory":{"value":"secret"}}',
+        '{\n  "update_memory": {\n    "value": "secret"\n  }\n}',
+        '[update_memory](value="secret")',
+        '[update_memory](key="hobby", value="Cycling (road) --- [SKIP]")',
+        'functions.update_memory(key="name", value="Sam")',
+        'functions.update_memory(value="secret")',
+        'default_api.update_memory(value="secret")',
+        'functions.update_memory: {"value":"secret"}',
+        '`functions.update_memory(value="secret")`',
+        '`{"name":"update_memory","arguments":{"value":"secret"}}`',
+    )
+    for leaked in complete_cases:
+        alone = parse_model_response(leaked, has_actions=False)
+        assert alone.messages == (), leaked
+        assert alone.skip_token_found is False, leaked
+        assert alone.stripped_leaked_tags == 1, leaked
+        assert has_provider_reply(leaked, []) is False, leaked
+        assert has_provider_reply(leaked, [{"type": "memory_update"}]) is False, leaked
+        assert has_provider_reply(leaked, [{"type": "reaction", "emoji": "👍"}]) is True, leaked
+
+        inline = parse_model_response(f"معلش {leaked} يا عم", has_actions=False)
+        assert inline.messages == (("معلش يا عم", None),), leaked
+        assert inline.stripped_leaked_tags == 1, leaked
+        assert has_provider_reply(f"معلش {leaked} يا عم", []) is True, leaked
+
+        with_skip = parse_model_response(f"{leaked}\n[SKIP]", has_actions=False)
+        assert with_skip.skip_token_found is True, leaked
+        assert with_skip.skips_all_text is True, leaked
+        assert with_skip.messages == (), leaked
+        assert has_provider_reply(f"{leaked}\n[SKIP]", []) is True, leaked
+
+    truncated_cases = (
+        '{"name":"update_memory","arguments":{"value":"secret --- [SKIP]',
+        'update_memory: {"value":"secret --- [SKIP]',
+        '{"update_memory":{"value":"secret [REPLY_TO:99]',
+        '[update_memory](value="secret --- [SKIP]',
+        'functions.update_memory(action="remember", value="secret --- [SKIP]',
+    )
+    for leaked in truncated_cases:
+        alone = parse_model_response(leaked, has_actions=False)
+        assert alone.messages == (), leaked
+        assert alone.skip_token_found is False, leaked
+        assert alone.stripped_leaked_tags == 1, leaked
+        assert has_provider_reply(leaked, []) is False, leaked
+
+        prefixed = parse_model_response(f"Got it!\n{leaked}", has_actions=False)
+        assert prefixed.messages == (("Got it!", None),), leaked
+        assert prefixed.skip_token_found is False, leaked
+        assert has_provider_reply(f"Got it!\n{leaked}", []) is True, leaked
+
+    fenced_cases = (
+        '```json\n{"name":"update_memory","arguments":{"value":"secret"}}\n```',
+        '```json\nupdate_memory: {"value":"secret"}\n```',
+        '```json\n{"update_memory":{"value":"secret"}}\n```',
+        '```markdown\n[update_memory](value="secret")\n```',
+        '```python\nfunctions.update_memory(value="secret")\n```',
+        '```json\n{"name":"update_memory","arguments":{"value":"secret\n```',
+        '```json\n{"update_memory":{"value":"secret',
+        '```python\nfunctions.update_memory(value="secret --- [SKIP]\n```',
+        '```\n[update_memory](value="secret',
+        '```json\nupdate_memory: {"value":"secret',
+    )
+    for fenced in fenced_cases:
+        decision = parse_model_response(fenced, has_actions=False)
+        assert decision.messages == (), fenced
+        assert decision.skip_token_found is False, fenced
+        assert decision.stripped_leaked_tags == 1, fenced
+        assert has_provider_reply(fenced, []) is False, fenced
+        assert has_provider_reply(fenced, [{"type": "memory_update"}]) is False, fenced
+        assert has_provider_reply(fenced, [{"type": "reaction", "emoji": "👍"}]) is True, fenced
+
+        with_prose = parse_model_response(f"Got it!\n{fenced}", has_actions=False)
+        assert with_prose.messages == (("Got it!", None),), fenced
+        assert has_provider_reply(f"Got it!\n{fenced}", []) is True, fenced
+
+
+def test_unrelated_json_and_prose_around_memory_terms_remain_intact() -> None:
+    intact_cases = (
+        '{"status": "ok", "count": 2}',
+        '{"name": "Alice", "arguments": {"value": "hi"}}',
+        '{"note": "update_memory is mentioned here"}',
+        '{"update_memory": true}',
+        '{"update_memory": "enabled"}',
+        '```json\n{"name": "Alice", "arguments": {"value": "hi"}}\n```',
+        "Mentioning functions.update_memory in prose is fine",
+        "Note about update_memory: it saves facts",
+    )
+    for text in intact_cases:
+        decision = parse_model_response(text, has_actions=False)
+        assert decision.messages == ((text, None),), text
+        assert decision.stripped_leaked_tags == 0, text
+        assert has_provider_reply(text, []) is True, text
+
+    mixed_json = '```json\n{"status": "ok"}\n{"name":"update_memory","arguments":{"value":"secret"}}\n```'
+    mixed_decision = parse_model_response(mixed_json, has_actions=False)
+    assert mixed_decision.messages == (('```json\n{"status": "ok"}\n```', None),)
+    assert mixed_decision.stripped_leaked_tags == 1
+    assert has_provider_reply(mixed_json, []) is True

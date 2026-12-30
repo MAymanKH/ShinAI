@@ -59,9 +59,16 @@ _INLINE_BRACKETED_SKIP = re.compile(
     re.IGNORECASE,
 )
 _BARE_SKIP = re.compile(r"^[.,!?\s]*SKIP[.,!?\s]*$", re.IGNORECASE)
+_MEMORY_CALL_NAME = r"(?:(?:functions|tools|tool|default_api)\.)?update_memory"
 # Remove complete or incomplete update_memory calls before parsing reply separators or tags.
 _LEAKED_MEMORY_CALL_START = re.compile(
-    r"(?:\*\*|`)*(?:(?<!\w)update_memory\s*[\(\{]|\[\s*update_memory\b)",
+    r"(?:\*\*|`)*(?:"
+    rf"(?<!\w){_MEMORY_CALL_NAME}(?:\*\*|`)*\s*(?::\s*\{{|[\(\{{])"
+    rf"|\[\s*{_MEMORY_CALL_NAME}\s*\][ \t]*(?::[ \t]*\{{|[\(\{{])"
+    rf"|\[\s*{_MEMORY_CALL_NAME}\b"
+    rf"|\{{\s*[\"'](?:name|tool(?:_name)?|function)[\"']\s*:\s*[\"']{_MEMORY_CALL_NAME}(?:[\"']|$)"
+    rf"|\{{\s*[\"']{_MEMORY_CALL_NAME}[\"']\s*:(?=\s*\{{)"
+    r")",
     re.IGNORECASE,
 )
 _TRAILING_WRAPPER = re.compile(r"(?:\*\*|`)*")
@@ -351,7 +358,8 @@ def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
     length = len(text)
     while match := _LEAKED_MEMORY_CALL_START.search(text, cursor):
         start, idx = match.span()
-        open_ch, close_ch = {"(": ("(", ")"), "{": ("{", "}")}.get(text[idx - 1], ("[", "]"))
+        open_ch = text[idx - 1] if text[idx - 1] in "({" else text[start:idx].lstrip("*`")[0]
+        close_ch = {"(": ")", "{": "}", "[": "]"}[open_ch]
         depth = 1
         quote: str | None = None
         while idx < length and depth > 0:
