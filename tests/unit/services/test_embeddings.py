@@ -463,6 +463,7 @@ def test_embedding_settings_defaults_and_validation(tmp_path) -> None:
         ({"embedding": {"truncate_dim": True}}, "embedding.truncate_dim"),
         ({"embedding": {"truncate_dim": "512"}}, "embedding.truncate_dim"),
         ({"embedding": {"truncate_dim": 0}}, "embedding.truncate_dim"),
+        ({"embedding": {"truncate_dim": 1024}}, "exceeds native dimension 768"),
         ({"embedding": {"max_concurrency": True}}, "embedding.max_concurrency"),
         ({"embedding": {"batch_size": False}}, "embedding.batch_size"),
         ({"embedding": {"query_prefix": 123}}, "embedding.query_prefix"),

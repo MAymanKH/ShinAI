@@ -15,10 +15,10 @@ from pathlib import Path
 import numpy as np
 
 from shin_ai.settings import (
-    DEFAULT_EMBEDDING_MODEL,
     LEGACY_CHROMA_EMBEDDING_DIM,
     LEGACY_CHROMA_EMBEDDING_MODEL,
     EmbeddingSpec,
+    embedding_dimension,
 )
 from shin_ai.utils.db import Memory, MemoryArchive
 
@@ -27,10 +27,6 @@ _LABEL = struct.Struct("<Q")
 _DOCUMENT = "chroma:document"
 _ADD, _UPDATE, _UPSERT, _DELETE = range(4)
 _LEGACY_E5_SPEC = EmbeddingSpec(model=LEGACY_CHROMA_EMBEDDING_MODEL)
-_KNOWN_NATIVE_DIMENSIONS = {
-    DEFAULT_EMBEDDING_MODEL.lower(): 768,
-    LEGACY_CHROMA_EMBEDDING_MODEL.lower(): LEGACY_CHROMA_EMBEDDING_DIM,
-}
 
 
 class _PlainData(pickle.Unpickler):
@@ -151,24 +147,12 @@ def _validate_vector_provenance(
                 "Cannot reuse Chroma vectors with custom prompt or prefix overrides. "
                 "Use --reembed-all to import documents only and re-embed."
             )
-        native_dim = _KNOWN_NATIVE_DIMENSIONS.get(active.model.strip().lower())
-        if active.truncate_dim is not None:
-            if native_dim is not None and active.truncate_dim > native_dim:
-                raise ValueError(
-                    f"Configured truncate_dim ({active.truncate_dim}) exceeds native dimension "
-                    f"({native_dim}) for {active.model!r}. "
-                    "Use --reembed-all to import documents only and re-embed."
-                )
-            if active.truncate_dim != chroma_dim:
-                raise ValueError(
-                    f"Chroma vector dimension ({chroma_dim}) differs from configured truncate_dim "
-                    f"({active.truncate_dim}). Use --reembed-all to import documents only and re-embed."
-                )
-        elif native_dim is not None and chroma_dim != native_dim:
+        expected = embedding_dimension(active.model, active.truncate_dim)
+        if expected is not None and chroma_dim != expected:
+            kind = "configured truncate_dim" if active.truncate_dim is not None else "native dimension"
             raise ValueError(
-                f"Chroma vector dimension ({chroma_dim}) is incompatible with {active.model!r} "
-                f"(native dimension {native_dim}). "
-                "Use --reembed-all to import documents only and re-embed."
+                f"Chroma vector dimension ({chroma_dim}) differs from {kind} {expected} "
+                f"for {active.model!r}. Use --reembed-all to import documents only and re-embed."
             )
     elif active != _LEGACY_E5_SPEC or chroma_dim != LEGACY_CHROMA_EMBEDDING_DIM:
         raise ValueError(

@@ -135,9 +135,24 @@ class TranscriptionSettings:
 DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
 LEGACY_CHROMA_EMBEDDING_MODEL = "intfloat/multilingual-e5-large"
 LEGACY_CHROMA_EMBEDDING_DIM = 1024
+_NATIVE_DIMENSIONS = {
+    "google/embeddinggemma-2": 768,
+    "qwen/qwen3-embedding-0.6b": 1024,
+    LEGACY_CHROMA_EMBEDDING_MODEL: LEGACY_CHROMA_EMBEDDING_DIM,
+}
 
 
 EmbeddingDtype = Literal["float32", "bfloat16", "auto"]
+
+
+def embedding_dimension(model: str, truncate_dim: int | None) -> int | None:
+    """Check known output sizes before importing vectors or clearing an archive."""
+    native = _NATIVE_DIMENSIONS.get(model.lower())
+    if native is not None and truncate_dim is not None and truncate_dim > native:
+        raise ValueError(
+            f"embedding.truncate_dim ({truncate_dim}) exceeds native dimension {native} for {model}"
+        )
+    return truncate_dim if truncate_dim is not None else native
 
 
 def is_e5_embedding_model(model_name: str) -> bool:
@@ -1024,6 +1039,7 @@ def parse_settings(raw: dict[str, Any], *, project_root: Path = PROJECT_ROOT) ->
     if not isinstance(model_raw, str) or not model_raw.strip():
         raise ValueError("embedding.model must be a non-empty string.")
     embedding_model_name = model_raw.strip()
+    embedding_dimension(embedding_model_name, embedding_truncate_dim)
 
     embedding = EmbeddingSettings(
         model=embedding_model_name,
