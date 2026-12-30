@@ -2,7 +2,7 @@
 
 import json
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from copy import deepcopy
 
 from shin_ai.core.group_actions import GROUP_TOOL_SCHEMAS, group_tools_for, queue_group_action
@@ -19,6 +19,7 @@ from shin_ai.utils.context_manager import (
 )
 from shin_ai.utils.learned_memory import (
     UPDATE_MEMORY_TOOL_SCHEMA,
+    count_memory_writes,
     is_eligible_author,
     stage_memory_update,
 )
@@ -250,7 +251,7 @@ async def _dispatch_tool_inner(
     *,
     analyze_image: ImageAnalyzer | None,
     image_budget: ImageBudget | None,
-    staged_memory_writes: int = 0,
+    staged_actions: Sequence[Sequence[dict]] = (),
 ) -> tuple[str, dict | None, str]:
     if tool_name == "search_web_tool":
         return await search_web_tool(args.get("query", "")), None, "ok"
@@ -278,7 +279,7 @@ async def _dispatch_tool_inner(
         )
 
     if tool_name == "update_memory":
-        return await stage_memory_update(msg, args, staged_writes=staged_memory_writes)
+        return await stage_memory_update(msg, args, staged_writes=count_memory_writes(*staged_actions))
 
     if tool_name in {"transcribe_audio", "ask_gemini_about_image"}:
         message_id = args.get("message_id")
@@ -455,7 +456,7 @@ async def dispatch_tool(
     *,
     analyze_image: ImageAnalyzer | None = None,
     image_budget: ImageBudget | None = None,
-    staged_memory_writes: int = 0,
+    staged_actions: Sequence[Sequence[dict]] = (),
 ) -> tuple[str, dict | None]:
     """Validate and dispatch a tool call independent of provider wire format."""
     if not isinstance(args, dict):
@@ -490,7 +491,7 @@ async def dispatch_tool(
             tool_context,
             analyze_image=analyze_image,
             image_budget=image_budget,
-            staged_memory_writes=staged_memory_writes,
+            staged_actions=staged_actions,
         )
     except DeferredImageAnalysis as deferred:
         deferred.started = started

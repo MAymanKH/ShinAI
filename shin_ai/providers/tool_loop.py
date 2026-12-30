@@ -5,7 +5,7 @@ import base64
 import inspect
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,7 +18,6 @@ from shin_ai.core.chat_tools import (
 from shin_ai.providers.budget import current_budget, provider_time
 from shin_ai.providers.usage import log_generation_usage
 from shin_ai.services.media import ImageBudget
-from shin_ai.utils.learned_memory import count_memory_writes
 
 
 @dataclass(slots=True)
@@ -114,13 +113,9 @@ async def run_tool_calling_chat(
 
         turn_messages = [response_message.model_dump(exclude_unset=True)]
         turn_actions = []
+        staged_actions = (conversation.pending_actions, turn_actions)
         image_parts = [] if supports_vision else None
         for tool_call in tool_calls:
-            staged_memory_writes = (
-                count_memory_writes(conversation.pending_actions, turn_actions)
-                if tool_call.function.name == "update_memory"
-                else 0
-            )
             with provider_time(local=True):
                 tool_result, pending_action = await _execute_tool_call(
                     provider_name,
@@ -128,7 +123,7 @@ async def run_tool_calling_chat(
                     tool_context,
                     image_parts=image_parts,
                     image_budget=conversation.image_budget,
-                    staged_memory_writes=staged_memory_writes,
+                    staged_actions=staged_actions,
                 )
             if pending_action is not None:
                 turn_actions.append(pending_action)
@@ -160,23 +155,15 @@ async def _execute_tool_call(
     *,
     image_parts: list[dict] | None = None,
     image_budget: ImageBudget | None = None,
-    staged_memory_writes: int = 0,
+    staged_actions: Sequence[Sequence[dict]] = (),
 ) -> tuple[str, dict | None]:
     try:
         args = json.loads(tool_call.function.arguments)
     except (TypeError, json.JSONDecodeError):
         return "Invalid tool arguments. Expected a JSON object.", None
     name = tool_call.function.name
-    if name == "update_memory":
-        return await dispatch_tool(
-            provider_name,
-            name,
-            args,
-            tool_context,
-            staged_memory_writes=staged_memory_writes,
-        )
     if image_parts is None or name != "ask_gemini_about_image":
-        return await dispatch_tool(provider_name, name, args, tool_context)
+        return await dispatch_tool(provider_name, name, args, tool_context, staged_actions=staged_actions)
 
     async def attach_images(question: str, images: list[dict]) -> str:
         for image in images:
@@ -195,4 +182,5 @@ async def _execute_tool_call(
         tool_context,
         analyze_image=attach_images,
         image_budget=image_budget or ImageBudget(inline_only=True),
+        staged_actions=staged_actions,
     )

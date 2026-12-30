@@ -236,7 +236,7 @@ def test_openai_provider_slow_tool_does_not_trip_attempt_timeout(monkeypatch):
 
     now = 0.0
 
-    async def slow_dispatch(_provider, tool_name, _args, _context):
+    async def slow_dispatch(_provider, tool_name, _args, _context, **_kwargs):
         nonlocal now
         assert tool_name == "transcribe_audio"
         assert not semaphore.locked()
