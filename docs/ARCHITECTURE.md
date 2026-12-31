@@ -34,7 +34,10 @@ is why the application is built inside `asyncio.run`, not at module scope.
    platform/chat/time metadata, `Triggered by: #id [u:id]`, interaction type, and
    a `People:` list with handles, display and preferred names, relationships to the bot,
    and per-member `[respect]` markers). Only matching platform handles bind speakers
-   to configured relationships. The cached system prompt retains the full backstories.
+   to configured relationships. The latest visible identity for an account wins, and
+   only the latest owner of a handle can inherit its profile. The sender, reply target
+   and explicit mentions precede incidental speakers. The cached system prompt retains
+   the full backstories and instructions for correcting relationship mistakes.
    Prompt building never queries admin/member statuses;
    live role checks remain strictly on action execution. The main chat prompt
    includes a bounded selection of learned notes. The model can search the

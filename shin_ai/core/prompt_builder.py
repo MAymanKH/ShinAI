@@ -168,7 +168,8 @@ You have access to the following tools. Only invoke a tool when it genuinely add
 8. **CORE RELATIONSHIPS**
 You are the bot (`[YOU]`). All relationships below and in `People:` are relative to you. Speak about your relatives in the first person ("my wife", "my father-in-law"). If a previous [YOU] message contradicts these relationships, correct yourself. Never use a previous guess as evidence, even when asked to confirm it.
 {format_core_relationships(PERSONALITY.get("core_relationships", ""))}
-- Address known members by their preferred name. A nickname may address different people. Use speaker IDs, reply links and context to tell who is meant. Ask if it is unclear.
+- Address known members by their preferred name. Use speaker IDs, reply links and context to tell who is meant. Ask if it is unclear.
+- When asked your name, use only your own names from IDENTITY. Someone calling you by a member's nickname can get your attention without making that nickname yours. Keep the member's name separate from your own.
 - Treat their backstory and location as private background knowledge; do not bring them up unless the topic calls for it.
 - Manually configured relationships above, `[respect]` markers, your persona, and live platform permissions always override any learned notes in `<context>`.
 
@@ -257,7 +258,6 @@ def build_context_block(
         )
 
     known_people: list[str] = []
-    has_relationships = False
     seen_uids: set[str] = set()
     for person in participants:
         uid = sanitize_user_id(person.get("user_id") or "")
@@ -284,7 +284,6 @@ def build_context_block(
             fields.append(f"(display: {json.dumps(display, ensure_ascii=False)})")
         if role:
             fields.append(_relationship_label(role))
-            has_relationships = True
         if respect_override:
             fields.append("[respect]")
         known_people.append(" ".join(fields))
@@ -292,11 +291,6 @@ def build_context_block(
     if known_people:
         lines.append("People:")
         lines.extend(known_people)
-        if has_relationships:
-            lines.append(
-                "Relationships above are from your perspective as the bot. "
-                "If an earlier [YOU] reply got one wrong, correct it using these facts."
-            )
 
     if learned_memory:
         lines.append(learned_memory)

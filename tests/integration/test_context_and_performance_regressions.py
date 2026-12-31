@@ -657,7 +657,8 @@ def test_relationships_stay_with_the_bot_when_the_creator_asks_about_another_spe
         in context
     )
     assert "Private detail" not in context
-    assert "Relationships above are from your perspective as the bot" in context
+    assert "correct" not in context
+    assert "correct yourself" in prompt_builder.get_static_system_prompt()
     static = prompt_builder.format_core_relationships(members)
     assert "Private detail" in static
     assert "relationship to bot: Father-in-law and creator of the bot's wife" in static

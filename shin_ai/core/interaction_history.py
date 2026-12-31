@@ -347,38 +347,95 @@ def collect_context_participants(
     unavailable_ids: set[str] | frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     """Select only relevant <context> participants: trigger, reply target, mentioned, and known members."""
-    people: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    # Resolve the latest identity before choosing whose row gets priority. An old
+    # reply target can still be relevant after its author changes or drops a handle.
+    speakers: dict[str, UnifiedUser] = {}
+    owners: dict[str, str] = {}
 
-    def _add_record(
-        raw_uid: Any,
-        *,
-        username: str,
-        display_name: str,
-        is_bot: bool,
-        require_known: bool,
-    ) -> None:
-        if is_bot or raw_uid in (None, ""):
-            return
-        uid = compact_user_id(raw_uid)
-        if not uid or uid in seen:
-            return
-        uid_local = user_id_local_part(raw_uid)
-        raw_username = (username or "").strip().lstrip("@")
-        lookup_username = participant_handle(raw_username, raw_uid)
-        clean_username = "" if raw_username in {uid, uid_local} else raw_username
-        member = resolve_member(username=lookup_username or None, platform=msg.platform) or {}
+    def handle(user: UnifiedUser) -> str:
+        username = (user.username or "").strip().lstrip("@")
+        return participant_handle(username, user.id).casefold()
+
+    def observe(user: UnifiedUser) -> str:
+        uid = compact_user_id(user.id)
+        previous = speakers.get(uid)
+        if previous and owners.get(old := handle(previous)) == uid:
+            del owners[old]
+        speakers[uid] = user
+        if current := handle(user):
+            owners[current] = uid
+        return uid
+
+    excluded = frozenset(deleted_ids) | frozenset(unavailable_ids)
+    parent_id = reply_parent_id(msg)
+    parent_key = str(parent_id) if parent_id is not None else None
+    parent_uid = None
+    if not rendered_entries:
+        inline = valid_reply_parent(msg, deleted_ids=excluded)
+        if inline and inline.from_user:
+            parent_uid = observe(inline.from_user)
+
+    mentioned = [
+        entity.user
+        for entity in (*msg.entities, *msg.caption_entities)
+        if entity.type in {"MENTION", "TEXT_MENTION"} and entity.user is not None
+    ]
+    live = [*mentioned, msg.from_user] if msg.from_user else mentioned.copy()
+    # Rendered entries are chronological and can extend past the trigger.
+    # With only a reply chain, the nearest ancestor is first.
+    for entry in rendered_entries or reversed(ancestors):
+        mid = str(entry.get("msg_id"))
+        if mid == str(msg.id):
+            for user in live:
+                observe(user)
+            live.clear()
+            continue
+        raw_uid = entry.get("user_id")
+        if mid in excluded or raw_uid in (None, ""):
+            continue
+        uid = observe(
+            UnifiedUser(
+                id=raw_uid,
+                username=entry.get("username"),
+                first_name=str(entry.get("user_name") or ""),
+                is_self=bool(entry.get("is_bot")),
+            )
+        )
+        if mid == parent_key:
+            parent_uid = uid
+
+    for user in live:
+        observe(user)
+
+    sender_uid = compact_user_id(msg.from_user.id) if msg.from_user else None
+    mention_ids = [compact_user_id(user.id) for user in mentioned]
+    for token in mentioned_users(msg):
+        if token.startswith("@") and (owner := owners.get(token[1:].casefold())):
+            mention_ids.append(owner)
+
+    priority = dict.fromkeys(uid for uid in (sender_uid, parent_uid, *mention_ids) if uid)
+    people: list[dict[str, Any]] = []
+    for uid in dict.fromkeys((*priority, *speakers)):
+        user = speakers[uid]
+        if user.is_self:
+            continue
+        lookup = handle(user)
+        owns_handle = bool(lookup and owners.get(lookup) == uid)
+        member = resolve_member(username=lookup if owns_handle else None, platform=msg.platform) or {}
         preferred = member.get("preferred_name") or ""
         respect_override = member.get("respect_override") is True
         role = member.get("role") or ""
-        if require_known and not (preferred or role or respect_override):
-            return
-        seen.add(uid)
+        if uid not in priority and not (preferred or role or respect_override):
+            continue
+
+        uid_local = user_id_local_part(user.id)
+        username = (user.username or "").strip().lstrip("@")
         person: dict[str, Any] = {
             "user_id": uid,
-            "username": clean_username,
+            "username": username if owns_handle and username not in {uid, uid_local} else "",
             "preferred_name": preferred,
         }
+        display_name = user.full_name
         if member and display_name and display_name not in {preferred, uid, uid_local}:
             person["display_name"] = display_name
         if role:
@@ -386,70 +443,4 @@ def collect_context_participants(
         if respect_override:
             person["respect_override"] = True
         people.append(person)
-
-    def _add_user(user: UnifiedUser | None, *, require_known: bool = False) -> None:
-        if user is None:
-            return
-        _add_record(
-            user.id,
-            username=(user.username or "").strip(),
-            display_name=user.full_name,
-            is_bot=bool(user.is_self),
-            require_known=require_known,
-        )
-
-    # 1. Trigger sender.
-    _add_user(msg.from_user)
-
-    rendered_ids = {str(entry["msg_id"]) for entry in rendered_entries if entry.get("msg_id") is not None}
-    visible_ancestors = (
-        [anc for anc in ancestors if anc.get("msg_id") is not None and str(anc["msg_id"]) in rendered_ids]
-        if rendered_ids
-        else list(ancestors)
-    )
-
-    # 2. Direct reply target (unless confirmed deleted, unavailable, or dropped from transcript).
-    excluded_ids = frozenset(deleted_ids) | frozenset(unavailable_ids)
-    direct_parent_id = reply_parent_id(msg)
-    direct_parent_key = str(direct_parent_id) if direct_parent_id is not None else None
-    parent_excluded = direct_parent_key is not None and direct_parent_key in excluded_ids
-    parent_visible = not rendered_ids or (direct_parent_key is not None and direct_parent_key in rendered_ids)
-    if not parent_excluded and parent_visible:
-        if visible_ancestors and (
-            direct_parent_key is None or str(visible_ancestors[0].get("msg_id")) == direct_parent_key
-        ):
-            direct = visible_ancestors[0]
-            _add_record(
-                direct.get("user_id"),
-                username=str(direct.get("username") or ""),
-                display_name=str(direct.get("user_name") or ""),
-                is_bot=bool(direct.get("is_bot")),
-                require_known=False,
-            )
-        else:
-            inline_parent = valid_reply_parent(msg, deleted_ids=excluded_ids)
-            if inline_parent is not None:
-                _add_user(inline_parent.from_user)
-
-    # 3. Users directly mentioned in the triggering message.
-    for ent in msg.entities + msg.caption_entities:
-        if ent.type in {"MENTION", "TEXT_MENTION"} and ent.user is not None:
-            _add_user(ent.user)
-    mentioned_handles = {
-        token.lstrip("@").casefold() for token in mentioned_users(msg) if token.startswith("@")
-    }
-
-    # 4. Handle-mentioned speakers or known core-relationship members in visible ancestors / transcript.
-    for entry in (*visible_ancestors, *rendered_entries):
-        entry_uname = str(entry.get("username") or "").strip().lstrip("@")
-        entry_lookup = participant_handle(entry_uname, entry.get("user_id") or "")
-        is_mentioned_handle = bool(entry_lookup and entry_lookup.casefold() in mentioned_handles)
-        _add_record(
-            entry.get("user_id"),
-            username=entry_uname,
-            display_name=str(entry.get("user_name") or ""),
-            is_bot=bool(entry.get("is_bot")),
-            require_known=not is_mentioned_handle,
-        )
-
     return people

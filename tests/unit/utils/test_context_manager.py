@@ -1267,6 +1267,102 @@ def test_whatsapp_preferred_name_lookup_and_lid_handle_suppression(monkeypatch) 
     ]
 
 
+@pytest.mark.parametrize("new_handle", ["renamed", None])
+def test_old_reply_target_uses_latest_handle_even_when_no_longer_known(monkeypatch, new_handle):
+    from shin_ai.core.interaction_history import collect_context_participants
+    from shin_ai.services import social
+
+    monkeypatch.setattr(
+        social,
+        "MEMBERS",
+        {"creator": {"telegram_username": "creator", "role": "Father", "respect_override": True}},
+    )
+    chat = UnifiedChat(1, "Group", "GROUP")
+    parent = UnifiedMessage("telegram", 1, chat, UnifiedUser(10, "Creator", "Old", False))
+    current = UnifiedMessage("telegram", 2, chat, UnifiedUser(10, new_handle, "Current", False))
+    trigger = UnifiedMessage(
+        "telegram", 3, chat, UnifiedUser(20, "asker", "Sam", False), reply_to_message=parent
+    )
+    entries = [context_manager.build_message_entry(msg) for msg in (parent, current, trigger)]
+    people = collect_context_participants(trigger, ancestors=entries[:1], rendered_entries=entries)
+    assert [p["user_id"] for p in people] == ["20", "10"]
+    assert people[1]["username"] == (new_handle or "")
+    assert "role" not in people[1] and "respect_override" not in people[1]
+
+
+def test_reassigned_handle_belongs_only_to_latest_visible_account(monkeypatch):
+    from shin_ai.core.interaction_history import collect_context_participants
+    from shin_ai.services import social
+
+    monkeypatch.setattr(
+        social,
+        "MEMBERS",
+        {"creator": {"telegram_username": "creator", "role": "Father", "respect_override": True}},
+    )
+    entries = [
+        {**_entry(1), "user_id": 10, "username": "Creator", "user_name": "Old"},
+        {**_entry(2), "user_id": 11, "username": "creator", "user_name": "New"},
+    ]
+    msg = UnifiedMessage(
+        "telegram", 3, UnifiedChat(1, "Group", "GROUP"), UnifiedUser(20, "asker", "Sam", False)
+    )
+    people = collect_context_participants(msg, rendered_entries=entries)
+    assert [p["user_id"] for p in people if p.get("role")] == ["11"]
+    assert [p["display_name"] for p in people if p.get("respect_override")] == ["New"]
+
+    msg.entities = [UnifiedMessageEntity("TEXT_MENTION", 0, 3, UnifiedUser(12, "CREATOR", "Live", False))]
+    people = collect_context_participants(msg, rendered_entries=entries)
+    assert [p["user_id"] for p in people if p.get("role")] == ["12"]
+    assert [p["display_name"] for p in people if p.get("respect_override")] == ["Live"]
+
+
+def test_newer_message_can_supersede_trigger_identity(monkeypatch):
+    from shin_ai.core.interaction_history import collect_context_participants
+    from shin_ai.services import social
+
+    monkeypatch.setattr(social, "MEMBERS", {"old": {"telegram_username": "old", "role": "Friend"}})
+    msg = UnifiedMessage(
+        "telegram", 1, UnifiedChat(1, "Group", "GROUP"), UnifiedUser(10, "old", "Alex", False)
+    )
+    entries = [context_manager.build_message_entry(msg), {**_entry(2), "username": "current"}]
+    people = collect_context_participants(msg, rendered_entries=entries)
+    assert people[0]["username"] == "current"
+    assert "role" not in people[0]
+
+
+def test_handle_mentions_take_priority_over_incidental_known_speakers(monkeypatch):
+    from shin_ai.core.interaction_history import collect_context_participants
+    from shin_ai.core.prompt_builder import build_context_block
+    from shin_ai.services import social
+
+    members = {f"person{i}": {"telegram_username": f"person{i}", "role": "Friend"} for i in range(1, 15)}
+    monkeypatch.setattr(social, "MEMBERS", members)
+    entries = [{**_entry(i), "user_id": i, "username": name} for i, name in enumerate(members, 1)]
+    msg = UnifiedMessage(
+        "telegram",
+        15,
+        UnifiedChat(1, "Group", "GROUP"),
+        UnifiedUser(20, "asker", "Sam", False),
+        text="Who is @Person12?",
+        entities=[UnifiedMessageEntity("MENTION", 7, 9)],
+    )
+    people = collect_context_participants(msg, rendered_entries=entries)
+    context = build_context_block(
+        platform_name="telegram",
+        chat_type="GROUP",
+        chat_title=None,
+        chat_id=1,
+        msg_id=15,
+        interaction_type="DIRECT",
+        participants=people,
+    )
+    rows = [line for line in context.splitlines() if line.startswith("- [u:")]
+    assert len(rows) == 12
+    assert rows[0].startswith("- [u:20] @asker")
+    assert rows[1].startswith("- [u:12] @person12 ")
+    assert "relationship to bot: Friend" in rows[1]
+
+
 def test_context_keeps_respect_markers_in_busy_chats() -> None:
     from shin_ai.core.prompt_builder import build_context_block
 
