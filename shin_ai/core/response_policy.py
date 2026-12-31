@@ -29,7 +29,7 @@ _REPLY_TO_TAG_PATTERN = re.compile(
     r"\[\s*REPLY\s*(?:[_-]\s*|\s+)?TO\s*[:=]\s*([^\[\]]{0,256})\]"
     r"|\[\s*REPLY\s*_\s*TO\s+(#?[A-Za-z0-9_-]{1,128})\s*\]"
     r"|\[?\s*REPLY\s*_\s*TO\s*[:=]\s*(#?[A-Za-z0-9_-]+)\]?"
-    r")\s*,?(?:\*\*|`)*\s*[:.\-]*[ \t]*\n?",
+    r")(?:\s*,)?(?:\*\*|`)*\s*[:.\-]*[ \t]*\n?",
     re.IGNORECASE,
 )
 _LINE_START_REPLY_TO_SPLIT = re.compile(
@@ -127,9 +127,20 @@ _LEAKED_ACTION_TAG_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:\*\*|`)*\[\s*(?:action\s+queued|respect|you|u\s*:\s*-?\d+(?:@lid)?)\s*\](?:\*\*|`)*",
+        r"(?:\*\*|`)*\[\s*action\s+queued\s*\](?:\*\*|`)*",
         re.IGNORECASE,
     ),
+)
+# Exclude indexing expressions and Markdown link labels. IDs may wrap mid-token.
+_TRANSCRIPT_MARKER = re.compile(
+    r"(?<![\w\\])(?:\*\*)?\[\s*(?:respect|you|u\s*:\s*[\w@.+:-](?:\s*[\w@.+:-]){0,79})\s*\]"
+    r"(?!\(|\[(?!\s*(?:respect|you|u\s*:)))"
+    r"(?:[ \t]*[:：])?(?:\*\*(?!\w))?(?:[ \t]*[:：])?",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_TOKEN = re.compile(
+    r"(?P<ticks>`{1,2})(?P<code>[^`\n]+)(?P=ticks)(?:[ \t]*[:：])?|" + _TRANSCRIPT_MARKER.pattern,
+    re.IGNORECASE,
 )
 _CLOSING_PUNCTUATION = frozenset(".,!?;:،؛)]}")
 _FENCED_CODE_BLOCK_PATTERN = re.compile(r"(```[\s\S]*?```)")
@@ -351,14 +362,39 @@ def unwrap_backticked_mentions(text: str) -> str:
 
 
 def _strip_leaked_action_tags(text: str) -> tuple[str, int]:
-    cleaned = text
-    total_stripped = 0
+    cleaned, total_stripped = _strip_transcript_markers(text)
     for pattern in _LEAKED_ACTION_TAG_PATTERNS:
         cleaned, stripped = _strip_pattern(cleaned, pattern)
         total_stripped += stripped
         if not cleaned:
             break
     return cleaned, total_stripped
+
+
+def _strip_transcript_markers(text: str) -> tuple[str, int]:
+    if "[" not in text or not _TRANSCRIPT_MARKER.search(text):
+        return text, 0
+
+    spans: list[tuple[int, int]] = []
+
+    def scan_prose(start: int, end: int) -> None:
+        for match in _TRANSCRIPT_TOKEN.finditer(text, start, end):
+            if match["code"] is None or not _TRANSCRIPT_MARKER.sub("", match["code"]).strip():
+                spans.append(match.span())
+
+    cursor = 0
+    for start, body_start, body_end, end in _find_fenced_blocks(text):
+        scan_prose(cursor, start)
+        # Keep literal brackets in examples, but discard a fence containing only metadata.
+        body = text[body_start:body_end]
+        if body.strip() and not _TRANSCRIPT_MARKER.sub("", body).strip():
+            spans.append((start, end))
+        cursor = end
+    scan_prose(cursor, len(text))
+    cleaned, count = _strip_spans(text, spans)
+    if count and not cleaned.strip(" \t\r\n.:：،"):
+        return "", count
+    return cleaned, count
 
 
 def _find_leaked_memory_call_spans(text: str) -> list[tuple[int, int]]:
@@ -499,44 +535,39 @@ def _strip_spans(text: str, spans: Sequence[tuple[int, int]]) -> tuple[str, int]
     if not spans:
         return text, 0
 
+    # Only normalize the seam left by a removed token. Reformatting the entire
+    # reply here would also change indentation, string literals and blank lines.
     parts: list[str] = []
     cursor = 0
+    groups: list[tuple[int, int]] = []
     for start, end in _expand_emptied_fences(text, spans):
+        if groups and not text[groups[-1][1] : start].strip(" \t"):
+            groups[-1] = (groups[-1][0], end)
+        else:
+            groups.append((start, end))
+
+    for start, end in groups:
         before = text[cursor:start]
-        after = text[end:]
-
-        line_prefix = ("".join(parts) + before).rstrip(" \t")
-        after_trimmed = after.lstrip(" \t")
-        at_line_start = not line_prefix or line_prefix.endswith("\n")
-        at_line_end = not after_trimmed or after_trimmed.startswith(("\n", "\r\n"))
-
-        if at_line_start and at_line_end:
-            parts.append(before.rstrip(" \t"))
-            trailing_spaces = len(after) - len(after_trimmed)
-            newline_len = (
-                2 if after_trimmed.startswith("\r\n") else (1 if after_trimmed.startswith("\n") else 0)
-            )
-            cursor = end + trailing_spaces + newline_len
-            continue
-
-        parts.append(before)
-        prev_char = text[start - 1] if start > 0 else ""
-        next_char = text[end] if end < len(text) else ""
-        if (
-            prev_char
-            and next_char
-            and not prev_char.isspace()
-            and not next_char.isspace()
-            and next_char not in _CLOSING_PUNCTUATION
-        ):
-            parts.append(" ")
+        left = before.rstrip(" \t")
+        if left:
+            parts.append(left)
         cursor = end
+        while cursor < len(text) and text[cursor] in " \t":
+            cursor += 1
+        prev = parts[-1][-1] if parts else ""
+        following = text[cursor : cursor + 1]
+        if not prev or prev == "\n":
+            if text.startswith("\r\n", cursor):
+                cursor += 2
+            elif following == "\n":
+                cursor += 1
+            elif indent := before[len(left) :]:
+                parts.append(indent)
+        elif following and not following.isspace() and following not in _CLOSING_PUNCTUATION:
+            parts.append(" ")
 
     parts.append(text[cursor:])
-    combined = "".join(parts)
-    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in combined.splitlines()]
-    cleaned = "\n".join(lines).strip()
-    return re.sub(r"\n{3,}", "\n\n", cleaned), len(spans)
+    return "".join(parts).strip(), len(spans)
 
 
 def is_trivial_message(msg: UnifiedMessage) -> bool:

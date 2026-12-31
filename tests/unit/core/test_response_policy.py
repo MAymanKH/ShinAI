@@ -41,6 +41,53 @@ def test_speaker_markers_are_not_delivered_as_mentions() -> None:
     assert has_provider_reply("<@123456>", [])
 
 
+def test_transcript_prefixes_and_wrapped_ids_do_not_count_as_replies() -> None:
+    for prefix in (
+        "[YOU] [u:42]:",
+        "[YOU]:",
+        "**[YOU] [u:42]:**",
+        "`[YOU] [u:42]:`",
+        "[u:unknown]",
+        "[u:self]",
+        "[u:1234\n5678@lid]",
+        "[u: -100 234 567]",
+        "**[YOU]** ``[u:12 34]``:",
+        "[respect] [u:1234@lid]：",
+    ):
+        assert not has_provider_reply(prefix, []), prefix
+        assert not has_provider_reply(prefix, [{"type": "memory_update"}]), prefix
+        assert parse_model_response(prefix, has_actions=False).messages == (), prefix
+        decision = parse_model_response(f"[REPLY_TO:10] {prefix} أهلا", has_actions=False)
+        assert decision.messages == (("أهلا", "10"),), prefix
+    assert has_provider_reply("[YOU]:", [{"type": "reaction"}])
+    assert not has_provider_reply("```\n[YOU] [u:42]:\n```", [])
+    assert not has_provider_reply("[u:unknown].", [])
+    assert parse_model_response("first [YOU] [u:42]:\nsecond", has_actions=False).messages == (
+        ("first\nsecond", None),
+    )
+
+
+def test_speaker_filter_preserves_code_links_and_unrelated_whitespace() -> None:
+    code = '```python\nif enabled:\n    print(scores[you], items[u:10], "[YOU]")\n```'
+    for text in (
+        code,
+        '~~~python\nnames = [you]\nif names:\n    print("[respect]")\n~~~',
+        "return scores[you] + items[u:10]",
+        "Use `names = [you]` or `items[u:10]`",
+        "Use `[you] = [1]` and `[respect] = values`",
+        "See [you][reference] and [respect][docs]",
+        "See [You](https://example.com) and [respect](https://example.org)",
+        "one  two\n\n\n    three",
+    ):
+        assert parse_model_response(text, has_actions=False).messages == ((text, None),)
+        decision = parse_model_response(f"[respect]\n{text}", has_actions=False)
+        assert decision.messages == ((text, None),), text
+        assert decision.stripped_leaked_tags == 1
+    decision = parse_model_response(f"first [YOU] part\n{code}\n[respect] hello", has_actions=False)
+    assert decision.messages == ((f"first part\n{code}\nhello", None),)
+    assert decision.stripped_leaked_tags == 2
+
+
 def test_pure_skip_variants_never_become_visible_text() -> None:
     for answer in ("[SKIP]", "[skip].", "`[skip]`.", "SKIP"):
         decision = parse_model_response(answer, has_actions=False)
