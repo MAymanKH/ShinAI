@@ -314,6 +314,15 @@ to inspect a copy or a database from a different instance. The tracker stores
 request metadata and outcomes. Message text, attachments, prompts, and provider
 responses are excluded.
 
+For a live incident, ask the operator for the affected request from the bot
+host. To share its status without chat or message IDs, select only these fields
+before copying the output. Replace the example request ID with the affected one.
+
+```bash
+python -m shin_ai.services.request_tracker --id 7f4ab229d1 |
+  jq -c '{request_id, platform, started_at, updated_at, status}'
+```
+
 ## Logs
 
 With `logging.debug: false`, logs retain the main operational trail: lifecycle,
@@ -356,6 +365,15 @@ logging message text. Filter JSON logs by request ID with this command.
 
 ```bash
 jq -c 'select(.request_id == "7f4ab229d1")' shinai_bot.log
+```
+
+For a shareable event timeline, omit the message, exception, and raw identifiers.
+Selecting fields also avoids exposing names and conversation text that a numeric
+ID replacement would miss.
+
+```bash
+jq -c 'select(.request_id == "7f4ab229d1") |
+  {timestamp, request_id, platform, event, provider: .fields.provider, model: .fields.model, tool: .fields.tool}' shinai_bot.log
 ```
 
 The console remains text in either file format. Use a new log path when changing
