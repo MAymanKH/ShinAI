@@ -25,9 +25,9 @@ def _message(text: str | None = None, *, sticker: bool = False) -> UnifiedMessag
 
 def test_respect_marker_is_private_even_in_multipart_replies() -> None:
     decision = parse_model_response(
-        "[REPLY_TO:42] ده تماتم أبو مراتي---[respect] يا باشمهندس", has_actions=True
+        "[REPLY_TO:42] ده صقر مدرب الفريق---[respect] أهلا يا كابتن", has_actions=True
     )
-    assert decision.messages == (("ده تماتم أبو مراتي", "42"), ("يا باشمهندس", None))
+    assert decision.messages == (("ده صقر مدرب الفريق", "42"), ("أهلا يا كابتن", None))
     assert decision.stripped_leaked_tags == 1
     assert not has_provider_reply("**[ RESPECT ]**", [])
     assert parse_model_response("I respect [Sam]", has_actions=False).messages == (("I respect [Sam]", None),)
@@ -286,15 +286,13 @@ def test_normal_chat_text_and_brackets_are_not_falsely_stripped() -> None:
 
 def test_backticked_mentions_are_unwrapped_without_touching_code_blocks() -> None:
     tg = parse_model_response(
-        "من ساعة ما اتولدنا يا برعي، الأجهزة بتهتم بصحتها برضه ولا إيه يا بابا `@MAymanKH`",
+        "التمرين بكرة الساعة كام يا كابتن `@RamiTest`",
         has_actions=False,
     )
-    assert tg.messages == (
-        ("من ساعة ما اتولدنا يا برعي، الأجهزة بتهتم بصحتها برضه ولا إيه يا بابا @MAymanKH", None),
-    )
+    assert tg.messages == (("التمرين بكرة الساعة كام يا كابتن @RamiTest", None),)
 
     for raw, expected in (
-        ("hey ``@MAymanKH``", "hey @MAymanKH"),
+        ("hey ``@RamiTest``", "hey @RamiTest"),
         ("ping `<@1081351186>` and `<@!1081351186>`", "ping <@1081351186> and <@!1081351186>"),
         ("ping `@201234567890` and `@Nora`", "ping @201234567890 and @Nora"),
         ("ping `@45776516415716@lid`", "ping @45776516415716@lid"),
@@ -302,8 +300,8 @@ def test_backticked_mentions_are_unwrapped_without_touching_code_blocks() -> Non
         ('use `@app.route("/")` here', 'use `@app.route("/")` here'),
         ("mail `user@example.com`", "mail `user@example.com`"),
         (
-            "```python\n@dataclass\nclass A:\n    pass\n```\nhey `@MAymanKH`",
-            "```python\n@dataclass\nclass A:\n    pass\n```\nhey @MAymanKH",
+            "```python\n@dataclass\nclass A:\n    pass\n```\nhey `@RamiTest`",
+            "```python\n@dataclass\nclass A:\n    pass\n```\nhey @RamiTest",
         ),
     ):
         decision = parse_model_response(raw, has_actions=False)

@@ -420,17 +420,17 @@ def test_reply_chain_handles_cycles_cross_chat_spoofs_and_logs_metrics(monkeypat
     assert built[-1].event_fields["remote_lookups"] == 2
 
 
-def test_arabic_bot_trigger_distinguishes_wife_bot_and_preserves_full_names() -> None:
-    chat = UnifiedChat(1, "Giga Chat", "GROUP")
+def test_arabic_bot_trigger_matches_whole_words_and_preserves_full_names() -> None:
+    chat = UnifiedChat(1, "Test Group", "GROUP")
     user = UnifiedUser(5, "sam", "Sam", False, last_name="Rivera")
     assert user.full_name == "Sam Rivera"
 
-    wife_msg = UnifiedMessage("telegram", 1, chat, user, text="يالبوتة عاملة ايه")
-    shin_msg = UnifiedMessage("telegram", 2, chat, user, text="يالبوت عامل ايه")
+    partial_match = UnifiedMessage("telegram", 1, chat, user, text="يالبوتة عاملة ايه")
+    exact_match = UnifiedMessage("telegram", 2, chat, user, text="يالبوت عامل ايه")
     both_msg = UnifiedMessage("telegram", 3, chat, user, text="يالبوت قول ليالبوتة")
 
-    assert handler._direct_trigger(wife_msg) is None
-    assert handler._direct_trigger(shin_msg) == "mention"
+    assert handler._direct_trigger(partial_match) is None
+    assert handler._direct_trigger(exact_match) == "mention"
     assert handler._direct_trigger(both_msg) == "mention"
 
     # Caption mentions with Telegram MENTION entities also resolve cleanly.

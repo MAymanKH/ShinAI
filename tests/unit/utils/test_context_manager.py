@@ -1205,10 +1205,10 @@ def test_live_display_name_cannot_spoof_username_or_core_relationships(monkeypat
     matches = context_manager.search_chat_history(msg2, "hello", messages=stored)
     assert matches[0]["sender"] == "Troll (@creator_handle)"
 
-    for handle in (None, "unrelated", "creator", "ayman"):
-        msg.from_user = UnifiedUser(500, handle, "Ayman", False)
+    for handle in (None, "unrelated", "creator", "rami"):
+        msg.from_user = UnifiedUser(500, handle, "Rami", False)
         assert collect_context_participants(msg)[0]["preferred_name"] == ""
-    msg.from_user = UnifiedUser(500, "creator_handle", "Ayman", False)
+    msg.from_user = UnifiedUser(500, "creator_handle", "Rami", False)
     assert collect_context_participants(msg)[0]["preferred_name"] == "Boss"
     msg.platform = "discord"
     assert collect_context_participants(msg)[0]["preferred_name"] == ""
@@ -1275,10 +1275,10 @@ def test_old_reply_target_uses_latest_handle_even_when_no_longer_known(monkeypat
     monkeypatch.setattr(
         social,
         "MEMBERS",
-        {"creator": {"telegram_username": "creator", "role": "Father", "respect_override": True}},
+        {"coach": {"telegram_username": "coach", "role": "Coach", "respect_override": True}},
     )
     chat = UnifiedChat(1, "Group", "GROUP")
-    parent = UnifiedMessage("telegram", 1, chat, UnifiedUser(10, "Creator", "Old", False))
+    parent = UnifiedMessage("telegram", 1, chat, UnifiedUser(10, "Coach", "Old", False))
     current = UnifiedMessage("telegram", 2, chat, UnifiedUser(10, new_handle, "Current", False))
     trigger = UnifiedMessage(
         "telegram", 3, chat, UnifiedUser(20, "asker", "Sam", False), reply_to_message=parent
@@ -1297,11 +1297,11 @@ def test_reassigned_handle_belongs_only_to_latest_visible_account(monkeypatch):
     monkeypatch.setattr(
         social,
         "MEMBERS",
-        {"creator": {"telegram_username": "creator", "role": "Father", "respect_override": True}},
+        {"coach": {"telegram_username": "coach", "role": "Coach", "respect_override": True}},
     )
     entries = [
-        {**_entry(1), "user_id": 10, "username": "Creator", "user_name": "Old"},
-        {**_entry(2), "user_id": 11, "username": "creator", "user_name": "New"},
+        {**_entry(1), "user_id": 10, "username": "Coach", "user_name": "Old"},
+        {**_entry(2), "user_id": 11, "username": "coach", "user_name": "New"},
     ]
     msg = UnifiedMessage(
         "telegram", 3, UnifiedChat(1, "Group", "GROUP"), UnifiedUser(20, "asker", "Sam", False)
@@ -1310,7 +1310,7 @@ def test_reassigned_handle_belongs_only_to_latest_visible_account(monkeypatch):
     assert [p["user_id"] for p in people if p.get("role")] == ["11"]
     assert [p["display_name"] for p in people if p.get("respect_override")] == ["New"]
 
-    msg.entities = [UnifiedMessageEntity("TEXT_MENTION", 0, 3, UnifiedUser(12, "CREATOR", "Live", False))]
+    msg.entities = [UnifiedMessageEntity("TEXT_MENTION", 0, 3, UnifiedUser(12, "COACH", "Live", False))]
     people = collect_context_participants(msg, rendered_entries=entries)
     assert [p["user_id"] for p in people if p.get("role")] == ["12"]
     assert [p["display_name"] for p in people if p.get("respect_override")] == ["Live"]

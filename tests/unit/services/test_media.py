@@ -151,9 +151,9 @@ def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(
     context_manager.reset_context_buffer()
     raw_anon_photo = SimpleNamespace(
         id=98,
-        chat=SimpleNamespace(id=1, title="Giga Chat", type="ChatType.SUPERGROUP"),
+        chat=SimpleNamespace(id=1, title="Test Group", type="ChatType.SUPERGROUP"),
         from_user=None,
-        sender_chat=SimpleNamespace(id=-1001, username="gigachat", title="Giga Chat"),
+        sender_chat=SimpleNamespace(id=-1001, username="testgroup", title="Test Group"),
         text=None,
         caption=None,
         date=None,
@@ -181,7 +181,7 @@ def test_telegram_interaction_history_preserves_anonymous_sender_and_image_docs(
     rendered = transcript.render_conversation_transcript(
         history.entries, interaction_history.build_trigger_entry(trigger)
     )
-    assert "#98 Giga Chat [u:-1001] [photo]" in rendered.rendered
+    assert "#98 Test Group [u:-1001] [photo]" in rendered.rendered
     assert client.get_messages.await_count == 1
     assert "98" in history.messages_by_id
     assert history.messages_by_id["98"].from_user.is_anonymous is True

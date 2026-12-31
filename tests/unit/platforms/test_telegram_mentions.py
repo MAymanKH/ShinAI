@@ -13,10 +13,10 @@ from shin_ai.platforms.models import UnifiedUser
 from shin_ai.platforms.telegram import TelegramPlatform
 
 
-def _make_telegram_platform(*, bot_id: int = 777, bot_username: str = "shinobi7kbot"):
+def _make_telegram_platform(*, bot_id: int = 777, bot_username: str = "example42bot"):
     client = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(id=50)))
     platform = TelegramPlatform(client)
-    platform._bot_user = UnifiedUser(id=bot_id, username=bot_username, first_name="Shin", is_self=True)
+    platform._bot_user = UnifiedUser(id=bot_id, username=bot_username, first_name="Echo", is_self=True)
     return platform, client.send_message
 
 
@@ -30,7 +30,7 @@ def _tg_message(
 ):
     return SimpleNamespace(
         id=10,
-        chat=SimpleNamespace(id=-1001, title="Giga Chat", type="ChatType.SUPERGROUP", is_forum=False),
+        chat=SimpleNamespace(id=-1001, title="Test Group", type="ChatType.SUPERGROUP", is_forum=False),
         from_user=SimpleNamespace(id=42, username="ahmed", first_name="Ahmed", is_self=False, last_name=None),
         text=text,
         caption=caption,
@@ -54,25 +54,25 @@ def _tg_message(
 async def test_telegram_send_unwraps_backticked_mentions_so_markdown_keeps_real_mentions() -> None:
     platform, send_message = _make_telegram_platform()
 
-    await platform.send_message(-1001, "يا بابا `@MAymanKH`", reply_to_message_id=9)
+    await platform.send_message(-1001, "أهلا `@RamiTest`", reply_to_message_id=9)
     sent_text = send_message.await_args.args[1]
-    assert sent_text == "يا بابا @MAymanKH"
+    assert sent_text == "أهلا @RamiTest"
 
-    # Pyrogram's default parser must NOT wrap @MAymanKH in MessageEntityCode.
+    # Pyrogram's default parser must NOT wrap @RamiTest in MessageEntityCode.
     parsed = await Parser(None).parse(sent_text, None)
-    assert parsed["message"] == "يا بابا @MAymanKH"
+    assert parsed["message"] == "أهلا @RamiTest"
     assert parsed["entities"] is None
 
-    await platform.send_thread_message(-1001, 2, "cc `@MAymanKH`", 9)
-    assert send_message.await_args.args[1] == "cc @MAymanKH"
+    await platform.send_thread_message(-1001, 2, "cc `@RamiTest`", 9)
+    assert send_message.await_args.args[1] == "cc @RamiTest"
 
 
 def test_telegram_recognizes_bot_mentions_from_entities_captions_and_backticked_text() -> None:
-    platform, _ = _make_telegram_platform(bot_id=777, bot_username="shinobi7kbot")
+    platform, _ = _make_telegram_platform(bot_id=777, bot_username="example42bot")
 
     # 1. Standard MENTION entity with msg.mentioned=False (e.g. get_messages / caption / bot update).
     entity_mention = _tg_message(
-        text="hey @Shinobi7kBot check this",
+        text="hey @Example42Bot check this",
         mentioned=False,
         entities=[SimpleNamespace(type="MessageEntityType.MENTION", offset=4, length=13, user=None)],
     )
@@ -80,14 +80,14 @@ def test_telegram_recognizes_bot_mentions_from_entities_captions_and_backticked_
 
     # 2. TEXT_MENTION entity targeting the bot by user ID even when is_self is False.
     text_mention = _tg_message(
-        text="hey Shin",
+        text="hey Echo",
         mentioned=False,
         entities=[
             SimpleNamespace(
                 type="MessageEntityType.TEXT_MENTION",
                 offset=4,
                 length=4,
-                user=SimpleNamespace(id=777, username="shinobi7kbot", first_name="Shin", is_self=False),
+                user=SimpleNamespace(id=777, username="example42bot", first_name="Echo", is_self=False),
             )
         ],
     )
@@ -98,19 +98,19 @@ def test_telegram_recognizes_bot_mentions_from_entities_captions_and_backticked_
 
     # 3. Backticked mention (Telegram emits CODE instead of MENTION) and caption mention.
     backticked = _tg_message(
-        text="hey `@shinobi7kbot`",
+        text="hey `@example42bot`",
         mentioned=False,
         entities=[SimpleNamespace(type="MessageEntityType.CODE", offset=4, length=13, user=None)],
     )
     assert platform.to_unified_message(backticked).mentioned is True
 
-    caption_mention = _tg_message(caption="look @SHINOBI7KBOT", mentioned=False)
+    caption_mention = _tg_message(caption="look @EXAMPLE42BOT", mentioned=False)
     assert platform.to_unified_message(caption_mention).mentioned is True
 
     # 4. Emails and other usernames must not false-trigger.
     for unrelated in (
-        _tg_message(text="mail a@shinobi7kbot.com", mentioned=False),
-        _tg_message(text="hey @shinobi7kbot2", mentioned=False),
-        _tg_message(text="hey @MAymanKH", mentioned=False),
+        _tg_message(text="mail a@example42bot.com", mentioned=False),
+        _tg_message(text="hey @example42bot2", mentioned=False),
+        _tg_message(text="hey @RamiTest", mentioned=False),
     ):
         assert platform.to_unified_message(unrelated).mentioned is False
