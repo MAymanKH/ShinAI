@@ -41,6 +41,7 @@ async def test_search_rechecks_scope_and_scores_before_reranking(memory_archive,
         lambda: SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0]))),
     )
     result = json.loads(await memory_lookup.memory_lookup_tool(keywords="query", chat_scope=("telegram", 20)))
+    assert index.search.await_args.args[2] == 20
     assert [row["text"] for row in result["results"]] == ["best"]
 
 
@@ -172,20 +173,23 @@ async def test_recency_can_tip_a_close_match_but_never_bypasses_relevance(
     import time
 
     now = int(time.time())
-    hits = [("older", 0.90), ("recent", recent_score)]
+    hits = [("older", 0.90), ("second", 0.899), ("third", 0.898), ("fourth", 0.897), ("recent", recent_score)]
     for key, score in hits:
         timestamp = now if key == "recent" else now - 365 * 86400
         vector = np.array([score, np.sqrt(1 - score**2)], dtype="<f4").tobytes()
         memory_archive.insert([Memory(key, key, {"timestamp": timestamp}, "", vector)])
-    index = SimpleNamespace(
-        available=True, ensure_search_collection=AsyncMock(), search=AsyncMock(return_value=hits)
-    )
+
+    async def search(query, where, limit, *, spec):
+        assert limit == 5
+        return hits[:limit]
+
+    index = SimpleNamespace(available=True, ensure_search_collection=AsyncMock(), search=search)
     embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
     monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
     monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
 
     result = json.loads(await memory_lookup.memory_lookup_tool(keywords="meetup", limit=1))
-    assert result["results"][0]["text"] == expected
+    assert [row["text"] for row in result["results"]] == [expected]
 
 
 def test_recency_bonus_ignores_unknown_and_future_dates():

@@ -256,7 +256,7 @@ async def _fetch_keyword_rows(
         raise ValueError("Query dimension differs from the memory archive")
     gate = get_settings().retrieval.lookup_max_distance
     for scope, where in scopes:
-        hits = await index.search(query, where, limit * 3, spec=archive.spec)
+        hits = await index.search(query, where, limit * 5, spec=archive.spec)
         ids = [key for key, score in hits if within_distance(score, gate)]
         if not ids:
             continue

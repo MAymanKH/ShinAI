@@ -159,8 +159,9 @@ sends only vectors, IDs and searchable fields to Qdrant over HTTP. Search result
 are checked against local filters and hydrated from the archive for reranking.
 Metadata-only lookup and analytics read SQLite directly. The dispatcher supplies
 the current platform and chat ID independently of model arguments. Topic searches
-reuse one embedding across the local and wider searches. After the similarity
-cutoff, recent exchanges get a small advantage during diversity ranking
+reuse one embedding across the local and wider searches. Each search requests
+five candidates per result from Qdrant, up to 40 candidates for eight results.
+After the similarity cutoff, recent exchanges get a small advantage during diversity ranking
 (up to 0.02 cosine units, halving every 30 days). This changes selection
 without expiring or rewriting older exchanges. Wider searches can
 return other groups, DMs and exchanges of unknown chat type. Discretion about
