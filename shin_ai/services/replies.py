@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from shin_ai.coordination.runtime import get_coordination_store
 from shin_ai.core.request_context import get_matching_interaction_history
-from shin_ai.core.transcript import sanitize_display_name, text_excerpt
+from shin_ai.core.transcript import sanitize_display_name, sanitize_single_line, text_excerpt
 from shin_ai.paths import DATA_DIR
 from shin_ai.platforms.base import PlatformAdapter
 from shin_ai.platforms.models import UnifiedMessage
@@ -572,7 +572,7 @@ def format_reply_summary(ancestors: Sequence[dict[str, Any]], *, max_chars: int 
     parent = ancestors[0]
     name = sanitize_display_name(str(parent.get("user_name") or ""), is_bot=bool(parent.get("is_bot")))
     media = parent.get("media_types") or ()
-    body = str(parent.get("text") or "").strip()
+    body = sanitize_single_line(str(parent.get("text") or ""), max_chars=0)
     if media:
         media_prefix = f"[{', '.join(str(m) for m in media)}]"
         body = f"{media_prefix} {body}".strip() if body else media_prefix

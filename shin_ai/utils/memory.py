@@ -4,6 +4,7 @@ import time
 import uuid
 from datetime import datetime
 
+from shin_ai.core.transcript import sanitize_single_line, text_excerpt
 from shin_ai.services.memory_index import wake_indexer
 from shin_ai.utils.chat_identity import normalize_chat_id
 from shin_ai.utils.db import Memory, get_archive
@@ -12,6 +13,14 @@ from shin_ai.utils.memory_lookup_filters import normalize_memory_name
 
 _RETRY_DELAYS = (0.25, 1.0)
 _SQLITE_LOCK_CODES = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+_MAX_SEARCHABLE_CONTEXT_CHARS = 400
+
+
+def _format_searchable_context(context: str) -> str:
+    cleaned = sanitize_single_line(context, max_chars=0)
+    if not cleaned:
+        return ""
+    return text_excerpt(cleaned, _MAX_SEARCHABLE_CONTEXT_CHARS)
 
 
 async def save_memory(
@@ -41,8 +50,9 @@ async def save_memory(
     speaker = display_name or username or str(user_id)
     if username and display_name and normalize_memory_name(username) != normalize_memory_name(display_name):
         speaker = f"{display_name} (@{username.lstrip('@')})"
-    if context:
-        memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}\nContext: {context}"
+    clean_context = (context or "").strip()
+    if clean_context:
+        memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}\nContext: {clean_context}"
     else:
         memory_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
 
@@ -91,9 +101,12 @@ async def save_memory(
 
     mem_id = str(uuid.uuid4())
 
-    # Only the interaction itself is embedded so shared timestamp/chat headers
-    # do not flatten vector separation; time and chat are filtered via metadata.
+    # Embed the exchange plus any bounded reply summary so reply-based exchanges stay
+    # retrievable by topic without adding shared timestamp/chat headers.
     searchable_text = f"User ({speaker}) said: {prompt}\nBot replied: {response}"
+    searchable_context = _format_searchable_context(clean_context)
+    if searchable_context:
+        searchable_text = f"{searchable_text}\nContext: {searchable_context}"
     record = Memory(mem_id, memory_text, meta, searchable_text)
     for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
         try:

@@ -176,3 +176,15 @@ def test_reply_state_is_shared_only_with_matching_credentials(
         replies._replies_revision = 0
 
     run(scenario())
+
+
+def test_format_reply_summary_collapses_multiline_and_bounds_body() -> None:
+    summary = replies.format_reply_summary(
+        [{"msg_id": 42, "user_name": "Alice", "text": "Line 1\nLine 2\t" + "x" * 500}],
+        max_chars=40,
+    )
+    assert "\n" not in summary
+    assert summary.startswith("Replying to #42 Alice: Line 1 Line 2 ")
+    assert "…" in summary
+    assert len(summary.removeprefix("Replying to #42 Alice: ")) == 40
+    assert replies.format_reply_summary([]) == ""

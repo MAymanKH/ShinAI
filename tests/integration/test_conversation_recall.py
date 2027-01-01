@@ -182,3 +182,60 @@ async def test_surrounding_matches_exact_exchange_in_busy_chat(memory_archive):
         (result,) = json.loads(response)["results"]
         assert [row["text"] for row in result["surrounding_interactions"]] == expected
         assert "rowid" not in result and "timestamp_epoch" not in result
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_save_memory_embeds_bounded_reply_context_and_preserves_plain_exchanges(memory_archive):
+    from shin_ai.services.replies import format_reply_summary
+
+    chat = UnifiedChat(20, "Dev Team", "GROUP")
+    bob = UnifiedUser(5, "bob", "Bob", False)
+    reply_summary = format_reply_summary(
+        [
+            {
+                "msg_id": 91,
+                "user_name": "Alice",
+                "text": "Let's migrate the Postgres cluster on Friday\nwith zero downtime.",
+            }
+        ]
+    )
+    reply_msg = UnifiedMessage("telegram", 92, chat, bob, text="Count me in!")
+    await save_interaction_memory(
+        "telegram", reply_msg, ["See you Friday."], [], reply_msg.text, reply_summary
+    )
+
+    plain_msg = UnifiedMessage("telegram", 93, chat, bob, text="Good morning")
+    await save_interaction_memory("telegram", plain_msg, ["Morning!"], [], plain_msg.text, "   ")
+
+    oversized_context = "Replying to #94 Alice: " + ("notes\n" * 120) + "tail-marker"
+    await memory.save_memory(
+        "telegram",
+        5,
+        "bob",
+        "Agreed",
+        "Done",
+        context=oversized_context,
+        chat_id=20,
+        chat_title="Dev Team",
+        display_name="Bob",
+    )
+
+    records = memory_archive.pending(10)
+    assert len(records) == 3
+
+    replied, plain, bounded = records
+    assert replied.passage == (
+        "User (Bob) said: Count me in!\n"
+        "Bot replied: See you Friday.\n"
+        "Context: Replying to #91 Alice: Let's migrate the Postgres cluster on Friday with zero downtime."
+    )
+    assert "Context: Replying to #91 Alice:" in replied.document
+
+    assert plain.passage == "User (Bob) said: Good morning\nBot replied: Morning!"
+    assert "\nContext:" not in plain.document
+
+    context_line = bounded.passage.splitlines()[-1]
+    assert context_line.startswith("Context: Replying to #94 Alice: ")
+    assert context_line.endswith("tail-marker")
+    assert len(context_line.removeprefix("Context: ")) <= memory._MAX_SEARCHABLE_CONTEXT_CHARS

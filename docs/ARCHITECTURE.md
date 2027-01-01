@@ -152,7 +152,9 @@ status for one attempt, and the file retains a fixed number of attempts.
 See [how to inspect local requests](OPERATIONS.md#inspect-local-requests).
 
 Long-term memory uses a dedicated SQLite archive in `utils/db.py`. Text, metadata
-and vectors stay recoverable independently of Qdrant. `services/memory_index.py`
+and vectors stay recoverable independently of Qdrant. New archive passages embed
+the exchange plus any bounded reply summary without shared timestamp or chat
+headers. `services/memory_index.py`
 sends only vectors, IDs and searchable fields to Qdrant over HTTP. Search results
 are checked against local filters and hydrated from the archive for reranking.
 Metadata-only lookup and analytics read SQLite directly. The dispatcher supplies
