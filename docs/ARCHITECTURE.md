@@ -156,9 +156,11 @@ and vectors stay recoverable independently of Qdrant. `services/memory_index.py`
 sends only vectors, IDs and searchable fields to Qdrant over HTTP. Search results
 are checked against local filters and hydrated from the archive for reranking.
 Metadata-only lookup and analytics read SQLite directly. The dispatcher supplies
-the current platform and chat ID independently of model arguments. Wider searches
-can return other groups, while private or unclassified exchanges stay in their
-original chat. The same restriction applies to neighboring exchanges.
+the current platform and chat ID independently of model arguments. Topic searches
+reuse one embedding across the local and wider searches. Wider searches can
+return other groups, DMs and exchanges of unknown chat type. Discretion about
+repeating private details is delegated to the model. Only an unavailable
+semantic index permits a labeled name or title fallback on a topic search.
 
 Learned notes share the archive database and bypass the embedding queue.
 The model uses `update_memory` during normal generation. The dispatcher

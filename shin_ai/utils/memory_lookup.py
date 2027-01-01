@@ -47,7 +47,9 @@ async def memory_lookup_tool(
     """
     started = time.monotonic()
 
-    # Validation
+    if keywords and not isinstance(keywords, str):
+        return json.dumps({"error": "keywords must be text."})
+    keywords = " ".join((keywords or "").split())
     if not any((keywords, usernames, chat_titles, platform, time_start, time_end, chat_scope)):
         return json.dumps(
             {
@@ -71,27 +73,12 @@ async def memory_lookup_tool(
         scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
         scoped_filter = _and_filters(scope_filter, base_filter)
 
-        used_cross_chat_fallback = False
+        scopes = [("current_chat" if effective_scope else "cross_chat", scoped_filter)]
+        if effective_scope and (keywords or (usernames and base_filter)):
+            scopes.append(("cross_chat_fallback", base_filter))
 
-        async def _run_lookup(active_filter: dict | None) -> list[tuple[str, dict, int]]:
-            if keywords:
-                return await _fetch_keyword_rows(
-                    keywords,
-                    active_filter,
-                    limit,
-                    fallback_metadata=bool(active_filter and (usernames or chat_titles)),
-                )
-            return await _fetch_metadata_rows(active_filter, limit) if active_filter else []
-
-        rows = await _run_lookup(scoped_filter)
-        if not rows and effective_scope and ((keywords and keywords.strip()) or (usernames and base_filter)):
-            used_cross_chat_fallback = True
-            rows = await _run_lookup(base_filter)
-
-        scope_label = (
-            "cross_chat_fallback"
-            if used_cross_chat_fallback
-            else ("current_chat" if effective_scope else "cross_chat")
+        rows, scope_label, mode = await _search_archive(
+            keywords, scopes, limit, allow_metadata_fallback=bool(base_filter and (usernames or chat_titles))
         )
         summary = build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
         active_filters = sorted(summary)
@@ -119,6 +106,8 @@ async def memory_lookup_tool(
                 surrounding_count += 1
 
         response = {"query_filters": summary, "results": results}
+        if mode == "metadata_fallback":
+            response["warning"] = "Topic search unavailable. Results match metadata only, not the keywords."
         if results:
             response["count"] = len(results)
         else:
@@ -127,7 +116,7 @@ async def memory_lookup_tool(
         duration_ms = round((time.monotonic() - started) * 1_000)
         logger.info(
             "Memory lookup finished — mode=%s scope=%s results=%d neighbors=%d chars=%d duration_ms=%d filters=%s",
-            "keywords" if keywords else "metadata_only",
+            mode,
             scope_label,
             len(results),
             surrounding_count,
@@ -137,7 +126,7 @@ async def memory_lookup_tool(
             extra={
                 "event_name": "memory.lookup",
                 "event_fields": {
-                    "mode": "keywords" if keywords else "metadata_only",
+                    "mode": mode,
                     "scope": scope_label,
                     "filters": active_filters,
                     "result_count": len(results),
@@ -180,57 +169,67 @@ def _format_surrounding_memory(doc: str, meta: dict) -> dict:
     }
 
 
+type _Rows = list[tuple[str, dict, int]]
+type _Scopes = list[tuple[str, dict | None]]
+
+
+async def _search_archive(
+    keywords: str, scopes: _Scopes, limit: int, *, allow_metadata_fallback: bool
+) -> tuple[_Rows, str, str]:
+    """Keep a topic miss distinct from an unavailable index."""
+    if keywords:
+        dimension = await asyncio.to_thread(get_archive().indexed_dimension)
+        if dimension is None and not allow_metadata_fallback:
+            return [], scopes[0][0], "keywords"
+        try:
+            if dimension is not None:
+                rows, scope = await _fetch_keyword_rows(keywords, scopes, limit, dimension)
+                return rows, scope, "keywords"
+        except Exception as error:
+            logger.warning(
+                "Semantic recall unavailable (%s)",
+                type(error).__name__,
+                extra={"event_name": "memory.search_unavailable"},
+            )
+            if not allow_metadata_fallback:
+                raise RuntimeError("Semantic memory temporarily unavailable") from None
+
+    mode = "metadata_fallback" if keywords else "metadata_only"
+    for scope, where in scopes:
+        if where:
+            rows = await asyncio.to_thread(get_archive().newest, where, limit)
+            if rows:
+                return rows, scope, mode
+    return [], scopes[-1][0], mode
+
+
 async def _fetch_keyword_rows(
-    keywords: str,
-    where_filter: dict | None,
-    limit: int,
-    *,
-    fallback_metadata: bool,
-) -> list[tuple[str, dict, int]]:
-    """Rank the best matches across the full filtered corpus."""
+    keywords: str, scopes: _Scopes, limit: int, dimension: int
+) -> tuple[_Rows, str]:
+    """Embed once, then widen the search only if no local match clears the gate."""
     import numpy as np
 
-    normalized = " ".join((keywords or "").split())
-    if not normalized:
-        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     archive = get_archive()
-    dimension = await asyncio.to_thread(archive.indexed_dimension)
-    if dimension is None:
-        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
     index = get_index()
-    try:
-        if not index.available:
-            raise ConnectionError("Qdrant retry cooldown")
-        await index.ensure_search_collection(dimension, spec=archive.spec)
-        query = (await get_embedding_service().encode_query(normalized)).tolist()
-        if len(query) != dimension:
-            raise ValueError("Query dimension differs from the memory archive")
-        gate = get_settings().retrieval.lookup_max_distance
-        hits = await index.search(query, where_filter, limit * 3, spec=archive.spec)
+    if not index.available:
+        raise ConnectionError("Qdrant retry cooldown")
+    await index.ensure_search_collection(dimension, spec=archive.spec)
+    query = (await get_embedding_service().encode_query(keywords)).tolist()
+    if len(query) != dimension:
+        raise ValueError("Query dimension differs from the memory archive")
+    gate = get_settings().retrieval.lookup_max_distance
+    for scope, where in scopes:
+        hits = await index.search(query, where, limit * 3, spec=archive.spec)
         ids = [key for key, score in hits if within_distance(score, gate)]
-        rows = await asyncio.to_thread(archive.candidates, ids, where_filter) if ids else {}
-    except Exception as error:
-        logger.warning(
-            "Semantic recall unavailable (%s)",
-            type(error).__name__,
-            exc_info=False,
-            extra={"event_name": "memory.search_unavailable"},
-        )
-        if fallback_metadata:
-            return await _fetch_metadata_rows(where_filter, limit)
-        raise RuntimeError("Semantic memory temporarily unavailable") from None
-    candidates = [rows[key] for key in ids if key in rows]
-    if not candidates:
-        return await _fetch_metadata_rows(where_filter, limit) if fallback_metadata else []
-    matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
-    selected = await select_mmr_indices_async(query, matrix, limit)
-    return sort_memory_rows_by_timestamp([candidates[i][:3] for i in selected])
-
-
-async def _fetch_metadata_rows(where_filter: dict | None, limit: int) -> list[tuple[str, dict, int]]:
-    if not where_filter:
-        return []
-    return await asyncio.to_thread(get_archive().newest, where_filter, limit)
+        if not ids:
+            continue
+        rows = await asyncio.to_thread(archive.candidates, ids, where)
+        candidates = [rows[key] for key in ids if key in rows]
+        if candidates:
+            matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
+            selected = await select_mmr_indices_async(query, matrix, limit)
+            return sort_memory_rows_by_timestamp([candidates[i][:3] for i in selected]), scope
+    return [], scopes[-1][0]
 
 
 # Tool schema (OpenAI function-calling format)

@@ -115,3 +115,36 @@ async def test_semantic_cross_chat_fallback_returns_dms_and_untyped_neighbors(me
     assert memory_index._FIELDS["chat_type"] == "keyword"
     assert memory_index._payload(_mem("a", 1, kind="GROUP"))["chat_type"] == "GROUP"
     assert "chat_type" not in memory_index._payload(_mem("b", 1))
+
+
+@pytest.mark.asyncio
+async def test_topic_search_widens_before_settling_for_a_name_match(memory_archive, monkeypatch):
+    vec = np.array([1.0, 0.0], dtype="<f4").tobytes()
+    memory_archive.insert(
+        [
+            _mem("lunch", 2000, "20", "GROUP", user="sam", vec=vec),
+            _mem("telescope", 1000, "30", "GROUP", user="sam", vec=vec),
+        ]
+    )
+    index = SimpleNamespace(
+        available=True,
+        ensure_search_collection=AsyncMock(),
+        search=AsyncMock(side_effect=[[], [("telescope", 1.0)], [], []]),
+    )
+    embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
+
+    filters = dict(usernames=["sam"], chat_scope=("telegram", 20))
+    found = await _lookup(keywords="telescope", **filters)
+    assert [r["text"] for r in found["results"]] == ["telescope"]
+    embed.encode_query.assert_awaited_once_with("telescope")
+    index.ensure_search_collection.assert_awaited_once()
+
+    missing = await _lookup(keywords="surfing", **filters)
+    assert missing["results"] == []
+
+    index.available = False
+    offline = await _lookup(keywords="surfing", **filters)
+    assert [r["text"] for r in offline["results"]] == ["lunch"]
+    assert "keywords" in offline["warning"]
