@@ -17,6 +17,7 @@ from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
+    clean_memory_names,
     memory_chat_filter,
     parse_timestamp_epoch,
     sort_memory_rows_by_timestamp,
@@ -48,10 +49,44 @@ async def memory_lookup_tool(
     """
     started = time.monotonic()
 
-    if keywords and not isinstance(keywords, str):
+    if keywords is not None and not isinstance(keywords, str):
         return json.dumps({"error": "keywords must be text."})
+    if usernames is not None and (
+        not isinstance(usernames, (list, tuple)) or not all(isinstance(v, str) for v in usernames)
+    ):
+        return json.dumps({"error": "usernames must be a list of text values."})
+    if chat_titles is not None and (
+        not isinstance(chat_titles, (list, tuple)) or not all(isinstance(v, str) for v in chat_titles)
+    ):
+        return json.dumps({"error": "chat_titles must be a list of text values."})
+    if platform is not None and not isinstance(platform, str):
+        return json.dumps({"error": "platform must be text."})
+    if time_start is not None and not isinstance(time_start, str):
+        return json.dumps({"error": "time_start must be text."})
+    if time_end is not None and not isinstance(time_end, str):
+        return json.dumps({"error": "time_end must be text."})
+
     keywords = " ".join((keywords or "").split())
-    if not any((keywords, usernames, chat_titles, platform, time_start, time_end, chat_scope)):
+    clean_usernames = clean_memory_names(usernames)
+    clean_chat_titles = clean_memory_names(chat_titles)
+    if usernames and not clean_usernames:
+        return json.dumps({"error": "usernames must contain at least one non-empty name."})
+    if chat_titles and not clean_chat_titles:
+        return json.dumps({"error": "chat_titles must contain at least one non-empty title."})
+    clean_platform = platform.strip().lower() if platform and platform.strip() else None
+    clean_time_start = time_start.strip() if time_start and time_start.strip() else None
+    clean_time_end = time_end.strip() if time_end and time_end.strip() else None
+    if not any(
+        (
+            keywords,
+            clean_usernames,
+            clean_chat_titles,
+            clean_platform,
+            clean_time_start,
+            clean_time_end,
+            chat_scope,
+        )
+    ):
         return json.dumps(
             {
                 "error": "At least one filter parameter must be provided (keywords, usernames, chat_titles, platform, or time_start)."
@@ -65,23 +100,28 @@ async def memory_lookup_tool(
 
     try:
         base_filter = build_memory_where_filter(
-            usernames=usernames,
-            chat_titles=chat_titles,
-            platform=platform,
-            time_start=time_start,
-            time_end=time_end,
+            usernames=clean_usernames,
+            chat_titles=clean_chat_titles,
+            platform=clean_platform,
+            time_start=clean_time_start,
+            time_end=clean_time_end,
         )
         scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
         scoped_filter = _and_filters(scope_filter, base_filter)
 
         scopes = [("current_chat" if effective_scope else "cross_chat", scoped_filter)]
-        if effective_scope and (keywords or (usernames and base_filter)):
+        if effective_scope and (keywords or (clean_usernames and base_filter)):
             scopes.append(("cross_chat_fallback", base_filter))
 
         rows, scope_label, mode = await _search_archive(
-            keywords, scopes, limit, allow_metadata_fallback=bool(base_filter and (usernames or chat_titles))
+            keywords,
+            scopes,
+            limit,
+            allow_metadata_fallback=bool(base_filter and (clean_usernames or clean_chat_titles)),
         )
-        summary = build_filter_summary(keywords, usernames, chat_titles, platform, time_start, time_end)
+        summary = build_filter_summary(
+            keywords, clean_usernames, clean_chat_titles, clean_platform, clean_time_start, clean_time_end
+        )
         active_filters = sorted(summary)
         seen_text = {doc for doc, _, _ in rows}
         results = []
@@ -107,9 +147,11 @@ async def memory_lookup_tool(
                 surrounding_count += 1
 
         response = {"query_filters": summary, "results": results}
-        if mode == "metadata_fallback":
-            response["warning"] = "Topic search unavailable. Results match metadata only, not the keywords."
         if results:
+            if mode == "metadata_fallback":
+                response["warning"] = (
+                    "Topic search unavailable. Results match metadata only, not the keywords."
+                )
             response["count"] = len(results)
         else:
             response["message"] = "No memories matched the given filters."

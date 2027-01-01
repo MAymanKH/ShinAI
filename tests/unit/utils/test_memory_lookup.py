@@ -193,3 +193,115 @@ def test_recency_bonus_ignores_unknown_and_future_dates():
     assert memory_lookup._recency_bonus("invalid", now) == 0
     assert memory_lookup._recency_bonus(now + 100, now) == 0
     assert memory_lookup._recency_bonus(str(now - 30 * 86400), now) == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_keywords", [0, False, [], {}, 123, ["a"]])
+async def test_non_string_keywords_including_falsy_values_are_rejected(bad_keywords):
+    result = json.loads(await memory_lookup.memory_lookup_tool(keywords=bad_keywords, platform="telegram"))
+    assert result == {"error": "keywords must be text."}
+
+
+@pytest.mark.asyncio
+async def test_empty_or_at_only_names_and_titles_never_allow_platform_wide_fallback(
+    memory_archive, monkeypatch
+):
+    memory_archive.insert(
+        [
+            Memory(
+                "other-chat",
+                "other chat telegram note",
+                {"platform": "telegram", "chat_id": "30", "username": "bob", "timestamp": 100},
+                "",
+                bytes(8),
+            )
+        ]
+    )
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: SimpleNamespace(available=False))
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: pytest.fail("should skip embedding"))
+
+    # Blank/@-only usernames or chat_titles are rejected instead of falling back platform-wide.
+    for kwargs in (
+        {"usernames": ["", "  ", "@", "@@@"], "platform": "telegram", "chat_scope": ("telegram", 20)},
+        {"usernames": ["@"], "platform": "telegram", "all_chats": True},
+        {
+            "keywords": "topic",
+            "usernames": ["@", " "],
+            "platform": "telegram",
+            "chat_scope": ("telegram", 20),
+        },
+        {"keywords": "topic", "chat_titles": ["@", ""], "platform": "telegram"},
+        {"keywords": "topic", "usernames": ["@"], "time_start": "1970-01-01T00:00:00Z"},
+        {"usernames": ["@"], "chat_titles": [" "]},
+    ):
+        rejected = json.loads(await memory_lookup.memory_lookup_tool(**kwargs))
+        assert "error" in rejected and "results" not in rejected
+
+    # Empty lists ([]) remain optional, stay scoped, and never enable platform-wide offline fallback.
+    scoped = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            usernames=[],
+            chat_titles=[],
+            platform="telegram",
+            chat_scope=("telegram", 20),
+        )
+    )
+    assert scoped["results"] == []
+    assert "usernames" not in scoped["query_filters"]
+    assert "chat_titles" not in scoped["query_filters"]
+
+    offline_empty_lists = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            keywords="topic",
+            usernames=[],
+            chat_titles=[],
+            platform="telegram",
+            chat_scope=("telegram", 20),
+        )
+    )
+    assert "unavailable" in offline_empty_lists["error"]
+
+
+@pytest.mark.asyncio
+async def test_offline_metadata_fallback_omits_warning_when_empty(memory_archive, monkeypatch):
+    # Even before any vectors exist (dimension is None), an empty metadata fallback emits no warning.
+    unindexed_miss = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            keywords="topic", usernames=["nobody"], chat_scope=("telegram", 20)
+        )
+    )
+    assert unindexed_miss["results"] == []
+    assert "warning" not in unindexed_miss
+    assert unindexed_miss["message"] == "No memories matched the given filters."
+
+    memory_archive.insert(
+        [
+            Memory(
+                "sam-msg",
+                "sam note",
+                {"platform": "telegram", "chat_id": "20", "username": "sam"},
+                "",
+                bytes(8),
+            )
+        ]
+    )
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: SimpleNamespace(available=False))
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: pytest.fail("should skip embedding"))
+
+    miss = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            keywords="topic", usernames=["nobody"], chat_scope=("telegram", 20)
+        )
+    )
+    assert miss["results"] == []
+    assert "warning" not in miss
+    assert miss["message"] == "No memories matched the given filters."
+
+    hit = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            keywords="topic", usernames=["@sam", "@"], chat_scope=("telegram", 20)
+        )
+    )
+    assert [row["text"] for row in hit["results"]] == ["sam note"]
+    assert hit["count"] == 1
+    assert "metadata only" in hit["warning"]

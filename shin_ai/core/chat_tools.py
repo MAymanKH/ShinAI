@@ -25,6 +25,7 @@ from shin_ai.utils.learned_memory import (
 )
 from shin_ai.utils.logger_config import logger
 from shin_ai.utils.memory_lookup import MEMORY_LOOKUP_TOOL_SCHEMA, memory_lookup_tool
+from shin_ai.utils.memory_lookup_filters import clean_memory_names
 from shin_ai.utils.web_search import WEB_SEARCH_TOOL_SCHEMA, search_web_tool
 
 type ChatToolContext = tuple[PlatformAdapter, UnifiedMessage]
@@ -261,10 +262,14 @@ async def _dispatch_tool_inner(
     if tool_name == "memory_lookup_tool":
         lookup_args = {key: value for key, value in args.items() if key in _MEMORY_LOOKUP_ALLOWED_KEYS}
         chat_scope = None
-        requested_platform = str(lookup_args.get("platform") or msg.platform).strip().lower()
+        raw_platform = lookup_args.get("platform")
+        clean_platform = (
+            raw_platform.strip().lower() if isinstance(raw_platform, str) and raw_platform.strip() else ""
+        )
+        requested_platform = clean_platform or msg.platform
         if (
             not lookup_args.get("all_chats")
-            and not lookup_args.get("chat_titles")
+            and not clean_memory_names(lookup_args.get("chat_titles"))
             and requested_platform == msg.platform
         ):
             chat_scope = (msg.platform, msg.chat.id)

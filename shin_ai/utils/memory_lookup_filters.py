@@ -1,5 +1,5 @@
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
@@ -69,8 +69,17 @@ def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
     return {"must": [exact("platform", platform), one_of("chat_id", {raw, normalize_chat_id(platform, raw)})]}
 
 
-def memory_name_filter(field: str, values: list[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
-    raw = {value.strip().lstrip("@") for value in values if value.strip().lstrip("@").strip()}
+def clean_memory_names(values: object) -> list[str]:
+    """Keep name/title filter entries that retain text after stripping whitespace and leading @."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [
+        clean for value in values if isinstance(value, str) and (clean := value.strip().lstrip("@").strip())
+    ]
+
+
+def memory_name_filter(field: str, values: Sequence[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
+    raw = set(clean_memory_names(values))
     if not raw:
         return None
     normalized = {normalize_memory_name(value) for value in raw}
@@ -124,8 +133,8 @@ def build_memory_where_filter(
         if titles := memory_name_filter("chat_title", chat_titles):
             where_clauses.append(titles)
 
-    if platform:
-        where_clauses.append(exact("platform", platform.strip().lower()))
+    if platform and (clean_platform := platform.strip().lower()):
+        where_clauses.append(exact("platform", clean_platform))
 
     start_epoch = parse_iso_to_epoch(time_start) if time_start else None
     end_epoch = parse_iso_to_epoch(time_end) if time_end else None

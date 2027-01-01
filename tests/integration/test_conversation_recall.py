@@ -42,6 +42,23 @@ async def test_memory_lookup_uses_delivered_exchanges_and_respects_chat_scope(tm
     assert json.loads(raw_result)["count"] == 1
     assert "Private exchange" not in raw_result
 
+    # Empty/@-only or non-list chat_titles through dispatch_tool must not drop scoping or leak platform-wide.
+    blank_title_result, _ = await dispatch_tool(
+        "test",
+        "memory_lookup_tool",
+        {"chat_titles": ["@", " "], "platform": "telegram"},
+        (object(), UnifiedMessage("telegram", 4, other_chat, sam, text="hi")),
+    )
+    assert "error" in json.loads(blank_title_result)
+
+    non_list_title_result, _ = await dispatch_tool(
+        "test",
+        "memory_lookup_tool",
+        {"chat_titles": 123, "platform": "telegram"},
+        (object(), UnifiedMessage("telegram", 4, other_chat, sam, text="hi")),
+    )
+    assert "error" in json.loads(non_list_title_result)
+
     # Explicit all_chats=True retrieves across all chats (groups, DMs, and legacy untyped records)
     # and includes chat_type so the LLM can judge discretion.
     all_chats_result, _ = await dispatch_tool(
