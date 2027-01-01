@@ -169,15 +169,15 @@ Learned notes share the archive database and bypass the embedding queue.
 The model uses `update_memory` during normal generation. The dispatcher
 derives identity from the triggering message. User notes follow the platform
 account across groups and DMs. Chat notes stay in their original chat or
-forum topic. Both prompt and list include the last update date and a relative
-source label without source IDs. SQLite adds a nullable source chat type on
-first open. Older notes from elsewhere keep a generic label until updated.
-Only the author can edit or forget a note. Core notes outrank facts, which
-outrank tentative impressions. The prompt considers up to 30 notes per scope.
-Within each priority level, whole words of four or more characters shared with
-the trigger text or caption favor relevant keys and values. Ties preserve
-recency within each scope. At most eight speaker and six chat notes fit in the
-1,400-character budget, with up to six additional keys for on-demand lookup.
+forum topic. Both prompt and list include the last update date without source IDs. The prompt
+shows a relative source label only when a note came from another chat or topic,
+while `list` always includes the source field (`here` for the current chat).
+SQLite adds a nullable source chat type on first open. Older notes from
+elsewhere keep a generic label until updated. Only the author can edit or forget
+a note. Core notes outrank facts, which outrank tentative impressions, ordered
+by recency within each scope. At most eight speaker and six chat notes fit in
+the 1,400-character budget, with up to six additional keys previewed for
+on-demand lookup.
 
 Pending edits belong to the provider response that proposed them. The handler
 applies them after successful delivery and discards them on skips, failure or

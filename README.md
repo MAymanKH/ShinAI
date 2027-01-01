@@ -427,10 +427,11 @@ on the model's discretion. DM content can enter a group reply's context.
 
 The model can mark important milestones and explicit preferences as **core**.
 These take priority over ordinary facts and tentative impressions when space
-is limited. Within each priority level, words in the current message can
-bring an older note back into view. Spare space shows a few more keys so
-the model can look up details or correct an existing note. The model decides
-what to remember during the conversation. There's no separate summarization job.
+is limited, ordered by recency within each scope. Spare space shows a few more
+keys so the model can look up details or correct an existing note. Notes from
+another chat or DM carry their source label alongside the update date. The model
+decides what to remember during the conversation. There's no separate
+summarization job.
 Forgetting a note leaves the original conversation in the archive.
 
 The archive records delivered exchanges like this.

@@ -444,7 +444,13 @@ async def test_note_context_and_list_show_last_source_and_date_without_ids():
     await commit_memory_updates(group, [_memory_action("user", "plans", "Got the job")])
     assert "other group" in await load_learned_memory_context(other)
     here = await load_learned_memory_context(group)
-    assert "here" in here and "DM" not in here and "Interview" not in here
+    note_line = here.splitlines()[1]
+    assert "here" not in note_line and "DM" not in note_line and "Interview" not in here
+    assert ") Speaker - [fact] plans: Got the job" in note_line
+    assert note_line.startswith("(") and "," not in note_line.split(")", 1)[0]
+    here_raw, _, _ = await stage_memory_update(group, {"action": "list"})
+    here_note = json.loads(here_raw)["user_notes"][0]
+    assert here_note["source"] == "here" and here_note["value"] == "Got the job"
 
 
 @pytest.mark.asyncio
@@ -462,8 +468,7 @@ async def test_legacy_notes_keep_unknown_origin_until_corrected(memory_archive):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("text", "caption"), [("The TELESCOPE is back!", None), (None, "فين التلسكوب؟")])
-async def test_current_topic_brings_back_older_notes_without_displacing_core(text, caption):
+async def test_prompt_ranks_by_importance_and_recency_with_bounded_listable_key_previews():
     msg = _make_message()
     await commit_memory_updates(
         msg,
@@ -472,16 +477,27 @@ async def test_current_topic_brings_back_older_notes_without_displacing_core(tex
             _memory_action("user", "name", "Sam", importance="core"),
         ],
     )
-    await commit_memory_updates(msg, [_memory_action("chat", f"plan_{i}", f"Plan {i}") for i in range(8)])
+    for i in range(8):
+        await commit_memory_updates(msg, [_memory_action("chat", f"plan_{i}", f"Plan {i}")])
 
-    unrelated = await load_learned_memory_context(msg)
-    assert "late bus" not in unrelated
-    assert "telescope_joke" in unrelated and 'action="list"' in unrelated
-    msg.text, msg.caption = text, caption
-    relevant = await load_learned_memory_context(msg)
-    assert relevant.index("name: Sam") < relevant.index("late bus") < relevant.index("Plan")
-    assert relevant.count("telescope_joke") == 1
-    assert len(relevant) <= MAX_AUTO_CONTEXT_CHARS
+    # Trigger words do not reorder older notes ahead of newer ones; core stays first and
+    # hidden keys remain previewed for update_memory action="list".
+    msg.text = "The TELESCOPE is back!"
+    msg.caption = "فين التلسكوب؟"
+    context = await load_learned_memory_context(msg)
+    assert "late bus" not in context
+    assert context.index("name: Sam") < context.index("plan_7: Plan 7") < context.index("plan_2: Plan 2")
+    assert 'action="list"' in context and "chat: telescope_joke" in context
+    assert "chat: plan_1" in context and "chat: plan_0" in context
+    assert len(context) <= MAX_AUTO_CONTEXT_CHARS
+
+    listed_raw, _, status = await stage_memory_update(
+        msg, {"action": "list", "scope": "chat", "query": "telescope_joke"}
+    )
+    assert status == "ok"
+    listed = json.loads(listed_raw)["chat_notes"]
+    assert len(listed) == 1 and listed[0]["key"] == "telescope_joke" and "late bus" in listed[0]["value"]
+    assert listed[0]["source"] == "here"
 
     await commit_memory_updates(msg, [_memory_action("chat", "telescope_joke", action="forget")])
     assert "telescope_joke" not in await load_learned_memory_context(msg)
