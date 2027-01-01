@@ -224,6 +224,8 @@ async def test_empty_or_at_only_names_and_titles_never_allow_platform_wide_fallb
     for kwargs in (
         {"usernames": ["", "  ", "@", "@@@"], "platform": "telegram", "chat_scope": ("telegram", 20)},
         {"usernames": ["@"], "platform": "telegram", "all_chats": True},
+        {"usernames": ["@ @"], "platform": "telegram", "chat_scope": ("telegram", 20)},
+        {"chat_titles": ["@\u2003@"], "keywords": "topic", "platform": "telegram"},
         {
             "keywords": "topic",
             "usernames": ["@", " "],

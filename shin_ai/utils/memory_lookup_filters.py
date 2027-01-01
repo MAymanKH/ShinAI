@@ -69,19 +69,19 @@ def memory_chat_filter(platform: str, chat_id: int | str) -> dict:
     return {"must": [exact("platform", platform), one_of("chat_id", {raw, normalize_chat_id(platform, raw)})]}
 
 
-def clean_memory_names(values: object) -> list[str]:
-    """Keep name/title filter entries that retain text after stripping whitespace and leading @."""
-    if not isinstance(values, (list, tuple)):
-        return []
-    return [
-        clean for value in values if isinstance(value, str) and (clean := value.strip().lstrip("@").strip())
-    ]
+def clean_memory_names(values: Sequence[str] | None) -> list[str]:
+    """Strip leading mentions and whitespace while preserving legacy case and internal spacing."""
+    names = []
+    for value in values or ():
+        for index, char in enumerate(value):
+            if char != "@" and not char.isspace():
+                names.append(value[index:].rstrip())
+                break
+    return names
 
 
-def memory_name_filter(field: str, values: Sequence[str], *, aliases: tuple[str, ...] = ()) -> dict | None:
-    raw = set(clean_memory_names(values))
-    if not raw:
-        return None
+def memory_name_filter(field: str, values: Sequence[str], *, aliases: tuple[str, ...] = ()) -> dict:
+    raw = set(values)
     normalized = {normalize_memory_name(value) for value in raw}
     legacy = raw | normalized
     if field == "username":
@@ -121,17 +121,18 @@ def build_memory_where_filter(
     time_start: str | None = None,
     time_end: str | None = None,
 ) -> dict | None:
+    """Build archive conditions from validated, cleaned name and title lists."""
     where_clauses: list[dict] = []
 
     if usernames:
-        if names := memory_name_filter(
-            "username", usernames, aliases=("display_name_normalized", "first_name_normalized")
-        ):
-            where_clauses.append(names)
+        where_clauses.append(
+            memory_name_filter(
+                "username", usernames, aliases=("display_name_normalized", "first_name_normalized")
+            )
+        )
 
     if chat_titles:
-        if titles := memory_name_filter("chat_title", chat_titles):
-            where_clauses.append(titles)
+        where_clauses.append(memory_name_filter("chat_title", chat_titles))
 
     if platform and (clean_platform := platform.strip().lower()):
         where_clauses.append(exact("platform", clean_platform))
