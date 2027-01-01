@@ -459,3 +459,41 @@ async def test_legacy_notes_keep_unknown_origin_until_corrected(memory_archive):
     assert "other chat" in await load_learned_memory_context(second)
     await commit_memory_updates(first, [_memory_action("user", "name", "Sami")])
     assert "other group" in await load_learned_memory_context(second)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "caption"), [("The TELESCOPE is back!", None), (None, "فين التلسكوب؟")])
+async def test_current_topic_brings_back_older_notes_without_displacing_core(text, caption):
+    msg = _make_message()
+    await commit_memory_updates(
+        msg,
+        [
+            _memory_action("chat", "telescope_joke", "التلسكوب means a late bus"),
+            _memory_action("user", "name", "Sam", importance="core"),
+        ],
+    )
+    await commit_memory_updates(msg, [_memory_action("chat", f"plan_{i}", f"Plan {i}") for i in range(8)])
+
+    unrelated = await load_learned_memory_context(msg)
+    assert "late bus" not in unrelated
+    assert "telescope_joke" in unrelated and 'action="list"' in unrelated
+    msg.text, msg.caption = text, caption
+    relevant = await load_learned_memory_context(msg)
+    assert relevant.index("name: Sam") < relevant.index("late bus") < relevant.index("Plan")
+    assert relevant.count("telescope_joke") == 1
+    assert len(relevant) <= MAX_AUTO_CONTEXT_CHARS
+
+    await commit_memory_updates(msg, [_memory_action("chat", "telescope_joke", action="forget")])
+    assert "telescope_joke" not in await load_learned_memory_context(msg)
+
+
+@pytest.mark.asyncio
+async def test_prompt_fits_shorter_notes_after_one_overflows_and_keeps_list_bounded():
+    msg = _make_message()
+    await commit_memory_updates(msg, [_memory_action("user", "short", "See you Friday")])
+    for i in range(5):
+        await commit_memory_updates(msg, [_memory_action("user", f"long_{i}", "x" * 240)])
+    context = await load_learned_memory_context(msg)
+    assert "See you Friday" in context
+    assert len(context) <= MAX_AUTO_CONTEXT_CHARS
+    assert 'action="list"' in context and "long_0" in context
