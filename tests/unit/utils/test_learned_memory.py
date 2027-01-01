@@ -477,7 +477,7 @@ async def test_prompt_ranks_by_importance_and_recency_with_bounded_listable_key_
             _memory_action("user", "name", "Sam", importance="core"),
         ],
     )
-    for i in range(8):
+    for i in range(12):
         await commit_memory_updates(msg, [_memory_action("chat", f"plan_{i}", f"Plan {i}")])
 
     # Trigger words do not reorder older notes ahead of newer ones; core stays first and
@@ -486,7 +486,7 @@ async def test_prompt_ranks_by_importance_and_recency_with_bounded_listable_key_
     msg.caption = "فين التلسكوب؟"
     context = await load_learned_memory_context(msg)
     assert "late bus" not in context
-    assert context.index("name: Sam") < context.index("plan_7: Plan 7") < context.index("plan_2: Plan 2")
+    assert context.index("name: Sam") < context.index("plan_11: Plan 11") < context.index("plan_2: Plan 2")
     assert 'action="list"' in context and "chat: telescope_joke" in context
     assert "chat: plan_1" in context and "chat: plan_0" in context
     assert len(context) <= MAX_AUTO_CONTEXT_CHARS
@@ -504,12 +504,27 @@ async def test_prompt_ranks_by_importance_and_recency_with_bounded_listable_key_
 
 
 @pytest.mark.asyncio
+async def test_prompt_shares_budget_across_speaker_chat_and_key_previews():
+    msg = _make_message()
+    for i in range(16):
+        await commit_memory_updates(
+            msg, [_memory_action(scope, f"note_{i}", "x" * 40) for scope in ("user", "chat")]
+        )
+
+    context = await load_learned_memory_context(msg)
+    assert context.count("Speaker - [") == 10
+    assert context.count("Chat - [") == 10
+    assert sum(line.startswith(("user: ", "chat: ")) for line in context.splitlines()) == 10
+    assert 1_400 < len(context) <= 2_200
+
+
+@pytest.mark.asyncio
 async def test_prompt_fits_shorter_notes_after_one_overflows_and_keeps_list_bounded():
     msg = _make_message()
     await commit_memory_updates(msg, [_memory_action("user", "short", "See you Friday")])
-    for i in range(5):
-        await commit_memory_updates(msg, [_memory_action("user", f"long_{i}", "x" * 240)])
+    for i in range(8):
+        await commit_memory_updates(msg, [_memory_action("user", f"long_{i}", "x" * 230)])
     context = await load_learned_memory_context(msg)
     assert "See you Friday" in context
     assert len(context) <= MAX_AUTO_CONTEXT_CHARS
-    assert 'action="list"' in context and "long_0" in context
+    assert 'action="list"' in context and "user: long_0" in context

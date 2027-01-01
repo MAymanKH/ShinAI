@@ -177,9 +177,9 @@ while `list` always includes the source field (`here` for the current chat).
 SQLite adds a nullable source chat type on first open. Older notes from
 elsewhere keep a generic label until updated. Only the author can edit or forget
 a note. Core notes outrank facts, which outrank tentative impressions, ordered
-by recency within each scope. At most eight speaker and six chat notes fit in
-the 1,400-character budget, with up to six additional keys previewed for
-on-demand lookup.
+by recency within each scope. The prompt shares a 2,200-character budget
+across up to ten speaker notes, ten chat notes and ten additional key
+previews for on-demand lookup.
 
 Pending edits belong to the provider response that proposed them. The handler
 applies them after successful delivery and discards them on skips, failure or
