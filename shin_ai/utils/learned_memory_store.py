@@ -18,12 +18,13 @@ IMPORTANCE_NAMES = {rank: name for name, rank in IMPORTANCES.items()}
 _UPSERT_SQL = """
     INSERT INTO learned_memories AS old (
         platform, scope_type, scope_id, chat_scope, note_key, importance, value,
-        source_chat_id, source_message_id, source_user_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        source_chat_id, source_chat_type, source_message_id, source_user_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(platform, scope_type, scope_id, chat_scope, note_key) DO UPDATE SET
         importance = excluded.importance,
         value = excluded.value,
         source_chat_id = excluded.source_chat_id,
+        source_chat_type = excluded.source_chat_type,
         source_message_id = excluded.source_message_id,
         source_user_id = excluded.source_user_id,
         created_at = CASE WHEN old.importance = 0 THEN excluded.created_at ELSE old.created_at END,
@@ -70,6 +71,9 @@ class StoredNote:
     key: str
     importance: str
     value: str
+    source_chat_id: str
+    source_chat_type: str | None
+    updated_at: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +103,7 @@ def query_bucket(
         params.extend([query.casefold()] * 2)
     params.append(limit + 1)
     rows = db.execute(
-        f"SELECT note_key, importance, value FROM learned_memories "
+        "SELECT note_key, importance, value, source_chat_id, source_chat_type, updated_at FROM learned_memories "
         f"WHERE platform=? AND scope_type=? AND scope_id=? AND chat_scope=? AND importance>0{filter_sql} "
         f"ORDER BY importance DESC, updated_at DESC, note_key ASC LIMIT ?",
         params,
@@ -109,8 +113,11 @@ def query_bucket(
             key=str(key),
             importance=IMPORTANCE_NAMES.get(int(importance), "fact"),
             value=str(value),
+            source_chat_id=chat_id,
+            source_chat_type=chat_type,
+            updated_at=updated_at,
         )
-        for key, importance, value in rows[:limit]
+        for key, importance, value, chat_id, chat_type, updated_at in rows[:limit]
     ]
     return notes, len(rows) > limit
 
@@ -156,6 +163,7 @@ def commit_note_writes(
     source_chat_id: str,
     source_message_id: str,
     source_user_id: str,
+    source_chat_type: str | None = None,
 ) -> int:
     """Commit validated learned note writes sequentially inside one transaction."""
     if not writes:
@@ -184,6 +192,7 @@ def commit_note_writes(
                 write.importance,
                 write.value,
                 source_chat_id,
+                source_chat_type,
                 source_message_id,
                 source_user_id,
                 write.timestamp_ns,

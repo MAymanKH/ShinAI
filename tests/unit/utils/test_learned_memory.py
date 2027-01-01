@@ -222,6 +222,7 @@ async def test_scoping_dm_group_sharing_topics_platforms_whatsapp_and_fail_close
 
     assert "Topic 7" in await load_learned_memory_context(group_topic_7)
     assert "Topic 7" not in await load_learned_memory_context(group_topic_9)
+    assert "other topic" in await load_learned_memory_context(group_topic_9)
     assert await load_learned_memory_context(_make_message(42, 777, platform="discord")) == ""
 
     await commit_memory_updates(dm_one, [_memory_action("user", "hobby", action="forget")])
@@ -418,3 +419,43 @@ async def test_direct_stage_falls_back_to_increasing_timestamps_and_nested_scope
             _, third, _ = await stage_memory_update(msg, _memory_action("user", "k3", "v3"))
     assert outer == inner == 5_000
     assert third and third["staged_at"] == 5_000
+
+
+@pytest.mark.asyncio
+async def test_note_context_and_list_show_last_source_and_date_without_ids():
+    from datetime import datetime
+
+    from shin_ai.core.request_context import memory_snapshot_scope
+
+    dm = _make_message(81234, 91234, chat_type="PRIVATE")
+    group = _make_message(81234, -70123)
+    other = _make_message(81234, -80123)
+    with memory_snapshot_scope(int(datetime(2026, 1, 12, 12).timestamp()) * 10**9):
+        await commit_memory_updates(dm, [_memory_action("user", "plans", "Interview tomorrow")])
+
+    context = await load_learned_memory_context(group)
+    assert "2026-01-12" in context and "DM" in context
+    raw, _, _ = await stage_memory_update(group, {"action": "list"})
+    note = json.loads(raw)["user_notes"][0]
+    assert note["updated"] == "2026-01-12" and note["source"] == "DM"
+    for hidden in ("81234", "91234", "-70123"):
+        assert hidden not in context + raw
+
+    await commit_memory_updates(group, [_memory_action("user", "plans", "Got the job")])
+    assert "other group" in await load_learned_memory_context(other)
+    here = await load_learned_memory_context(group)
+    assert "here" in here and "DM" not in here and "Interview" not in here
+
+
+@pytest.mark.asyncio
+async def test_legacy_notes_keep_unknown_origin_until_corrected(memory_archive):
+    first, second = _make_message(), _make_message(42, -1002)
+    await commit_memory_updates(first, [_memory_action("user", "name", "Sam")])
+    with memory_archive.connect() as db:
+        db.execute("ALTER TABLE learned_memories DROP COLUMN source_chat_type")
+    reopened = MemoryArchive(memory_archive.path, memory_archive.model)
+    with reopened.connect() as db:
+        assert db.execute("SELECT value, source_chat_type FROM learned_memories").fetchone() == ("Sam", None)
+    assert "other chat" in await load_learned_memory_context(second)
+    await commit_memory_updates(first, [_memory_action("user", "name", "Sami")])
+    assert "other group" in await load_learned_memory_context(second)

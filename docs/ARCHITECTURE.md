@@ -168,9 +168,12 @@ semantic index permits a labeled name or title fallback on a topic search.
 Learned notes share the archive database and bypass the embedding queue.
 The model uses `update_memory` during normal generation. The dispatcher
 derives identity from the triggering message. User notes follow the platform
-account across groups. DM notes stay in their original DM. Chat notes stay in their
-original chat or forum topic. Only the author can edit or forget a note. Core notes outrank facts,
-which outrank tentative impressions. The model can list older keys on demand.
+account across groups and DMs. Chat notes stay in their original chat or
+forum topic. Both prompt and list include the last update date and a relative
+source label without source IDs. SQLite adds a nullable source chat type on
+first open. Older notes from elsewhere keep a generic label until updated.
+Only the author can edit or forget a note. Core notes outrank facts, which
+outrank tentative impressions. The model can list older keys on demand.
 
 Pending edits belong to the provider response that proposed them. The handler
 applies them after successful delivery and discards them on skips, failure or

@@ -7,6 +7,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 from shin_ai.core.request_context import get_memory_snapshot_ns
@@ -138,12 +139,24 @@ def _sanitize_text(text: str, max_chars: int) -> str:
     return escape_conversation_tags(_MARKER_RE.sub(r"(\1)", cleaned))
 
 
-def _present_note(note: StoredNote) -> StoredNote:
-    return StoredNote(
-        key=_sanitize_text(note.key, MAX_KEY_CHARS),
-        importance=note.importance,
-        value=_sanitize_text(note.value, MAX_VALUE_CHARS),
-    )
+def _present_note(note: StoredNote, chat_key: str) -> dict[str, str]:
+    if note.source_chat_id == chat_key:
+        source = "here"
+    elif note.source_chat_type == "PRIVATE":
+        source = "DM"
+    elif note.source_chat_id.partition("#thread:")[0] == chat_key.partition("#thread:")[0]:
+        source = "other topic"
+    elif note.source_chat_type in _GROUP_CHAT_TYPES:
+        source = "other group"
+    else:
+        source = "other chat"
+    return {
+        "key": _sanitize_text(note.key, MAX_KEY_CHARS),
+        "importance": note.importance,
+        "value": _sanitize_text(note.value, MAX_VALUE_CHARS),
+        "updated": date.fromtimestamp(note.updated_at // 1_000_000_000).isoformat(),
+        "source": source,
+    }
 
 
 def _json_payload(**fields: Any) -> str:
@@ -193,9 +206,12 @@ def _load_context_sync(msg: UnifiedMessage) -> str:
     lines = [_HEADER]
     remaining = MAX_AUTO_CONTEXT_CHARS - len(_HEADER) - len(_MORE_HINT) - 1
     for scope, raw_note in ranked:
-        note = _present_note(raw_note)
+        note = _present_note(raw_note, resolved.chat_key)
         label = "Speaker" if scope == "user" else "Chat"
-        line = f"{label} - [{note.importance}] {note.key}: {note.value}"
+        line = (
+            f"({note['updated']}, {note['source']}) {label} - "
+            f"[{note['importance']}] {note['key']}: {note['value']}"
+        )
         if len(line) + 1 > remaining:
             break
         lines.append(line)
@@ -224,8 +240,7 @@ def _list_notes_sync(resolved: _ResolvedScope, scope: str | None, query: str | N
     )
     found: dict[str, list[dict[str, str]]] = {"user": [], "chat": []}
     for name, raw_note in ranked[:MAX_LIST_RESULTS]:
-        note = _present_note(raw_note)
-        found[name].append({"key": note.key, "importance": note.importance, "value": note.value})
+        found[name].append(_present_note(raw_note, resolved.chat_key))
     return _json_payload(
         status="ok",
         action="list",
@@ -345,6 +360,7 @@ def _commit_sync(
     return commit_note_writes(
         writes,
         source_chat_id=resolved.chat_key,
+        source_chat_type=msg.chat.type.strip().upper(),
         source_message_id="" if msg.id is None else str(msg.id),
         source_user_id=resolved.user_id,
     )

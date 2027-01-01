@@ -419,9 +419,11 @@ When someone says “Call me Sam,” the model can save a preferred name with
 that note. A change of username alone doesn't change who owns the note.
 Chat notes can track shared plans, milestones and recurring jokes.
 
-The bot looks up the speaker by platform and user ID. Details learned in a
-DM stay there. A profile learned in groups can follow the same account across
-groups on that platform. Shared plans stay with the chat where they came up.
+The bot looks up the speaker by platform and user ID. Speaker notes follow
+that account across groups and DMs on the same platform. Chat notes stay with
+their chat or topic. The model sees the last update date and source of a note
+so it can distinguish a private conversation from a shared plan. This relies
+on the model's discretion. DM content can enter a group reply's context.
 
 The model can mark important milestones and explicit preferences as **core**.
 These take priority over ordinary facts and tentative impressions when space

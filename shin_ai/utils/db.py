@@ -55,6 +55,7 @@ _TABLES = (
         importance INTEGER NOT NULL,
         value TEXT NOT NULL,
         source_chat_id TEXT NOT NULL,
+        source_chat_type TEXT,
         source_message_id TEXT NOT NULL,
         source_user_id TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -94,25 +95,23 @@ class MemoryArchive:
         return self.spec.model
 
     @staticmethod
-    def _has_timestamp_column(db: sqlite3.Connection) -> bool:
-        return any(row[1] == "timestamp" for row in db.execute("PRAGMA table_info(memories)"))
+    def _initialize(db: sqlite3.Connection) -> None:
+        def has_column(table: str, column: str) -> bool:
+            return any(
+                row[0] == column for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))
+            )
 
-    @staticmethod
-    def _has_spec_column(db: sqlite3.Connection) -> bool:
-        return any(row[1] == "spec" for row in db.execute("PRAGMA table_info(embedding_spec)"))
-
-    @classmethod
-    def _initialize(cls, db: sqlite3.Connection) -> None:
         db.execute("PRAGMA journal_mode=WAL")
         for statement in _TABLES:
             db.execute(statement)
         with db:
-            needs_timestamp = not cls._has_timestamp_column(db)
-            needs_spec = not cls._has_spec_column(db)
-            if needs_timestamp or needs_spec:
+            needs_timestamp = not has_column("memories", "timestamp")
+            needs_spec = not has_column("embedding_spec", "spec")
+            needs_source = not has_column("learned_memories", "source_chat_type")
+            if needs_timestamp or needs_spec or needs_source:
                 db.execute("BEGIN IMMEDIATE")
                 # Another process may have upgraded the archive while we waited.
-                if not cls._has_timestamp_column(db):
+                if not has_column("memories", "timestamp"):
                     db.create_function(
                         "_timestamp_epoch",
                         1,
@@ -122,9 +121,11 @@ class MemoryArchive:
                     db.execute("UPDATE memories SET timestamp = _timestamp_epoch(metadata)")
                     db.execute("DROP INDEX IF EXISTS recent")
                     db.execute("DROP INDEX IF EXISTS chat")
-                if not cls._has_spec_column(db):
+                if not has_column("embedding_spec", "spec"):
                     # Leave existing legacy rows with spec=NULL rather than inferring provenance.
                     db.execute("ALTER TABLE embedding_spec ADD COLUMN spec TEXT")
+                if not has_column("learned_memories", "source_chat_type"):
+                    db.execute("ALTER TABLE learned_memories ADD COLUMN source_chat_type TEXT")
             for statement in _INDEXES:
                 db.execute(statement)
 
