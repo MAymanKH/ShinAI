@@ -18,6 +18,7 @@ from shin_ai.utils.memory_lookup_filters import (
     build_filter_summary,
     build_memory_where_filter,
     memory_chat_filter,
+    parse_timestamp_epoch,
     sort_memory_rows_by_timestamp,
 )
 from shin_ai.utils.similarity import (
@@ -203,6 +204,14 @@ async def _search_archive(
     return [], scopes[-1][0], mode
 
 
+def _recency_bonus(timestamp: object, now: float) -> float:
+    """Tip close matches by at most 0.02 cosine units, halving every 30 days."""
+    epoch = parse_timestamp_epoch(timestamp)
+    if epoch is None or epoch > now:
+        return 0.0
+    return 0.02 * 0.5 ** ((now - epoch) / (30 * 86400))
+
+
 async def _fetch_keyword_rows(
     keywords: str, scopes: _Scopes, limit: int, dimension: int
 ) -> tuple[_Rows, str]:
@@ -227,7 +236,9 @@ async def _fetch_keyword_rows(
         candidates = [rows[key] for key in ids if key in rows]
         if candidates:
             matrix = np.array([np.frombuffer(row[3], dtype="<f4") for row in candidates])
-            selected = await select_mmr_indices_async(query, matrix, limit)
+            now = time.time()
+            bonuses = [_recency_bonus(row[1].get("timestamp"), now) for row in candidates]
+            selected = await select_mmr_indices_async(query, matrix, limit, relevance_bonus=bonuses)
             return sort_memory_rows_by_timestamp([candidates[i][:3] for i in selected]), scope
     return [], scopes[-1][0]
 

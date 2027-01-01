@@ -37,6 +37,7 @@ def select_mmr_indices(
     limit: int,
     *,
     lambda_param: float = 0.65,
+    relevance_bonus: list[float] | None = None,
 ) -> list[int]:
     """Maximal Marginal Relevance, returning selected candidate indices.
 
@@ -60,6 +61,8 @@ def select_mmr_indices(
     query = query / max(float(np.linalg.norm(query)), 1e-12)
 
     relevance = candidates @ query
+    if relevance_bonus is not None:
+        relevance += relevance_bonus
     similarity = candidates @ candidates.T
 
     total = candidates.shape[0]
@@ -88,6 +91,7 @@ async def select_mmr_indices_async(
     limit: int,
     *,
     lambda_param: float = 0.65,
+    relevance_bonus: list[float] | None = None,
 ) -> list[int]:
     """Run MMR off the event loop; candidate pools can reach several hundred."""
     return await asyncio.to_thread(
@@ -96,4 +100,5 @@ async def select_mmr_indices_async(
         candidate_embeddings,
         limit,
         lambda_param=lambda_param,
+        relevance_bonus=relevance_bonus,
     )

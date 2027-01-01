@@ -162,3 +162,34 @@ def test_legacy_neighbors_fall_back_to_title(memory_archive):
     _, target, rowid = memory_archive.newest(build_memory_where_filter(chat_titles=["Ops"]), 3)[1]
     assert [doc for doc, _ in memory_archive.neighbors(target, rowid)] == ["before", "after"]
     assert memory_archive.neighbors({"platform": "telegram", "timestamp": 2000}, rowid) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("recent_score", "expected"), [(0.89, "recent"), (0.85, "older"), (0.5, "older")])
+async def test_recency_can_tip_a_close_match_but_never_bypasses_relevance(
+    memory_archive, monkeypatch, recent_score, expected
+):
+    import time
+
+    now = int(time.time())
+    hits = [("older", 0.90), ("recent", recent_score)]
+    for key, score in hits:
+        timestamp = now if key == "recent" else now - 365 * 86400
+        vector = np.array([score, np.sqrt(1 - score**2)], dtype="<f4").tobytes()
+        memory_archive.insert([Memory(key, key, {"timestamp": timestamp}, "", vector)])
+    index = SimpleNamespace(
+        available=True, ensure_search_collection=AsyncMock(), search=AsyncMock(return_value=hits)
+    )
+    embed = SimpleNamespace(encode_query=AsyncMock(return_value=np.array([1.0, 0.0])))
+    monkeypatch.setattr(memory_lookup, "get_index", lambda: index)
+    monkeypatch.setattr(memory_lookup, "get_embedding_service", lambda: embed)
+
+    result = json.loads(await memory_lookup.memory_lookup_tool(keywords="meetup", limit=1))
+    assert result["results"][0]["text"] == expected
+
+
+def test_recency_bonus_ignores_unknown_and_future_dates():
+    now = 1_800_000_000
+    assert memory_lookup._recency_bonus("invalid", now) == 0
+    assert memory_lookup._recency_bonus(now + 100, now) == 0
+    assert memory_lookup._recency_bonus(str(now - 30 * 86400), now) == pytest.approx(0.01)
