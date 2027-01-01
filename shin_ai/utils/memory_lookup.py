@@ -74,30 +74,8 @@ async def memory_lookup_tool(
     if chat_titles and not clean_chat_titles:
         return json.dumps({"error": "chat_titles must contain at least one non-empty title."})
     clean_platform = platform.strip().lower() if platform and platform.strip() else None
-    clean_time_start = time_start.strip() if time_start and time_start.strip() else None
-    clean_time_end = time_end.strip() if time_end and time_end.strip() else None
-    if not any(
-        (
-            keywords,
-            clean_usernames,
-            clean_chat_titles,
-            clean_platform,
-            clean_time_start,
-            clean_time_end,
-            chat_scope,
-        )
-    ):
-        return json.dumps(
-            {
-                "error": "At least one filter parameter must be provided (keywords, usernames, chat_titles, platform, or time_start)."
-            },
-            ensure_ascii=False,
-        )
-
-    # Clamp limit
-    limit = max(1, min(limit, 8))
-    effective_scope = None if all_chats else chat_scope
-
+    clean_time_start = time_start.strip() if time_start is not None else None
+    clean_time_end = time_end.strip() if time_end is not None else None
     try:
         base_filter = build_memory_where_filter(
             usernames=clean_usernames,
@@ -106,6 +84,14 @@ async def memory_lookup_tool(
             time_start=clean_time_start,
             time_end=clean_time_end,
         )
+    except ValueError as error:
+        return json.dumps({"error": str(error)})
+    if not (keywords or base_filter or chat_scope):
+        return json.dumps({"error": "At least one filter parameter must be provided."})
+
+    limit = max(1, min(limit, 8))
+    effective_scope = None if all_chats else chat_scope
+    try:
         scope_filter = memory_chat_filter(*effective_scope) if effective_scope else None
         scoped_filter = _and_filters(scope_filter, base_filter)
 

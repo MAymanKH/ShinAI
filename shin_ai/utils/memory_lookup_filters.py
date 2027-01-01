@@ -3,7 +3,6 @@ from collections.abc import Collection, Sequence
 from datetime import datetime
 
 from shin_ai.utils.chat_identity import normalize_chat_id
-from shin_ai.utils.logger_config import logger
 
 _MIN_TIMESTAMP_EPOCH = -62135596800  # 0001-01-01T00:00:00Z
 _MAX_TIMESTAMP_EPOCH = 253402300799  # 9999-12-31T23:59:59Z
@@ -95,23 +94,27 @@ def memory_name_filter(field: str, values: Sequence[str], *, aliases: tuple[str,
     return {"should": choices}
 
 
-def parse_iso_to_epoch(iso_str: str) -> int | None:
-    """Parse an ISO-8601 datetime string to a Unix epoch integer."""
+def _parse_time_bound(field: str, value: str | None) -> int | None:
+    """Only an omitted bound may leave the search open-ended."""
+    if value is None:
+        return None
     try:
-        dt = datetime.fromisoformat(iso_str)
-        return int(dt.timestamp())
+        dt = datetime.fromisoformat(value)
     except ValueError:
-        pass
-
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"):
-        try:
-            dt = datetime.strptime(iso_str, fmt)
-            return int(dt.timestamp())
-        except ValueError:
-            continue
-
-    logger.warning("Could not parse time string: %r", iso_str)
-    return None
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"):
+            try:
+                dt = datetime.strptime(value, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(
+                f"{field} must be a valid date or datetime, e.g. 2025-01-15T14:30:00Z."
+            ) from None
+    try:
+        return int(dt.timestamp())
+    except (ValueError, OverflowError, OSError):
+        raise ValueError(f"{field} is outside the supported date range.") from None
 
 
 def build_memory_where_filter(
@@ -137,8 +140,10 @@ def build_memory_where_filter(
     if platform and (clean_platform := platform.strip().lower()):
         where_clauses.append(exact("platform", clean_platform))
 
-    start_epoch = parse_iso_to_epoch(time_start) if time_start else None
-    end_epoch = parse_iso_to_epoch(time_end) if time_end else None
+    start_epoch = _parse_time_bound("time_start", time_start)
+    end_epoch = _parse_time_bound("time_end", time_end)
+    if start_epoch is not None and end_epoch is not None and start_epoch > end_epoch:
+        raise ValueError("time_start must be earlier than or equal to time_end.")
 
     if start_epoch is not None:
         where_clauses.append(timestamp_bound("gte", start_epoch))

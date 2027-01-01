@@ -196,6 +196,44 @@ def test_recency_bonus_ignores_unknown_and_future_dates():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bounds", "field"),
+    [
+        ({"time_start": "not-a-date"}, "time_start"),
+        ({"time_end": "2025-02-29"}, "time_end"),
+        ({"time_start": "", "time_end": "2026-01-01"}, "time_start"),
+        ({"time_start": "2026-01-01", "time_end": "  "}, "time_end"),
+        ({"time_start": "2026-01-01T24:30:00Z"}, "time_start"),
+        ({"time_start": "2026-01-01T00:00:01Z", "time_end": "2026-01-01T02:00:00+02:00"}, "time_start"),
+    ],
+)
+async def test_invalid_time_bounds_stop_lookup_before_archive_search(monkeypatch, bounds, field):
+    search = AsyncMock(return_value=([], "cross_chat", "metadata_only"))
+    monkeypatch.setattr(memory_lookup, "_search_archive", search)
+    for keywords in (None, "trip"):
+        result = json.loads(
+            await memory_lookup.memory_lookup_tool(
+                keywords=keywords, usernames=["Sam"], chat_scope=("telegram", 20), **bounds
+            )
+        )
+        assert field in result["error"]
+        assert "results" not in result and "query_filters" not in result
+    search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_equal_time_bounds_accept_offsets_and_include_epoch_zero(memory_archive):
+    memory_archive.insert([Memory(str(ts), str(ts), {"timestamp": ts}, "") for ts in (-1, 0, 1)])
+    result = json.loads(
+        await memory_lookup.memory_lookup_tool(
+            time_start=" 1970-01-01T02:00:00+02:00 ", time_end="1970-01-01T00:00:00Z"
+        )
+    )
+    assert [row["text"] for row in result["results"]] == ["0"]
+    assert result["query_filters"]["time_start"] == "1970-01-01T02:00:00+02:00"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad_keywords", [0, False, [], {}, 123, ["a"]])
 async def test_non_string_keywords_including_falsy_values_are_rejected(bad_keywords):
     result = json.loads(await memory_lookup.memory_lookup_tool(keywords=bad_keywords, platform="telegram"))
