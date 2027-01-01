@@ -51,7 +51,7 @@ SEND_REACTION_TOOL_SCHEMA = {
             "React to a message with an emoji. "
             "Supported platforms: Telegram, WhatsApp, Discord. "
             "Only use when a reaction genuinely adds value — do not react to every message. "
-            "Valid reactions: 👍 ❤️ 🔥 😢 🤮 👎 🤯 👀"
+            "Valid reactions: 👍 ❤️ 😂 🔥 😢 🤮 👎 🤯 👀"
         ),
         "parameters": {
             "type": "object",
@@ -66,7 +66,7 @@ SEND_REACTION_TOOL_SCHEMA = {
                 },
                 "emoji": {
                     "type": "string",
-                    "description": "The emoji reaction. Must be one of: 👍 ❤️ 🔥 😢 🤮 👎 🤯 👀",
+                    "description": "The emoji reaction. Must be one of: 👍 ❤️ 😂 🔥 😢 🤮 👎 🤯 👀",
                 },
             },
             "required": ["emoji"],
