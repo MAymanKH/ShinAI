@@ -365,3 +365,105 @@ async def test_moderation_lookup_never_interprets_aliases_or_lids_as_phone_numbe
     lookup.assert_not_awaited()
     user = await platform.get_user_by_username("+201234567890")
     assert user and user.id == "201234567890"
+
+
+def test_participant_directory_merges_split_lid_and_pn_contacts_without_losing_name() -> None:
+    directory = WhatsAppParticipantDirectory()
+    directory.record(lid_jid="45776516415716@lid", display_name="Omar")
+    directory.record(pn_jid="201234567890@s.whatsapp.net")
+    merged = directory.record(pn_jid="201234567890@s.whatsapp.net", lid_jid="45776516415716@lid")
+    assert merged is not None
+    assert merged.pn_jid == "201234567890@s.whatsapp.net"
+    assert merged.lid_jid == "45776516415716@lid"
+    assert merged.display_name == "Omar"
+    assert directory.lookup("45776516415716@lid") is directory.lookup("201234567890@s.whatsapp.net")
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_persisted_identity_links_survive_restart_and_apply_live_cli_links(
+    memory_archive,
+) -> None:
+    from shin_ai.utils.identity_links import link_identity, resolve_identity
+    from shin_ai.utils.learned_memory import commit_memory_updates, load_learned_memory_context
+
+    # 1. First session learns Omar's LID <-> PN mapping from group info and Nora's from SenderAlt.
+    first_platform, _ = _make_platform(group_info=_lid_group_info())
+    first_event = _group_event(msg_id="WA-P1", text="hello")
+    first_msg = await first_platform.ingest_event_message(first_event)
+    assert first_msg.from_user and first_msg.from_user.id == "201111111111@s.whatsapp.net"
+    assert resolve_identity("whatsapp", "45776516415716@lid") == "201234567890@s.whatsapp.net"
+    assert resolve_identity("whatsapp", "11223344556677@lid") == "201111111111@s.whatsapp.net"
+
+    await commit_memory_updates(
+        first_msg,
+        [{"type": "memory_update", "action": "remember", "scope": "user", "key": "city", "value": "Cairo"}],
+    )
+
+    # 2. Fresh session after restart has no group_info and receives a LID-only DM/group message (no SenderAlt).
+    restarted, sent = _make_platform(group_info=None)
+    lid_only = _group_event(
+        msg_id="WA-P2",
+        sender_user="11223344556677",
+        sender_server="lid",
+        sender_alt_user="",
+        sender_alt_server="",
+        pushname="Nora",
+        text="back after restart",
+    )
+    restored_msg = await restarted.ingest_event_message(lid_only)
+    assert restored_msg.from_user and restored_msg.from_user.id == "201111111111@s.whatsapp.net"
+    assert "city: Cairo" in await load_learned_memory_context(restored_msg)
+
+    # Outgoing reply still preserves the incoming routing LID for WhatsApp quote validation.
+    await restarted.reply_to_message(restored_msg, "welcome back @201111111111")
+    _, outgoing = sent[-1]
+    assert outgoing.extendedTextMessage.contextInfo.participant == "11223344556677@lid"
+    assert list(outgoing.extendedTextMessage.contextInfo.mentionedJID) == ["11223344556677@lid"]
+
+    # 3. Same display name on an unlinked LID never merges automatically.
+    stranger_event = _group_event(
+        msg_id="WA-P3",
+        sender_user="77777777777777",
+        sender_server="lid",
+        sender_alt_user="",
+        sender_alt_server="",
+        pushname="Nora",
+        text="same display name",
+    )
+    stranger_msg = await restarted.ingest_event_message(stranger_event)
+    assert stranger_msg.from_user and stranger_msg.from_user.id == "77777777777777@lid"
+    assert "Cairo" not in await load_learned_memory_context(stranger_msg)
+
+    # 4. Explicit verified link added while running takes effect on the next message without restart.
+    link_identity("whatsapp", "77777777777777@lid", "201111111111@s.whatsapp.net", source="manual")
+    second_lid_msg = await restarted.ingest_event_message(
+        _group_event(
+            msg_id="WA-P4",
+            sender_user="77777777777777",
+            sender_server="lid",
+            sender_alt_user="",
+            sender_alt_server="",
+            pushname="Nora",
+            text="linked now",
+        )
+    )
+    assert second_lid_msg.from_user and second_lid_msg.from_user.id == "201111111111@s.whatsapp.net"
+    assert "city: Cairo" in await load_learned_memory_context(second_lid_msg)
+
+
+def test_whatsapp_history_sync_persists_phone_to_lid_mappings(memory_archive) -> None:
+    from shin_ai.utils.identity_links import resolve_identity
+
+    platform, _ = _make_platform(group_info=None)
+    sync_event = SimpleNamespace(
+        Data=SimpleNamespace(
+            phoneNumberToLidMappings=[
+                SimpleNamespace(pnJID="201234567890@s.whatsapp.net", lidJID="45776516415716@lid"),
+            ],
+            pushnames=[],
+            conversations=[],
+        )
+    )
+    summary = platform.ingest_history_sync(sync_event)
+    assert summary["mappings"] == 1
+    assert resolve_identity("whatsapp", "45776516415716@lid") == "201234567890@s.whatsapp.net"

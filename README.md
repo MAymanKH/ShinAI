@@ -419,9 +419,12 @@ When someone says “Call me Sam,” the model can save a preferred name with
 that note. A change of username alone doesn't change who owns the note.
 Chat notes can track shared plans, milestones and recurring jokes.
 
-The bot looks up the speaker by platform and user ID. Speaker notes follow
-that account across groups and DMs on the same platform. Chat notes stay with
-their chat or topic. The model sees the last update date and source of a note
+The bot looks up the speaker by platform and user ID. On WhatsApp, verified
+LID-to-phone mappings provided by WhatsApp are persisted in SQLite across
+restarts, and operators can explicitly link verified aliases with
+`memory_admin link-identity` without merging by display name. Speaker notes
+follow that account across groups and DMs on the same platform. Chat notes stay
+with their chat or topic. The model sees the last update date and source of a note
 so it can distinguish a private conversation from a shared plan. This relies
 on the model's discretion. DM content can enter a group reply's context.
 

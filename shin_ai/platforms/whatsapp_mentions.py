@@ -204,20 +204,34 @@ class WhatsAppParticipantDirectory:
                     self._chat_modes.setdefault(chat_key, "pn")
 
             # Global contact (keeps PN <-> LID <-> display_name unified across chats).
-            global_contact: WhatsAppContact | None = None
+            existing_globals: list[WhatsAppContact] = []
+            seen_global_ids: set[int] = set()
             for alias in aliases:
-                if alias in self._global_aliases:
-                    global_contact = self._global_aliases[alias]
-                    break
-            if global_contact is None:
-                global_contact = WhatsAppContact()
+                candidate = self._global_aliases.get(alias)
+                if candidate is not None and id(candidate) not in seen_global_ids:
+                    seen_global_ids.add(id(candidate))
+                    existing_globals.append(candidate)
+            global_contact = existing_globals[0] if existing_globals else WhatsAppContact()
+            merged_global_aliases = set(aliases)
+            for other in existing_globals[1:]:
+                global_contact.merge(
+                    pn_jid=other.pn_jid,
+                    lid_jid=other.lid_jid,
+                    display_name=other.display_name,
+                    is_self=other.is_self,
+                )
+                merged_global_aliases |= _alias_keys(other.pn_jid) | _alias_keys(other.lid_jid)
             global_contact.merge(
                 pn_jid=detected_pn,
                 lid_jid=detected_lid,
                 display_name=display_name,
                 is_self=is_self,
             )
-            for alias in aliases | _alias_keys(global_contact.pn_jid) | _alias_keys(global_contact.lid_jid):
+            for alias in (
+                merged_global_aliases
+                | _alias_keys(global_contact.pn_jid)
+                | _alias_keys(global_contact.lid_jid)
+            ):
                 self._global_aliases[alias] = global_contact
                 self._global_aliases.move_to_end(alias)
             while len(self._global_aliases) > self._max_global_contacts:
@@ -234,12 +248,24 @@ class WhatsAppParticipantDirectory:
             while len(self._chat_aliases) > self._max_chats:
                 self._chat_aliases.popitem(last=False)
 
-            chat_contact: WhatsAppContact | None = None
+            existing_chats: list[WhatsAppContact] = []
+            seen_chat_ids: set[int] = set()
             for alias in aliases:
-                if alias in chat_map:
-                    chat_contact = chat_map[alias]
-                    break
-            if chat_contact is None:
+                candidate = chat_map.get(alias)
+                if candidate is not None and id(candidate) not in seen_chat_ids:
+                    seen_chat_ids.add(id(candidate))
+                    existing_chats.append(candidate)
+            if existing_chats:
+                chat_contact = existing_chats[0]
+                for other in existing_chats[1:]:
+                    chat_contact.merge(
+                        pn_jid=other.pn_jid,
+                        lid_jid=other.lid_jid,
+                        routing_jid=other.routing_jid,
+                        display_name=other.display_name,
+                        is_self=other.is_self,
+                    )
+            else:
                 chat_contact = WhatsAppContact(
                     pn_jid=global_contact.pn_jid,
                     lid_jid=global_contact.lid_jid,

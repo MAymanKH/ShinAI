@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from pathlib import Path
 from threading import RLock
 from typing import Any
@@ -62,10 +63,16 @@ from shin_ai.utils.context_manager import (
     save_chat_media_descriptors_async,
     seed_chat_history,
 )
+from shin_ai.utils.identity_links import (
+    load_whatsapp_pn_links,
+    record_whatsapp_links,
+    resolve_identity,
+)
 from shin_ai.utils.logger_config import logger
 
 WHATSAPP_STICKERS_DIR = DATA_DIR / "whatsapp_stickers"
 _GROUP_INFO_CACHE_TTL_SECONDS = 30.0
+_MAX_PERSISTED_IDENTITY_LINKS = 2_048
 
 
 class WhatsAppPlatform(PlatformAdapter):
@@ -83,6 +90,8 @@ class WhatsAppPlatform(PlatformAdapter):
         self._group_info_cache: OrderedDict[str, tuple[float, Any]] = OrderedDict()
         self._group_info_inflight: dict[str, asyncio.Task[Any]] = {}
         self._participant_directory = WhatsAppParticipantDirectory()
+        self._persisted_identity_links: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._identity_links_hydrated = False
         self._media_downloads = NativeWorkLimiter(1, task_name="shinai-whatsapp-media")
 
     def _lock(self) -> RLock:
@@ -181,11 +190,99 @@ class WhatsAppPlatform(PlatformAdapter):
             self._participant_directory = directory
         return directory
 
-    def _record_bot_identity(self, *, chat_id: str | None = None) -> None:
+    def _persisted_links(self) -> OrderedDict[tuple[str, str], None]:
+        cache = getattr(self, "_persisted_identity_links", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._persisted_identity_links = cache
+        return cache
+
+    def _hydrate_persisted_identities_sync(self) -> int:
+        if getattr(self, "_identity_links_hydrated", False):
+            return 0
+        try:
+            links = load_whatsapp_pn_links(limit=_MAX_PERSISTED_IDENTITY_LINKS)
+        except Exception as error:
+            logger.warning("Failed to hydrate persisted WhatsApp identity links: %s", error)
+            return 0
+        directory = self._participants()
+        persisted = self._persisted_links()
+        with self._lock():
+            for lid_jid, pn_jid in links:
+                directory.record(pn_jid=pn_jid, lid_jid=lid_jid)
+                persisted[(lid_jid, pn_jid)] = None
+                persisted.move_to_end((lid_jid, pn_jid))
+            while len(persisted) > _MAX_PERSISTED_IDENTITY_LINKS * 2:
+                persisted.popitem(last=False)
+            self._identity_links_hydrated = True
+        return len(links)
+
+    async def _ensure_persisted_identities_loaded(self) -> None:
+        if getattr(self, "_identity_links_hydrated", False):
+            return
+        await asyncio.to_thread(self._hydrate_persisted_identities_sync)
+
+    def _collect_new_identity_pairs(
+        self, pairs: Iterable[tuple[str | None, str | None]]
+    ) -> list[tuple[str, str]]:
+        persisted = self._persisted_links()
+        pending: dict[tuple[str, str], None] = {}
+        with self._lock():
+            for first, second in pairs:
+                a = normalize_jid_identity(first or "")
+                b = normalize_jid_identity(second or "")
+                if not a or not b or a == b:
+                    continue
+                if a.endswith("@lid") and b.endswith("@s.whatsapp.net"):
+                    pair = (a, b)
+                elif a.endswith("@s.whatsapp.net") and b.endswith("@lid"):
+                    pair = (b, a)
+                else:
+                    continue
+                if pair not in persisted:
+                    pending[pair] = None
+        return list(pending)
+
+    def _mark_identity_pairs_persisted(self, pairs: list[tuple[str, str]]) -> None:
+        if not pairs:
+            return
+        persisted = self._persisted_links()
+        with self._lock():
+            for pair in pairs:
+                persisted[pair] = None
+                persisted.move_to_end(pair)
+            while len(persisted) > _MAX_PERSISTED_IDENTITY_LINKS * 2:
+                persisted.popitem(last=False)
+
+    def _persist_identity_pairs_sync(self, pairs: Iterable[tuple[str | None, str | None]]) -> int:
+        pending = self._collect_new_identity_pairs(pairs)
+        if not pending:
+            return 0
+        try:
+            changed = record_whatsapp_links(pending)
+        except Exception as error:
+            logger.warning("Failed to persist WhatsApp identity links: %s", error)
+            return 0
+        self._mark_identity_pairs_persisted(pending)
+        return changed
+
+    async def _persist_identity_pairs_async(self, pairs: Iterable[tuple[str | None, str | None]]) -> int:
+        pending = self._collect_new_identity_pairs(pairs)
+        if not pending:
+            return 0
+        try:
+            changed = await asyncio.to_thread(record_whatsapp_links, pending)
+        except Exception as error:
+            logger.warning("Failed to persist WhatsApp identity links: %s", error)
+            return 0
+        self._mark_identity_pairs_persisted(pending)
+        return changed
+
+    def _record_bot_identity(self, *, chat_id: str | None = None) -> tuple[str | None, str | None]:
         client = getattr(self, "client", None)
         me = getattr(client, "me", None) if client else None
         if not me:
-            return
+            return None, None
         pn_jid = Jid2String(me.JID) if me.JID.ListFields() else None
         lid_obj = getattr(me, "LID", None)
         lid_jid = Jid2String(lid_obj) if lid_obj and lid_obj.ListFields() else None
@@ -198,8 +295,15 @@ class WhatsAppPlatform(PlatformAdapter):
                 display_name=push_name,
                 is_self=True,
             )
+        return lid_jid, pn_jid
 
-    def _index_group_info(self, chat_id: str, group_info) -> str | None:
+    def _index_group_info(
+        self,
+        chat_id: str,
+        group_info,
+        *,
+        discovered_pairs: list[tuple[str, str]] | None = None,
+    ) -> str | None:
         if not group_info:
             return None
         title = None
@@ -222,7 +326,7 @@ class WhatsAppPlatform(PlatformAdapter):
             candidate_tokens = collect_mentioned_identity_tokens(
                 [val for val in (jid_str, lid_str, pn_str) if val]
             )
-            directory.record(
+            contact = directory.record(
                 chat_id=chat_id,
                 routing_jid=jid_str,
                 pn_jid=pn_str,
@@ -230,6 +334,8 @@ class WhatsAppPlatform(PlatformAdapter):
                 display_name=display_name,
                 is_self=bool(bot_tokens & candidate_tokens),
             )
+            if discovered_pairs is not None and contact and contact.lid_jid and contact.pn_jid:
+                discovered_pairs.append((contact.lid_jid, contact.pn_jid))
         directory.mark_group_indexed(chat_id)
         return title
 
@@ -249,7 +355,11 @@ class WhatsAppPlatform(PlatformAdapter):
             return None
         try:
             group_info = await self._fetch_group_info(chat_jid, chat_id, force=force)
-            return self._index_group_info(chat_id, group_info)
+            discovered_pairs: list[tuple[str, str]] = []
+            title = self._index_group_info(chat_id, group_info, discovered_pairs=discovered_pairs)
+            if discovered_pairs:
+                await self._persist_identity_pairs_async(discovered_pairs)
+            return title
         except TimeoutError:
             logger.warning(
                 "Timed out fetching WhatsApp group info",
@@ -469,14 +579,18 @@ class WhatsAppPlatform(PlatformAdapter):
         effective_limit = configured_limit if max_per_chat is None else min(max_per_chat, configured_limit)
         max_per_chat = max(1, effective_limit)
         directory = self._participants()
-        self._record_bot_identity()
+        self._hydrate_persisted_identities_sync()
+        discovered_pairs: list[tuple[str | None, str | None]] = [self._record_bot_identity()]
         mappings_count = 0
         for mapping in getattr(data, "phoneNumberToLidMappings", ()) or ():
             pn_jid = getattr(mapping, "pnJID", "") or None
             lid_jid = getattr(mapping, "lidJID", "") or None
             if pn_jid or lid_jid:
-                directory.record(pn_jid=pn_jid, lid_jid=lid_jid)
+                contact = directory.record(pn_jid=pn_jid, lid_jid=lid_jid)
+                if contact and contact.lid_jid and contact.pn_jid:
+                    discovered_pairs.append((contact.lid_jid, contact.pn_jid))
                 mappings_count += 1
+        self._persist_identity_pairs_sync(discovered_pairs)
 
         pushnames_count = 0
         for entry in getattr(data, "pushnames", ()) or ():
@@ -738,7 +852,8 @@ class WhatsAppPlatform(PlatformAdapter):
         chat_id = normalize_jid_identity(raw_chat_id) or raw_chat_id
         chat_type = "GROUP" if (chat_jid.Server == "g.us" or bool(source.IsGroup)) else "PRIVATE"
 
-        self._record_bot_identity(chat_id=chat_id)
+        await self._ensure_persisted_identities_loaded()
+        bot_pair = self._record_bot_identity(chat_id=chat_id)
 
         chat_title = None
         if chat_type == "GROUP":
@@ -770,6 +885,26 @@ class WhatsAppPlatform(PlatformAdapter):
             display_name=push_name,
             is_self=bool(source.IsFromMe),
         )
+        # If an incoming LID has no PN in memory yet, check SQLite so newly linked CLI mappings apply live.
+        if sender_contact is not None and sender_contact.pn_jid is None and sender_contact.lid_jid:
+            try:
+                resolved = await asyncio.to_thread(resolve_identity, "whatsapp", sender_contact.lid_jid)
+            except Exception as error:
+                logger.debug("WhatsApp persisted identity lookup failed: %s", error)
+                resolved = ""
+            if resolved.endswith("@s.whatsapp.net"):
+                sender_contact = self._participants().record(
+                    chat_id=chat_id,
+                    routing_jid=raw_sender_jid,
+                    pn_jid=resolved,
+                    lid_jid=sender_contact.lid_jid,
+                    display_name=push_name,
+                    is_self=bool(source.IsFromMe),
+                )
+        pairs_to_persist: list[tuple[str | None, str | None]] = [bot_pair]
+        if sender_contact is not None and sender_contact.lid_jid and sender_contact.pn_jid:
+            pairs_to_persist.append((sender_contact.lid_jid, sender_contact.pn_jid))
+        await self._persist_identity_pairs_async(pairs_to_persist)
 
         if sender_contact is not None:
             from_user = sender_contact.to_unified_user(fallback_jid=raw_alt_jid or raw_sender_jid or "")
@@ -895,6 +1030,7 @@ class WhatsAppPlatform(PlatformAdapter):
 
     async def start(self) -> None:
         self._loop = asyncio.get_running_loop()
+        await self._ensure_persisted_identities_loaded()
         self._connect_task = asyncio.create_task(
             asyncio.to_thread(self.client.connect),
             name="shinai-whatsapp-connection",
@@ -939,6 +1075,9 @@ class WhatsAppPlatform(PlatformAdapter):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._participants().clear()
+        with self._lock():
+            self._persisted_links().clear()
+            self._identity_links_hydrated = False
         self._bot_user_cache = None
 
         logger.info("WhatsApp Platform stopped.")

@@ -225,6 +225,25 @@ must be a new file in an existing private directory.
 python -m shin_ai.services.memory_admin backup /srv/backups/memories-$(date +%F).sqlite3
 ```
 
+### Linking verified account aliases
+
+WhatsApp persists platform-provided LID-to-phone mappings automatically in
+`identity_links` inside the memory archive so identity resolution survives
+restarts. Display names are never merged automatically. To link two verified
+historical accounts (for example two WhatsApp `@lid` IDs or a `@lid` and a
+phone number) without rewriting existing notes or restarting the bot:
+
+```bash
+python -m shin_ai.services.memory_admin link-identity whatsapp <alias_id> <canonical_id>
+python -m shin_ai.services.memory_admin identities --platform whatsapp
+python -m shin_ai.services.memory_admin unlink-identity whatsapp <alias_id>
+```
+
+Linked accounts share learned notes immediately (with newer updates and forgets
+winning per key) and keep chat-note ownership intact across aliases. Unlinking
+an alias restores its original rows without losing data. Live moderation
+permissions always check the platform directly rather than `identity_links`.
+
 Schedule that command daily using the service account and the virtual
 environment's Python. Keep a rotating off-host copy. To restore, stop the bot
 and point `memory.database_path` at a writable copy of the backup in a fresh

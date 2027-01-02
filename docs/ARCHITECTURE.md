@@ -170,8 +170,15 @@ semantic index permits a labeled name or title fallback on a topic search.
 
 Learned notes share the archive database and bypass the embedding queue.
 The model uses `update_memory` during normal generation. The dispatcher
-derives identity from the triggering message. User notes follow the platform
-account across groups and DMs. Chat notes stay in their original chat or
+derives identity from the triggering message. Verified account links live in
+`identity_links` inside the same SQLite archive (`utils/identity_links.py`).
+WhatsApp automatically persists platform-supplied LID-to-phone mappings from
+history sync, group metadata and message headers, and hydrates them across
+restarts without ever merging by display name; operators can also link or
+unlink verified aliases explicitly via `memory_admin`. Learned notes read,
+deduplicate, guard downgrades and verify chat-note ownership across linked
+aliases while writing new edits to the canonical ID. User notes follow the
+platform account across groups and DMs. Chat notes stay in their original chat or
 forum topic. Both prompt and list include the last update date without source IDs. The prompt
 shows a relative source label only when a note came from another chat or topic,
 while `list` always includes the source field (`here` for the current chat).
