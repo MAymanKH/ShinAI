@@ -62,6 +62,14 @@ _TABLES = (
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (platform, scope_type, scope_id, chat_scope, note_key)
     )""",
+    """CREATE TABLE IF NOT EXISTS identity_links(
+        platform TEXT NOT NULL,
+        alias_id TEXT NOT NULL,
+        canonical_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (platform, alias_id)
+    )""",
 )
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS pending ON memories(indexed) WHERE indexed=0",
@@ -72,6 +80,9 @@ _INDEXES = (
     )""",
     """CREATE INDEX IF NOT EXISTS learned_memories_rank ON learned_memories(
         platform, scope_type, scope_id, chat_scope, importance DESC, updated_at DESC, note_key ASC
+    )""",
+    """CREATE INDEX IF NOT EXISTS identity_links_canonical ON identity_links(
+        platform, canonical_id
     )""",
 )
 

@@ -15,6 +15,13 @@ from shin_ai.services.embeddings import close_embedding_service
 from shin_ai.services.memory_index import QdrantIndex, index_batch
 from shin_ai.settings import get_settings
 from shin_ai.utils.db import MemoryArchive, get_archive
+from shin_ai.utils.identity_links import (
+    VALID_PLATFORMS,
+    link_identity,
+    list_identity_links,
+    normalize_identity,
+    unlink_identity,
+)
 
 
 def backup(archive: MemoryArchive, destination: Path) -> None:
@@ -133,6 +140,26 @@ def main() -> None:
         help="Clear and recompute vectors even if the archive already records the active embedding spec",
     )
     commands.add_parser("verify", help="Check SQLite and verify every local ID in Qdrant")
+    identities_cmd = commands.add_parser("identities", help="List persisted account identity links")
+    identities_cmd.add_argument(
+        "--platform",
+        choices=sorted(VALID_PLATFORMS),
+        default=None,
+        help="Filter links to one platform",
+    )
+    link_cmd = commands.add_parser(
+        "link-identity",
+        help="Explicitly link a verified alias account ID to a canonical account ID",
+    )
+    link_cmd.add_argument("platform", choices=sorted(VALID_PLATFORMS))
+    link_cmd.add_argument("alias_id")
+    link_cmd.add_argument("canonical_id")
+    unlink_cmd = commands.add_parser(
+        "unlink-identity",
+        help="Remove a persisted alias account link",
+    )
+    unlink_cmd.add_argument("platform", choices=sorted(VALID_PLATFORMS))
+    unlink_cmd.add_argument("alias_id")
     args = parser.parse_args()
     archive = get_archive()
     if args.command == "import-chroma":
@@ -150,6 +177,30 @@ def main() -> None:
         result = {"backup": str(args.destination)}
     elif args.command == "status":
         result = archive.status()
+    elif args.command == "identities":
+        links = list_identity_links(platform=args.platform, archive=archive)
+        result = {"links": links, "count": len(links)}
+    elif args.command == "link-identity":
+        try:
+            result = link_identity(
+                args.platform,
+                args.alias_id,
+                args.canonical_id,
+                source="manual",
+                archive=archive,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.command == "unlink-identity":
+        try:
+            unlinked = unlink_identity(args.platform, args.alias_id, archive=archive)
+        except ValueError as error:
+            parser.error(str(error))
+        result = {
+            "platform": args.platform,
+            "alias_id": normalize_identity(args.platform, args.alias_id),
+            "unlinked": unlinked,
+        }
     else:
         result = asyncio.run(_maintain(archive, args.command, force=getattr(args, "force", False)))
     print(json.dumps(result))

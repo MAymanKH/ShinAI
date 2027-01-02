@@ -22,7 +22,7 @@ from shin_ai.utils.learned_memory_store import (
     StoredNote,
     commit_note_writes,
     fetch_ranked_notes,
-    lookup_note_meta,
+    lookup_note_meta_for_caller,
 )
 from shin_ai.utils.logger_config import logger
 
@@ -302,12 +302,14 @@ async def stage_memory_update(
         return _json_payload(status="rejected", error=reason), None, "rejected"
     bucket = resolved.user if pending["scope"] == "user" else resolved.chat
     try:
-        existing = await asyncio.to_thread(lookup_note_meta, bucket, pending["key"])
+        existing, caller_id = await asyncio.to_thread(
+            lookup_note_meta_for_caller, bucket, pending["key"], resolved.user_id
+        )
     except Exception as error:
         logger.warning("Learned memory lookup failed (%s)", type(error).__name__)
         return _json_payload(status="error", error="Learned memory unavailable."), None, "error"
     if existing:
-        if existing.owner != resolved.user_id:
+        if existing.owner != caller_id:
             reason = "Only the original author can change or forget this chat note."
             return _json_payload(status="rejected", error=reason), None, "rejected"
         if pending["action"] == "remember" and IMPORTANCES[pending["importance"]] < existing.rank:
